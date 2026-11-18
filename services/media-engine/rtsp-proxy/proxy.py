@@ -1,25 +1,32 @@
-import socket
-import threading
-import sys
-import os
-import re
-import time
+"""Universal RTSP/RTSPS Upstream Authentication & Rewriting Proxy (Spec §6.3)."""
+
 import base64
 import hashlib
+import json
+import os
+import re
+import socket
+import ssl
 import struct
-from urllib.parse import urlsplit, unquote
+import sys
+import threading
+import time
+from urllib.parse import quote, unquote, urlsplit
 
 try:
+    from cryptography.exceptions import InvalidTag
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 except ImportError:
-    AESGCM = None  # type: ignore
+    InvalidTag = ValueError  # type: ignore[assignment,misc]
+    AESGCM = None  # type: ignore[assignment]
 
 try:
     import redis as redis_py
-except ImportError:  # pragma: no cover - older image without redis-py
-    redis_py = None
+except ImportError:  # pragma: no cover
+    redis_py = None  # type: ignore[assignment]
 
-LISTEN_PORT = 8555
+LISTEN_HOST = os.getenv("RTSP_PROXY_LISTEN_HOST", "0.0.0.0")
+LISTEN_PORT = int(os.getenv("RTSP_PROXY_PORT", "8555"))
 REDIS_HOST = os.getenv("REDIS_HOST", "redis")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
 REDIS_PASSWORD = os.getenv("REDIS_PASSWORD", "")
@@ -31,14 +38,85 @@ MAX_CONNECTIONS = int(os.getenv("RTSP_PROXY_MAX_CONNECTIONS", "50"))
 
 
 def mask_sensitive(text: str) -> str:
-    """Mask credentials in RTSP URLs and Authorization headers."""
+    """Mask credentials in RTSP/RTSPS URLs and Authorization headers safely (handles @, #, ?)."""
     if not text:
         return ""
-    # Mask userinfo up to the last '@' before the path, so a password that
-    # itself contains '@' cannot leak its tail (Spec §10 item 6).
-    text = re.sub(r'(rtsps?://)[^\s/]*@', r'\1***:***@', text)
-    text = re.sub(r'(Authorization:\s*(?:Basic|Digest)\s+)[^\r\n]+', r'\1***', text, flags=re.IGNORECASE)
-    return text
+
+    def _mask_url(match: re.Match[str]) -> str:
+        scheme = match.group(1)
+        rest = match.group(2)
+        slash_idx = rest.find("/")
+        authority = rest if slash_idx == -1 else rest[:slash_idx]
+        suffix = "" if slash_idx == -1 else rest[slash_idx:]
+        at_idx = authority.rfind("@")
+        if at_idx == -1:
+            return f"{scheme}{rest}"
+        return f"{scheme}***:***@{authority[at_idx + 1:]}{suffix}"
+
+    masked = re.sub(r"(rtsps?://)([^\s\r\n]+)", _mask_url, text, flags=re.IGNORECASE)
+    masked = re.sub(
+        r"(Authorization:\s*(?:Basic|Digest)\s+)[^\r\n]+",
+        r"\1***",
+        masked,
+        flags=re.IGNORECASE,
+    )
+    return masked
+
+
+def parse_rtsp_target_url(raw_url: str) -> dict[str, object] | None:
+    """
+    Safely parse an rtsp:// or rtsps:// URL even when password contains '@', '#', or '?'.
+    Returns dict with scheme, host, port, path, query, username, password.
+    """
+    if not raw_url:
+        return None
+    m = re.match(r"^(rtsps?)://(.*)$", raw_url.strip(), flags=re.IGNORECASE)
+    if not m:
+        return None
+    scheme = m.group(1).lower()
+    remainder = m.group(2)
+    slash_idx = remainder.find("/")
+    authority = remainder if slash_idx == -1 else remainder[:slash_idx]
+    path_and_query = "" if slash_idx == -1 else remainder[slash_idx:]
+
+    username = ""
+    password = ""
+    has_user = False
+    hostport = authority
+    at_idx = authority.rfind("@")
+    if at_idx != -1:
+        has_user = True
+        userinfo = authority[:at_idx]
+        hostport = authority[at_idx + 1 :]
+        colon_idx = userinfo.find(":")
+        if colon_idx == -1:
+            username = unquote(userinfo)
+        else:
+            username = unquote(userinfo[:colon_idx])
+            password = unquote(userinfo[colon_idx + 1 :])
+
+    # Normalize via safe authority so urlsplit parses IPv6/port/path/query accurately
+    safe_user = f"{quote(username, safe='')}:{quote(password, safe='')}@" if has_user else ""
+    parsed = urlsplit(f"{scheme}://{safe_user}{hostport}{path_and_query}")
+    host = parsed.hostname
+    if not host:
+        return None
+    default_port = 322 if scheme == "rtsps" else 554
+    try:
+        port = parsed.port or default_port
+    except ValueError:
+        return None
+
+    return {
+        "scheme": scheme,
+        "host": host,
+        "port": port,
+        "path": (parsed.path or "").rstrip("/"),
+        "query": parsed.query or "",
+        "username": username,
+        "password": password,
+        "has_user": has_user,
+    }
 
 
 def derive_credential_key(raw_key: str | None = None) -> bytes | None:
@@ -51,7 +129,7 @@ def derive_credential_key(raw_key: str | None = None) -> bytes | None:
             print("[RTSP-Proxy] Invalid CREDENTIAL_KEY length or all-zero key", file=sys.stderr, flush=True)
             return None
         return key_bytes
-    except Exception as exc:
+    except (ValueError, TypeError) as exc:
         print(f"[RTSP-Proxy] Failed to decode CREDENTIAL_KEY: {exc}", file=sys.stderr, flush=True)
         return None
 
@@ -59,7 +137,7 @@ def derive_credential_key(raw_key: str | None = None) -> bytes | None:
 def decrypt_redis_rtsp_url(stored_value: str, raw_key: str | None = None) -> str | None:
     """
     Decrypts an AES-256-GCM envelope ('enc:v1:<base64([12B IV][16B Tag][Ciphertext])>')
-    stored in Redis back into a plaintext RTSP URL in memory.
+    stored in Redis back into a plaintext RTSP/RTSPS URL in memory.
     """
     if not stored_value:
         return None
@@ -72,7 +150,7 @@ def decrypt_redis_rtsp_url(stored_value: str, raw_key: str | None = None) -> str
             print("[RTSP-Proxy] CREDENTIAL_KEY is missing; cannot decrypt camera RTSP URL", file=sys.stderr, flush=True)
             return None
         try:
-            raw = base64.b64decode(stored_value[len(REDIS_ENC_PREFIX):])
+            raw = base64.b64decode(stored_value[len(REDIS_ENC_PREFIX) :])
             if len(raw) < 28:
                 print("[RTSP-Proxy] Encrypted RTSP payload truncated (< 28 bytes)", file=sys.stderr, flush=True)
                 return None
@@ -81,12 +159,11 @@ def decrypt_redis_rtsp_url(stored_value: str, raw_key: str | None = None) -> str
             ciphertext = raw[28:]
             plaintext = AESGCM(key).decrypt(iv, ciphertext + tag, None)
             return plaintext.decode("utf-8")
-        except Exception as exc:
+        except (InvalidTag, ValueError, TypeError, UnicodeDecodeError) as exc:
             print(f"[RTSP-Proxy] AES-GCM decryption failed for RTSP URL: {exc}", file=sys.stderr, flush=True)
             return None
 
-    # Allow legacy plaintext only in non-production environments with a warning
-    if os.getenv("NODE_ENV", "production") != "production" and stored_value.startswith("rtsp://"):
+    if os.getenv("NODE_ENV", "production") != "production" and re.match(r"^rtsps?://", stored_value, re.IGNORECASE):
         print("[RTSP-Proxy] WARNING: Using unencrypted RTSP URL from Redis in non-production mode", file=sys.stderr, flush=True)
         return stored_value
 
@@ -94,19 +171,25 @@ def decrypt_redis_rtsp_url(stored_value: str, raw_key: str | None = None) -> str
     return None
 
 
-# In-memory target cache: cam_id -> (target_url, expire_timestamp)
 URL_CACHE: dict[str, tuple[str, float]] = {}
+URL_CACHE_LOCK = threading.Lock()
 CACHE_TTL = 15.0
-
-# Fallback default camera from environment if needed
 DEFAULT_CAMERA_URL = os.getenv("RTSP_DEFAULT_CAMERA_URL", "")
 
 _redis_client = None
 _redis_lock = threading.Lock()
 
 
+def evict_url_cache(cam_id: str | None = None) -> None:
+    with URL_CACHE_LOCK:
+        if cam_id is None:
+            URL_CACHE.clear()
+        else:
+            URL_CACHE.pop(str(cam_id), None)
+
+
 def get_redis_client():
-    """Lazily create a shared redis-py client (preferred over hand-rolled RESP)."""
+    """Lazily create a shared redis-py client."""
     global _redis_client
     if redis_py is None:
         return None
@@ -124,41 +207,55 @@ def get_redis_client():
         return _redis_client
 
 
-def _query_redis_rtsp_url_socket(cam_id: str) -> str | None:
-    """Legacy hand-rolled RESP lookup, used only when redis-py is unavailable."""
-    key = f"cam:{cam_id}:rtsp_url"
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(2.0)
-        s.connect((REDIS_HOST, REDIS_PORT))
-        if REDIS_PASSWORD:
-            s.sendall(f"AUTH {REDIS_PASSWORD}\r\n".encode())
-            s.recv(1024)
-        s.sendall(f"GET {key}\r\n".encode())
-        resp = s.recv(4096)
-        s.close()
-
-        if resp.startswith(b"$"):
-            lines = resp.split(b"\r\n", 2)
-            if len(lines) >= 2 and lines[0] != b"$-1":
-                raw_val = lines[1].decode("utf-8", errors="replace").strip()
-                return decrypt_redis_rtsp_url(raw_val)
-    except Exception as exc:
-        print(f"[RTSP-Proxy] Legacy Redis lookup error for cam {cam_id}: {exc}", file=sys.stderr, flush=True)
-    return None
+def _listen_camera_changes() -> None:
+    """Subscribe to Redis 'camera:changed' so URL cache evicts immediately on camera edits/deletes."""
+    if redis_py is None:
+        return
+    while True:
+        pubsub = None
+        try:
+            sub_client = redis_py.Redis(
+                host=REDIS_HOST,
+                port=REDIS_PORT,
+                password=REDIS_PASSWORD or None,
+                socket_connect_timeout=2.0,
+                decode_responses=True,
+            )
+            pubsub = sub_client.pubsub(ignore_subscribe_messages=True)
+            pubsub.subscribe("camera:changed")
+            for msg in pubsub.listen():
+                if not msg or msg.get("type") != "message":
+                    continue
+                try:
+                    payload = json.loads(msg.get("data") or "{}")
+                    cid = payload.get("camera_id")
+                    if cid is not None:
+                        evict_url_cache(str(cid))
+                except (json.JSONDecodeError, TypeError, AttributeError):
+                    continue
+        except OSError:
+            time.sleep(2.0)
+        except (redis_py.RedisError, ValueError, TypeError) as exc:
+            print(f"[RTSP-Proxy] Pubsub listener reconnecting: {exc}", file=sys.stderr, flush=True)
+            time.sleep(2.0)
+        finally:
+            if pubsub is not None:
+                try:
+                    pubsub.close()
+                except OSError:
+                    pass
 
 
 def query_redis_rtsp_url(cam_id: str) -> str | None:
     now = time.time()
-    cached = URL_CACHE.get(cam_id)
-    if cached and now < cached[1]:
-        return cached[0]
-
-    # Prune expired entries so the cache cannot grow without bound.
-    if len(URL_CACHE) > 256:
-        for k, (_, exp) in list(URL_CACHE.items()):
-            if now >= exp:
-                URL_CACHE.pop(k, None)
+    with URL_CACHE_LOCK:
+        cached = URL_CACHE.get(cam_id)
+        if cached and now < cached[1]:
+            return cached[0]
+        if len(URL_CACHE) > 256:
+            for k, (_, exp) in list(URL_CACHE.items()):
+                if now >= exp:
+                    URL_CACHE.pop(k, None)
 
     url = None
     client = get_redis_client()
@@ -167,47 +264,42 @@ def query_redis_rtsp_url(cam_id: str) -> str | None:
             raw_val = client.get(f"cam:{cam_id}:rtsp_url")
             if raw_val:
                 url = decrypt_redis_rtsp_url(raw_val)
-        except Exception as exc:
+        except (redis_py.RedisError, OSError, ValueError, TypeError) as exc:
             print(f"[RTSP-Proxy] redis-py lookup error for cam {cam_id}: {exc}", file=sys.stderr, flush=True)
 
-    if url is None:
-        url = _query_redis_rtsp_url_socket(cam_id)
-
     if url:
-        URL_CACHE[cam_id] = (url, now + CACHE_TTL)
+        with URL_CACHE_LOCK:
+            URL_CACHE[cam_id] = (url, now + CACHE_TTL)
     return url
 
 
-def resolve_target(request_text: str):
+def resolve_target(request_text: str) -> tuple[str | None, str | None, str]:
     """
     Parses request line (e.g. DESCRIBE rtsp://.../cam1... RTSP/1.0).
     Returns (cam_id, target_url, subpath).
     """
-    m = re.search(r'^[A-Z]+\s+([^\s]+)\s+RTSP/1\.[0-9]', request_text, flags=re.MULTILINE)
+    m = re.search(r"^[A-Z_]+\s+([^\s]+)\s+RTSP/1\.[0-9]", request_text, flags=re.MULTILINE)
     if not m:
         return None, None, ""
 
     url_str = m.group(1)
     p = urlsplit(url_str)
-    path = p.path or ""
+    req_path = p.path or ""
 
-    cam_match = re.search(r'/cam(\d+)', path)
+    cam_match = re.search(r"/cam(\d+)", req_path)
     if cam_match:
         cam_id = cam_match.group(1)
-        subpath = path[cam_match.end():]
+        subpath = req_path[cam_match.end() :]
         target_url = query_redis_rtsp_url(cam_id)
-        if not target_url:
-            if cam_id == "1":
-                target_url = DEFAULT_CAMERA_URL or None
-            else:
-                target_url = None
+        if not target_url and cam_id == "1" and DEFAULT_CAMERA_URL:
+            target_url = DEFAULT_CAMERA_URL
         return cam_id, target_url, subpath
 
-    return None, None, path
+    return None, None, req_path
 
 
 def parse_content_length(header_bytes: bytes) -> int:
-    m = re.search(rb'Content-Length:\s*(\d+)', header_bytes, flags=re.IGNORECASE)
+    m = re.search(rb"Content-Length:\s*(\d+)", header_bytes, flags=re.IGNORECASE)
     if not m:
         return 0
     try:
@@ -216,31 +308,116 @@ def parse_content_length(header_bytes: bytes) -> int:
         return 0
 
 
-def rewrite_client_rtsp_message(msg_bytes: bytes, target_host: str, target_port: int, target_path: str, auth_header: bytes | None) -> bytes:
+def format_host_port(host: str, port: int) -> str:
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]:{port}"
+    return f"{host}:{port}"
+
+
+def extract_content_base(rtsp_response: bytes) -> str | None:
+    """Extract Content-Base or Content-Location from a DESCRIBE 200 OK response."""
+    header_end = rtsp_response.find(b"\r\n\r\n")
+    headers = rtsp_response[: header_end if header_end != -1 else len(rtsp_response)]
+    for line in headers.split(b"\r\n"):
+        lower = line.lower()
+        if lower.startswith((b"content-base:", b"content-location:")):
+            val = line.split(b":", 1)[1].decode("latin-1", errors="ignore").strip()
+            if val:
+                return val
+    return None
+
+
+def rewrite_rtsp_request_uri(
+    method: str,
+    client_uri: str,
+    target_scheme: str,
+    target_host: str,
+    target_port: int,
+    target_path: str,
+    target_query: str = "",
+    content_base: str | None = None,
+) -> str:
+    """
+    Rewrites a proxy client RTSP URI into the upstream camera URI while preserving
+    query parameters (Dahua/Hikvision/Uniview) and resolving SETUP track subpaths
+    against Content-Base when present (CRIT-06).
+    """
+    if client_uri == "*":
+        return "*"
+
+    p = urlsplit(client_uri)
+    req_path = p.path or ""
+    client_query = p.query or ""
+
+    sub = ""
+    cm = re.search(r"/cam\d+", req_path)
+    if cm:
+        sub = req_path[cm.end() :]
+    elif target_path and req_path.startswith(target_path):
+        sub = req_path[len(target_path) :]
+
+    host_port = format_host_port(target_host, target_port)
+    merged_query = client_query or target_query
+
+    if not sub or sub == "/":
+        if content_base and method.upper() in ("PLAY", "PAUSE", "TEARDOWN", "GET_PARAMETER", "SET_PARAMETER"):
+            return content_base
+        base_uri = f"{target_scheme}://{host_port}{target_path or '/'}"
+        return f"{base_uri}?{merged_query}" if merged_query else base_uri
+
+    track_rel = sub.lstrip("/")
+    if content_base:
+        cb_parts = urlsplit(content_base)
+        cb_scheme = cb_parts.scheme or target_scheme
+        cb_netloc = cb_parts.netloc or host_port
+        cb_path = (cb_parts.path or "").rstrip("/")
+        cb_query = client_query or (cb_parts.query or "").rstrip("/") or target_query
+        joined_path = f"{cb_path}/{track_rel}" if cb_path else f"/{track_rel}"
+        return f"{cb_scheme}://{cb_netloc}{joined_path}" + (f"?{cb_query}" if cb_query else "")
+
+    joined_path = f"{target_path.rstrip('/')}/{track_rel}" if target_path else f"/{track_rel}"
+    return f"{target_scheme}://{host_port}{joined_path}" + (f"?{merged_query}" if merged_query else "")
+
+
+def rewrite_client_rtsp_message(
+    msg_bytes: bytes,
+    target_host: str,
+    target_port: int,
+    target_path: str,
+    auth_header: bytes | None,
+    target_scheme: str = "rtsp",
+    target_query: str = "",
+    content_base: str | None = None,
+) -> bytes:
     header_end = msg_bytes.find(b"\r\n\r\n")
     if header_end == -1:
         return msg_bytes
-    headers_part = msg_bytes[:header_end + 4]
-    body_part = msg_bytes[header_end + 4:]
+    headers_part = msg_bytes[: header_end + 4]
+    body_part = msg_bytes[header_end + 4 :]
 
-    def rewrite_req(match):
-        method = match.group(1)
+    def rewrite_req(match: re.Match[bytes]) -> bytes:
+        method = match.group(1).decode("latin-1")
         full_url = match.group(2).decode("utf-8", errors="ignore")
-        proto = match.group(3)
-        p = urlsplit(full_url)
-        req_path = p.path or ""
+        proto = match.group(3).decode("latin-1")
+        new_url = rewrite_rtsp_request_uri(
+            method=method,
+            client_uri=full_url,
+            target_scheme=target_scheme,
+            target_host=target_host,
+            target_port=target_port,
+            target_path=target_path,
+            target_query=target_query,
+            content_base=content_base,
+        )
+        return f"{method} {new_url} {proto}".encode("latin-1")
 
-        sub = ""
-        cm = re.search(r'/cam\d+', req_path)
-        if cm:
-            sub = req_path[cm.end():]
-        elif req_path.startswith(target_path):
-            sub = req_path[len(target_path):]
-
-        new_url = f"rtsp://{target_host}:{target_port}{target_path}{sub}"
-        return f"{method.decode()} {new_url} {proto.decode()}".encode()
-
-    new_headers = re.sub(rb'^([A-Z]+)\s+([^\s]+)\s+(RTSP/1\.[0-9])', rewrite_req, headers_part, count=1, flags=re.MULTILINE)
+    new_headers = re.sub(
+        rb"^([A-Z_]+)\s+([^\s]+)\s+(RTSP/1\.[0-9])",
+        rewrite_req,
+        headers_part,
+        count=1,
+        flags=re.MULTILINE,
+    )
     if auth_header and not new_headers.startswith(b"OPTIONS") and b"Authorization:" not in new_headers:
         lines = new_headers.split(b"\r\n", 1)
         if len(lines) == 2:
@@ -254,22 +431,31 @@ def rewrite_server_rtsp_message(msg_bytes: bytes) -> bytes:
     if header_end == -1:
         return msg_bytes
     headers_part = msg_bytes[:header_end]
-    body_part = msg_bytes[header_end + 4:]
+    body_part = msg_bytes[header_end + 4 :]
 
     # 1. Strip Digest header ONLY IF Basic is also offered
     if b"WWW-Authenticate: Digest" in headers_part and b"WWW-Authenticate: Basic" in headers_part:
         lines = headers_part.split(b"\r\n")
-        filtered = [l for l in lines if not l.startswith(b"WWW-Authenticate: Digest")]
+        filtered = [line for line in lines if not line.startswith(b"WWW-Authenticate: Digest")]
         headers_part = b"\r\n".join(filtered)
 
-    # 2. Fix empty AAC config in SDP body (fixes V380 Pro and macro-video cameras)
+    # 2. Strip upstream Content-Base / Content-Location so downstream MediaMTX keeps sending /camN/trackID=...
+    header_lines = headers_part.split(b"\r\n")
+    header_lines = [
+        line
+        for line in header_lines
+        if not line.lower().startswith((b"content-base:", b"content-location:"))
+    ]
+    headers_part = b"\r\n".join(header_lines)
+
+    # 3. Fix empty AAC config in SDP body (fixes V380 Pro and macro-video cameras)
     if b"m=audio" in body_part and b"config=" in body_part:
-        new_body = re.sub(rb'config=([;\r\n])', rb'config=1588\1', body_part)
+        new_body = re.sub(rb"config=([;\r\n])", rb"config=1588\1", body_part)
         if new_body != body_part:
             body_part = new_body
-            if re.search(rb'Content-Length:\s*\d+', headers_part, flags=re.IGNORECASE):
+            if re.search(rb"Content-Length:\s*\d+", headers_part, flags=re.IGNORECASE):
                 headers_part = re.sub(
-                    rb'Content-Length:\s*\d+',
+                    rb"Content-Length:\s*\d+",
                     f"Content-Length: {len(body_part)}".encode(),
                     headers_part,
                     count=1,
@@ -282,8 +468,7 @@ def rewrite_server_rtsp_message(msg_bytes: bytes) -> bytes:
 def drain_framed_stream(buf: bytearray, on_rtsp_msg, on_rtp_frame) -> bytearray:
     """
     Processes complete interleaved RTP/RTCP frames ($ + 1B chan + 2B len + payload)
-    and complete RTSP text messages (headers + \r\n\r\n + Content-Length body) from buf.
-    Returns the remaining unconsumed tail buffer.
+    and complete RTSP text messages (headers + \\r\\n\\r\\n + Content-Length body) from buf.
     """
     while buf:
         if buf[0] == 0x24:  # '$' interleaved RTP/RTCP frame
@@ -300,12 +485,11 @@ def drain_framed_stream(buf: bytearray, on_rtsp_msg, on_rtp_frame) -> bytearray:
             header_end = buf.find(b"\r\n\r\n")
             if header_end == -1:
                 if len(buf) > MAX_RTSP_HEADER_BYTES:
-                    # Flush oversized non-standard chunk unmodified to avoid memory exhaustion
                     chunk = bytes(buf)
                     buf.clear()
                     on_rtp_frame(chunk)
                 break
-            headers_bytes = bytes(buf[:header_end + 4])
+            headers_bytes = bytes(buf[: header_end + 4])
             body_len = parse_content_length(headers_bytes)
             total_msg_len = header_end + 4 + body_len
             if len(buf) < total_msg_len:
@@ -316,7 +500,7 @@ def drain_framed_stream(buf: bytearray, on_rtsp_msg, on_rtp_frame) -> bytearray:
     return buf
 
 
-def parse_digest_challenge(header_value: str) -> dict:
+def parse_digest_challenge(header_value: str) -> dict[str, str]:
     """Parse `realm="..." nonce="..." qop="auth" ...` into a dict."""
     params: dict[str, str] = {}
     for match in re.finditer(r'([A-Za-z0-9_-]+)=(?:"([^"]*)"|([^,]+))', header_value):
@@ -326,7 +510,7 @@ def parse_digest_challenge(header_value: str) -> dict:
     return params
 
 
-def extract_digest_challenge(rtsp_message: bytes) -> dict | None:
+def extract_digest_challenge(rtsp_message: bytes) -> dict[str, str] | None:
     """Return the Digest challenge from a 401 RTSP response, or None."""
     header_end = rtsp_message.find(b"\r\n\r\n")
     headers = rtsp_message[: header_end if header_end != -1 else len(rtsp_message)]
@@ -340,8 +524,8 @@ def extract_digest_challenge(rtsp_message: bytes) -> dict | None:
 
 def _digest_hash(algorithm: str, text: str) -> str:
     if (algorithm or "MD5").upper().startswith("SHA-256"):
-        return hashlib.sha256(text.encode()).hexdigest()
-    return hashlib.md5(text.encode()).hexdigest()
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return hashlib.md5(text.encode("utf-8")).hexdigest()
 
 
 def build_digest_authorization(
@@ -349,26 +533,28 @@ def build_digest_authorization(
     uri: str,
     username: str,
     password: str,
-    challenge: dict,
+    challenge: dict[str, str],
     nc: int,
     cnonce: str | None = None,
 ) -> str:
     """Build an RFC 2617/7616 Digest Authorization header value."""
+    safe_user = username.replace('"', "").replace("\r", "").replace("\n", "")
     realm = challenge.get("realm", "")
     nonce = challenge.get("nonce", "")
-    qop = challenge.get("qop", "")
+    qop_raw = challenge.get("qop", "")
+    qop_tokens = [tok.strip().lower() for tok in qop_raw.split(",") if tok.strip()]
     opaque = challenge.get("opaque")
     algorithm = challenge.get("algorithm", "MD5")
     cnonce = cnonce or os.urandom(8).hex()
 
-    ha1 = _digest_hash(algorithm, f"{username}:{realm}:{password}")
+    ha1 = _digest_hash(algorithm, f"{safe_user}:{realm}:{password}")
     ha2 = _digest_hash(algorithm, f"{method}:{uri}")
 
-    if "auth" in qop:
+    if "auth" in qop_tokens:
         nc_str = f"{nc:08x}"
         response = _digest_hash(algorithm, f"{ha1}:{nonce}:{nc_str}:{cnonce}:auth:{ha2}")
         parts = [
-            f'username="{username}"',
+            f'username="{safe_user}"',
             f'realm="{realm}"',
             f'nonce="{nonce}"',
             f'uri="{uri}"',
@@ -380,7 +566,7 @@ def build_digest_authorization(
     else:
         response = _digest_hash(algorithm, f"{ha1}:{nonce}:{ha2}")
         parts = [
-            f'username="{username}"',
+            f'username="{safe_user}"',
             f'realm="{realm}"',
             f'nonce="{nonce}"',
             f'uri="{uri}"',
@@ -396,30 +582,82 @@ def inject_authorization(msg_bytes: bytes, value: str) -> bytes:
     header_end = msg_bytes.find(b"\r\n\r\n")
     if header_end == -1:
         return msg_bytes
+    clean_val = value.replace("\r", "").replace("\n", "")
     headers = msg_bytes[:header_end].split(b"\r\n")
     headers = [line for line in headers if not line.lower().startswith(b"authorization:")]
     if headers:
-        headers.insert(1, f"Authorization: {value}".encode())
-    return b"\r\n".join(headers) + b"\r\n\r\n" + msg_bytes[header_end + 4:]
+        headers.insert(1, f"Authorization: {clean_val}".encode("latin-1", errors="ignore"))
+    return b"\r\n".join(headers) + b"\r\n\r\n" + msg_bytes[header_end + 4 :]
 
 
-def handle_client(client: socket.socket, addr, release_slot=None):
+def connect_upstream_socket(
+    scheme: str,
+    host: str,
+    port: int,
+    timeout: float = 5.0,
+    tls_verify: bool | None = None,
+) -> socket.socket:
+    """Connect TCP or TLS (rtsps://) socket to upstream camera (MED-03)."""
+    raw_sock = socket.create_connection((host, port), timeout=timeout)
+    if scheme.lower() == "rtsps":
+        verify = (
+            tls_verify
+            if tls_verify is not None
+            else os.getenv("RTSP_TLS_INSECURE", "false").lower() != "true"
+        )
+        ctx = ssl.create_default_context()
+        if not verify:
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        tls_sock = ctx.wrap_socket(raw_sock, server_hostname=host if verify else None)
+        return tls_sock
+    return raw_sock
+
+
+def handle_client(client: socket.socket, addr, release_slot=None) -> None:
     cam_socket: socket.socket | None = None
+    target_scheme = "rtsp"
     target_host: str | None = None
     target_port = 554
     target_path = ""
+    target_query = ""
+    content_base: str | None = None
     cam_id: str | None = None
     camera_user = ""
     camera_pass = ""
+    has_credentials = False
     basic_header: bytes | None = None
-    digest_state: dict = {"challenge": None, "nc": 0, "retries": 0}
+    digest_state: dict[str, object] = {"challenge": None, "nc": 0, "retries": 0}
     auth_lock = threading.Lock()
+    cam_send_lock = threading.Lock()
+    client_send_lock = threading.Lock()
     last_request: bytes | None = None
 
+    def send_to_upstream(data: bytes) -> None:
+        sock = cam_socket
+        if sock is None:
+            return
+        with cam_send_lock:
+            sock.sendall(data)
+
+    def send_to_client(data: bytes) -> None:
+        with client_send_lock:
+            client.sendall(data)
+
     def prepare_upstream_request(msg_bytes: bytes) -> bytes:
-        """Rewrite a client RTSP message and attach Basic or Digest auth."""
         nonlocal last_request
-        rewritten = rewrite_client_rtsp_message(msg_bytes, target_host, target_port, target_path, None)
+        if not target_host:
+            return msg_bytes
+        rewritten = rewrite_client_rtsp_message(
+            msg_bytes,
+            target_host,
+            target_port,
+            target_path,
+            None,
+            target_scheme=target_scheme,
+            target_query=target_query,
+            content_base=content_base,
+        )
         first = rewritten.split(b"\r\n", 1)[0].decode("latin-1", errors="ignore")
         parts = first.split(" ")
         method = parts[0] if len(parts) >= 1 else ""
@@ -427,15 +665,17 @@ def handle_client(client: socket.socket, addr, release_slot=None):
 
         auth_value = None
         with auth_lock:
-            if digest_state["challenge"] is not None and camera_user and camera_pass:
-                digest_state["nc"] += 1
+            challenge = digest_state["challenge"]
+            if isinstance(challenge, dict) and has_credentials:
+                next_nc = int(digest_state["nc"]) + 1  # type: ignore[arg-type]
+                digest_state["nc"] = next_nc
                 auth_value = build_digest_authorization(
                     method,
                     uri,
                     camera_user,
                     camera_pass,
-                    digest_state["challenge"],
-                    digest_state["nc"],
+                    challenge,
+                    next_nc,
                 )
             elif basic_header is not None:
                 auth_value = basic_header.decode("latin-1").strip()
@@ -447,31 +687,40 @@ def handle_client(client: socket.socket, addr, release_slot=None):
             rewritten = inject_authorization(rewritten, auth_value)
         return rewritten
 
+    def forward_client_rtsp(msg_bytes: bytes) -> None:
+        send_to_upstream(prepare_upstream_request(msg_bytes))
+
     def handle_server_message(msg_bytes: bytes) -> None:
-        """Forward a camera response, transparently satisfying a Digest challenge."""
+        nonlocal content_base
         if cam_socket is None:
             return
-        if b" 401 " in msg_bytes[:32] and camera_user and camera_pass:
+        if b" 401 " in msg_bytes[:32] and has_credentials:
             challenge = extract_digest_challenge(msg_bytes)
             if challenge is not None:
                 with auth_lock:
                     digest_state["challenge"] = challenge
-                    retries = digest_state["retries"]
+                    retries = int(digest_state["retries"])  # type: ignore[arg-type]
                     request = last_request
                 if request is not None and retries < 2:
                     with auth_lock:
-                        digest_state["retries"] += 1
+                        digest_state["retries"] = retries + 1
                     try:
-                        cam_socket.sendall(prepare_upstream_request(request))
+                        send_to_upstream(prepare_upstream_request(request))
                     except OSError:
                         pass
-                    return  # swallow the 401; the retried response follows
+                    return
+
+        discovered_cb = extract_content_base(msg_bytes)
+        if discovered_cb:
+            content_base = discovered_cb
+
         with auth_lock:
             digest_state["retries"] = 0
-        client.sendall(rewrite_server_rtsp_message(msg_bytes))
+        send_to_client(rewrite_server_rtsp_message(msg_bytes))
 
-    def c2s():
-        nonlocal cam_socket, target_host, target_port, target_path, cam_id, camera_user, camera_pass, basic_header
+    def c2s() -> None:
+        nonlocal cam_socket, target_scheme, target_host, target_port, target_path, target_query
+        nonlocal cam_id, camera_user, camera_pass, has_credentials, basic_header
         c2s_buf = bytearray()
         connected_upstream = False
         try:
@@ -486,62 +735,84 @@ def handle_client(client: socket.socket, addr, release_slot=None):
                     header_end = c2s_buf.find(b"\r\n\r\n")
                     if header_end == -1:
                         if len(c2s_buf) > MAX_RTSP_HEADER_BYTES:
-                            print(f"[RTSP-Proxy] Initial RTSP header exceeded {MAX_RTSP_HEADER_BYTES} bytes from {addr}", file=sys.stderr, flush=True)
+                            print(
+                                f"[RTSP-Proxy] Initial RTSP header exceeded {MAX_RTSP_HEADER_BYTES} bytes from {addr}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
                             client.close()
                             return
                         continue
 
-                    first_req_txt = bytes(c2s_buf[:header_end + 4]).decode("utf-8", errors="ignore")
-                    print(f"[RTSP-Proxy] Received first request from client {addr}: {mask_sensitive(first_req_txt[:120])!r}", flush=True)
+                    first_req_txt = bytes(c2s_buf[: header_end + 4]).decode("utf-8", errors="ignore")
+                    print(
+                        f"[RTSP-Proxy] Received first request from client {addr}: {mask_sensitive(first_req_txt[:120])!r}",
+                        flush=True,
+                    )
                     cid, t_url, _ = resolve_target(first_req_txt)
                     if not t_url:
-                        print(f"[RTSP-Proxy] No target RTSP URL for camera {cid}, rejecting request", file=sys.stderr, flush=True)
-                        cseq_m = re.search(r'CSeq:\s*(\d+)', first_req_txt, re.IGNORECASE)
+                        print(
+                            f"[RTSP-Proxy] No target RTSP URL for camera {cid}, rejecting request",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        cseq_m = re.search(r"CSeq:\s*(\d+)", first_req_txt, re.IGNORECASE)
                         cseq = cseq_m.group(1) if cseq_m else "1"
                         try:
-                            client.sendall(f"RTSP/1.0 404 Stream Not Found\r\nCSeq: {cseq}\r\n\r\n".encode())
+                            send_to_client(f"RTSP/1.0 404 Stream Not Found\r\nCSeq: {cseq}\r\n\r\n".encode())
                         except OSError:
                             pass
                         client.close()
                         return
 
                     cam_id = cid or "1"
-                    parsed = urlsplit(t_url)
-                    target_host = parsed.hostname
-                    target_port = parsed.port or 554
-                    target_path = parsed.path.rstrip("/")
-                    if not target_host:
-                        print(f"[RTSP-Proxy] Invalid target host in URL {mask_sensitive(t_url)} for camera {cid}, rejecting", file=sys.stderr, flush=True)
+                    parsed_target = parse_rtsp_target_url(t_url)
+                    if not parsed_target:
+                        print(
+                            f"[RTSP-Proxy] Invalid target URL {mask_sensitive(t_url)} for camera {cid}, rejecting",
+                            file=sys.stderr,
+                            flush=True,
+                        )
                         client.close()
                         return
 
-                    camera_user = unquote(parsed.username) if parsed.username else ""
-                    camera_pass = unquote(parsed.password) if parsed.password else ""
-                    if camera_user and camera_pass:
+                    target_scheme = str(parsed_target["scheme"])
+                    target_host = str(parsed_target["host"])
+                    target_port = int(parsed_target["port"])  # type: ignore[arg-type]
+                    target_path = str(parsed_target["path"])
+                    target_query = str(parsed_target["query"])
+                    camera_user = str(parsed_target["username"])
+                    camera_pass = str(parsed_target["password"])
+                    has_credentials = bool(parsed_target["has_user"] and camera_user != "")
+
+                    if has_credentials:
                         cred = f"{camera_user}:{camera_pass}"
-                        basic_header = b"Authorization: Basic " + base64.b64encode(cred.encode()) + b"\r\n"
+                        basic_header = b"Authorization: Basic " + base64.b64encode(cred.encode("utf-8")) + b"\r\n"
                     else:
                         basic_header = None
 
                     try:
-                        cam_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                        cam_socket.settimeout(5.0)
-                        cam_socket.connect((target_host, target_port))
-                        # Idle timeout (not "no timeout") so a stalled camera or
-                        # client cannot pin a thread/socket forever.
+                        cam_socket = connect_upstream_socket(
+                            target_scheme, target_host, target_port, timeout=5.0
+                        )
                         cam_socket.settimeout(IDLE_TIMEOUT_SEC)
-                        # Consumers (MediaMTX) may be quiet between keep-alives; use a
-                        # generous client timeout so a healthy session is not dropped.
                         client.settimeout(max(IDLE_TIMEOUT_SEC, 1800.0))
                         connected_upstream = True
-                        print(f"[RTSP-Proxy] Proxying client {addr} to cam{cam_id} -> {target_host}:{target_port}{target_path}", flush=True)
+                        print(
+                            f"[RTSP-Proxy] Proxying client {addr} to cam{cam_id} -> {target_scheme}://{target_host}:{target_port}{target_path}",
+                            flush=True,
+                        )
                         threading.Thread(target=s2c, daemon=True).start()
-                    except Exception as e:
-                        print(f"[RTSP-Proxy] Connect failed to {target_host}:{target_port} for cam{cam_id}: {e}", file=sys.stderr, flush=True)
-                        cseq_m = re.search(r'CSeq:\s*(\d+)', first_req_txt, re.IGNORECASE)
+                    except (OSError, ssl.SSLError, ValueError) as exc:
+                        print(
+                            f"[RTSP-Proxy] Connect failed to {target_scheme}://{target_host}:{target_port} for cam{cam_id}: {exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        cseq_m = re.search(r"CSeq:\s*(\d+)", first_req_txt, re.IGNORECASE)
                         cseq = cseq_m.group(1) if cseq_m else "1"
                         try:
-                            client.sendall(f"RTSP/1.0 503 Service Unavailable\r\nCSeq: {cseq}\r\n\r\n".encode())
+                            send_to_client(f"RTSP/1.0 503 Service Unavailable\r\nCSeq: {cseq}\r\n\r\n".encode())
                         except OSError:
                             pass
                         client.close()
@@ -552,15 +823,15 @@ def handle_client(client: socket.socket, addr, release_slot=None):
 
                 drain_framed_stream(
                     c2s_buf,
-                    on_rtsp_msg=lambda msg: cam_socket.sendall(prepare_upstream_request(msg)),
-                    on_rtp_frame=lambda frame: cam_socket.sendall(frame),
+                    on_rtsp_msg=forward_client_rtsp,
+                    on_rtp_frame=send_to_upstream,
                 )
-        except (ConnectionResetError, BrokenPipeError, TimeoutError, socket.timeout):
+        except (ConnectionResetError, BrokenPipeError, TimeoutError):
             pass
         except OSError as exc:
-            if exc.errno not in (9, 104, 32):  # EBADF, ECONNRESET, EPIPE
+            if exc.errno not in (9, 104, 32):
                 print(f"[RTSP-Proxy] c2s socket error for cam{cam_id}: {exc}", file=sys.stderr, flush=True)
-        except Exception as exc:
+        except (ValueError, struct.error) as exc:
             print(f"[RTSP-Proxy] Unexpected c2s error for cam{cam_id}: {exc}", file=sys.stderr, flush=True)
         finally:
             try:
@@ -575,27 +846,28 @@ def handle_client(client: socket.socket, addr, release_slot=None):
             if release_slot is not None:
                 release_slot.release()
 
-    def s2c():
+    def s2c() -> None:
         s2c_buf = bytearray()
         try:
             while True:
-                if not cam_socket:
+                sock = cam_socket
+                if not sock:
                     break
-                data = cam_socket.recv(8192)
+                data = sock.recv(8192)
                 if not data:
                     break
                 s2c_buf.extend(data)
                 drain_framed_stream(
                     s2c_buf,
                     on_rtsp_msg=handle_server_message,
-                    on_rtp_frame=lambda frame: client.sendall(frame),
+                    on_rtp_frame=send_to_client,
                 )
-        except (ConnectionResetError, BrokenPipeError):
+        except (ConnectionResetError, BrokenPipeError, TimeoutError):
             pass
         except OSError as exc:
             if exc.errno not in (9, 104, 32):
                 print(f"[RTSP-Proxy] s2c socket error for cam{cam_id}: {exc}", file=sys.stderr, flush=True)
-        except Exception as exc:
+        except (ValueError, struct.error) as exc:
             print(f"[RTSP-Proxy] Unexpected s2c error for cam{cam_id}: {exc}", file=sys.stderr, flush=True)
         finally:
             try:
@@ -611,23 +883,27 @@ def handle_client(client: socket.socket, addr, release_slot=None):
     threading.Thread(target=c2s, daemon=True).start()
 
 
-def main():
+def main() -> None:
+    threading.Thread(target=_listen_camera_changes, daemon=True, name="rtsp-cache-evict").start()
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    s.bind(('0.0.0.0', LISTEN_PORT))
+    s.bind((LISTEN_HOST, LISTEN_PORT))
     s.listen(MAX_CONNECTIONS)
-    # Bound concurrent sessions so a burst cannot exhaust threads/sockets.
     connection_slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
     print(
-        f"[Universal RTSP-Proxy] Listening on 0.0.0.0:{LISTEN_PORT} -> dynamic routing via Redis "
-        f"(AES-256-GCM, max {MAX_CONNECTIONS} sessions, idle {IDLE_TIMEOUT_SEC:.0f}s)",
+        f"[Universal RTSP-Proxy] Listening on {LISTEN_HOST}:{LISTEN_PORT} -> dynamic routing via Redis "
+        f"(AES-256-GCM, RTSP+RTSPS TLS, max {MAX_CONNECTIONS} sessions, idle {IDLE_TIMEOUT_SEC:.0f}s)",
         flush=True,
     )
     while True:
         try:
             client, addr = s.accept()
             if not connection_slots.acquire(blocking=False):
-                print(f"[RTSP-Proxy] Connection limit {MAX_CONNECTIONS} reached; rejecting {addr}", file=sys.stderr, flush=True)
+                print(
+                    f"[RTSP-Proxy] Connection limit {MAX_CONNECTIONS} reached; rejecting {addr}",
+                    file=sys.stderr,
+                    flush=True,
+                )
                 try:
                     client.sendall(b"RTSP/1.0 503 Service Unavailable\r\n\r\n")
                 except OSError:
@@ -637,9 +913,9 @@ def main():
             handle_client(client, addr, connection_slots)
         except KeyboardInterrupt:
             break
-        except Exception as e:
-            print(f"[RTSP-Proxy] Accept error: {e}", file=sys.stderr, flush=True)
+        except OSError as exc:
+            print(f"[RTSP-Proxy] Accept error: {exc}", file=sys.stderr, flush=True)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

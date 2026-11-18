@@ -1,4 +1,4 @@
-"""Unit tests for the RTSP proxy upstream Digest auth helpers."""
+"""Unit tests for the RTSP/RTSPS proxy URI rewriting, credential parsing, and Digest auth."""
 
 import hashlib
 import os
@@ -6,11 +6,17 @@ import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
 
-from proxy import (  # noqa: E402
+from proxy import (
     build_digest_authorization,
+    evict_url_cache,
+    extract_content_base,
     extract_digest_challenge,
     inject_authorization,
+    mask_sensitive,
     parse_digest_challenge,
+    parse_rtsp_target_url,
+    rewrite_client_rtsp_message,
+    rewrite_rtsp_request_uri,
 )
 
 
@@ -40,9 +46,11 @@ def test_build_digest_authorization_md5():
     assert 'username="admin"' in auth
 
 
-def test_build_digest_authorization_without_qop():
-    challenge = {"realm": "Cam", "nonce": "n"}
+def test_build_digest_authorization_qop_token_split():
+    # qop="auth-int" must NOT match "auth"
+    challenge = {"realm": "Cam", "nonce": "n", "qop": "auth-int"}
     auth = build_digest_authorization("OPTIONS", "rtsp://c/cam1", "u", "p", challenge, 1)
+    assert "qop=auth" not in auth
     ha1 = _md5("u:Cam:p")
     ha2 = _md5("OPTIONS:rtsp://c/cam1")
     expected = _md5(f"{ha1}:n:{ha2}")
@@ -66,3 +74,66 @@ def test_inject_authorization_replaces_existing():
     assert b"Authorization: Basic old" not in out
     assert b"Authorization: Digest new" in out
     assert out.endswith(b"\r\n\r\n")
+
+
+def test_rewrite_preserves_query_and_content_base():
+    # CRIT-06: Dahua URL with query params ?channel=1&subtype=0
+    desc_uri = rewrite_rtsp_request_uri(
+        method="DESCRIBE",
+        client_uri="rtsp://rtsp-proxy:8555/cam1",
+        target_scheme="rtsp",
+        target_host="192.168.1.108",
+        target_port=554,
+        target_path="/cam/realmonitor",
+        target_query="channel=1&subtype=0",
+    )
+    assert desc_uri == "rtsp://192.168.1.108:554/cam/realmonitor?channel=1&subtype=0"
+
+    # Extract Content-Base from DESCRIBE response and rewrite SETUP trackID=0
+    describe_200 = (
+        b"RTSP/1.0 200 OK\r\n"
+        b"CSeq: 2\r\n"
+        b"Content-Base: rtsp://192.168.1.108:554/cam/realmonitor?channel=1&subtype=0/\r\n"
+        b"Content-Length: 0\r\n\r\n"
+    )
+    cb = extract_content_base(describe_200)
+    assert cb == "rtsp://192.168.1.108:554/cam/realmonitor?channel=1&subtype=0/"
+
+    setup_msg = b"SETUP rtsp://rtsp-proxy:8555/cam1/trackID=0 RTSP/1.0\r\nCSeq: 3\r\n\r\n"
+    rewritten_setup = rewrite_client_rtsp_message(
+        setup_msg,
+        "192.168.1.108",
+        554,
+        "/cam/realmonitor",
+        None,
+        target_scheme="rtsp",
+        target_query="channel=1&subtype=0",
+        content_base=cb,
+    )
+    assert (
+        b"SETUP rtsp://192.168.1.108:554/cam/realmonitor/trackID=0?channel=1&subtype=0 RTSP/1.0"
+        in rewritten_setup
+    )
+
+
+def test_parse_rtsps_and_special_passwords():
+    parsed = parse_rtsp_target_url("rtsps://admin:pa@ss#1?v=2@192.168.1.50/Streaming/Channels/101?transportmode=unicast")
+    assert parsed is not None
+    assert parsed["scheme"] == "rtsps"
+    assert parsed["port"] == 322
+    assert parsed["host"] == "192.168.1.50"
+    assert parsed["username"] == "admin"
+    assert parsed["password"] == "pa@ss#1?v=2"
+    assert parsed["query"] == "transportmode=unicast"
+
+    empty_pw = parse_rtsp_target_url("rtsp://admin:@192.168.1.60:554/live")
+    assert empty_pw is not None
+    assert empty_pw["has_user"] is True
+    assert empty_pw["username"] == "admin"
+    assert empty_pw["password"] == ""
+
+    masked = mask_sensitive("DESCRIBE rtsp://admin:1234#secret@192.168.1.50:554/live RTSP/1.0")
+    assert "1234" not in masked
+    assert "secret" not in masked
+    assert "rtsp://***:***@192.168.1.50:554/live" in masked
+    evict_url_cache("1")

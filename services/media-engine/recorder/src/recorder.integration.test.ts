@@ -8,8 +8,8 @@ import { FFmpegSupervisor } from "./supervisor.js";
 import { probeVideo } from "./probe.js";
 import { reconcileOrphanRecordings } from "./reconciler.js";
 
-dotenv.config({ path: path.resolve(process.cwd(), ".env") });
-dotenv.config({ path: path.resolve(process.cwd(), "../../../.env") });
+dotenv.config({ path: path.resolve(process.cwd(), ".env"), quiet: true });
+dotenv.config({ path: path.resolve(process.cwd(), "../../../.env"), quiet: true });
 
 // Live-camera/ffmpeg integration suite. It requires a real RTSP source; run it
 // explicitly with LIVE_RTSP_URL=rtsp://... pnpm test. The unit suite is the default.

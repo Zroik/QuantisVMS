@@ -207,3 +207,55 @@ def test_consumer_loop_resilience_and_watchdog():
     pipeline._consumer_loop()
     assert calls == 2
     assert pipeline.consumer_errors == 1
+
+
+def test_partition_boxes_for_slice_remaps_and_filters():
+    """HIGH-16: partition_boxes_for_slice isolates vertical bands and remaps y coordinates."""
+    from src.worker import partition_boxes_for_slice
+
+    boxes = [
+        {"cls": 0, "conf": 0.90, "x1": 0.1, "y1": 0.10, "x2": 0.3, "y2": 0.40},  # cy=0.25 -> slice 0
+        {"cls": 2, "conf": 0.85, "x1": 0.5, "y1": 0.60, "x2": 0.8, "y2": 0.90},  # cy=0.75 -> slice 1
+    ]
+
+    top = partition_boxes_for_slice(boxes, slice_index=0, split_count=2, allowed_classes={0, 2}, confidence_threshold=0.5)
+    assert len(top) == 1
+    assert top[0]["cls"] == 0
+    assert top[0]["y1"] == 0.20
+    assert top[0]["y2"] == 0.80
+    assert top[0]["slice_remapped"] is True
+
+    bottom = partition_boxes_for_slice(boxes, slice_index=1, split_count=2, allowed_classes={2}, confidence_threshold=0.5)
+    assert len(bottom) == 1
+    assert bottom[0]["cls"] == 2
+    assert bottom[0]["y1"] == 0.20
+    assert bottom[0]["y2"] == 0.80
+
+    filtered_out = partition_boxes_for_slice(boxes, slice_index=1, split_count=2, allowed_classes={0}, confidence_threshold=0.5)
+    assert filtered_out == []
+
+
+def test_apply_ai_config_nested_weights_persists_for_new_and_existing_cameras(monkeypatch):
+    """HIGH-13: apply_ai_config honors nested weights dict for existing and newly added pipelines."""
+    from src.worker import CameraWorkerPipeline, VisionWorkerManager
+
+    monkeypatch.setattr(CameraWorkerPipeline, "start", lambda self: None)
+    monkeypatch.setattr(CameraWorkerPipeline, "stop", lambda self: None)
+
+    manager = VisionWorkerManager(model_path="yolov8n.pt")
+    manager.apply_ai_config({
+        "inferenceFps": 12,
+        "confidenceThreshold": 0.42,
+        "weights": {"person": 5, "vehicle": 4, "pet": 2, "other": 1},
+    })
+
+    manager.add_camera(10, "rtsp://127.0.0.1:8554/cam10")
+    p10 = manager.pipelines[10]
+    assert p10.activity_indexer.person_weight == 5.0
+    assert p10.activity_indexer.vehicle_weight == 4.0
+    assert p10.activity_indexer.pet_weight == 2.0
+    assert p10.activity_indexer.other_weight == 1.0
+
+    manager.apply_ai_config({"weights": {"person": 7}})
+    assert p10.activity_indexer.person_weight == 7.0
+    assert p10.activity_indexer.vehicle_weight == 4.0

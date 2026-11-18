@@ -1019,6 +1019,12 @@ dev = [
     { name = "ruff" },
 ]
 
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+    { name = "ruff" },
+]
+
 [package.metadata]
 requires-dist = [
     { name = "av", specifier = ">=19.0.0" },
@@ -1032,3 +1038,9 @@ requires-dist = [
     { name = "ultralytics", specifier = ">=8.4.0" },
 ]
 provides-extras = ["dev"]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "pytest", specifier = ">=8.0.0" },
+    { name = "ruff", specifier = ">=0.17.0" },
+]

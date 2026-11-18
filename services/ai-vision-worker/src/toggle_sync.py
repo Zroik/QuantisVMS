@@ -52,14 +52,10 @@ class ToggleSynchronizer:
                     )
 
     def get_state(self, camera_id: int) -> CameraClassState:
-        """
-        Get current class toggle state for a camera.
-        If camera has not been initialized yet, returns default state.
-        """
+        """Get current class toggle state for a camera (initializes default if unseen)."""
         with self._lock:
             state = self._states.get(camera_id)
             if state is None:
-                # Return standard default per Spec §6.1
                 state = CameraClassState(
                     camera_id=camera_id,
                     active_classes=list(DEFAULT_ACTIVE_CLASS_IDS),
@@ -112,24 +108,42 @@ class ToggleSynchronizer:
 
     def reconcile_camera(self, redis_client: Any, camera_id: int) -> bool:
         """
-        Reconcile a single camera's state by reading keys cam:{id}:classes and cam:{id}:conf.
-        Returns True if state was found and updated/reconciled.
+        Reconcile a single camera's state by reading keys cam:{id}:classes, cam:{id}:conf, and cam:{id}:rev.
+        Returns True if state was found and reconciled.
         """
         try:
-            classes_key = f"cam:{camera_id}:classes"
-            conf_key = f"cam:{camera_id}:conf"
+            keys = [f"cam:{camera_id}:classes", f"cam:{camera_id}:conf", f"cam:{camera_id}:rev"]
+            raw_classes = None
+            raw_conf = None
+            raw_rev = None
+            used_mget = False
+            if hasattr(redis_client, "mget"):
+                mget_vals = redis_client.mget(keys)
+                if isinstance(mget_vals, (list, tuple)) and len(mget_vals) == 3:
+                    raw_classes, raw_conf, raw_rev = mget_vals
+                    used_mget = True
+            if not used_mget:
+                raw_classes = redis_client.get(keys[0])
+                raw_conf = redis_client.get(keys[1])
+                raw_rev = redis_client.get(keys[2])
 
-            raw_classes = redis_client.get(classes_key)
-            raw_conf = redis_client.get(conf_key)
-
-            if raw_classes is None and raw_conf is None:
+            if raw_classes is None and raw_conf is None and raw_rev is None:
                 return False
+
+            redis_rev: int | None = None
+            if raw_rev is not None:
+                if isinstance(raw_rev, bytes):
+                    raw_rev = raw_rev.decode("utf-8")
+                redis_rev = int(raw_rev)
 
             with self._lock:
                 current = self._states.get(camera_id)
                 cur_classes = current.active_classes if current else list(DEFAULT_ACTIVE_CLASS_IDS)
-                cur_conf = current.confidence_threshold if current else 0.35
+                cur_conf = current.confidence_threshold if current else self.default_confidence
                 cur_rev = current.rev if current else 0
+
+                if redis_rev is not None and redis_rev < cur_rev:
+                    return False
 
                 if raw_classes is not None:
                     if isinstance(raw_classes, bytes):
@@ -142,12 +156,12 @@ class ToggleSynchronizer:
                         raw_conf = raw_conf.decode("utf-8")
                     cur_conf = float(raw_conf)
 
-                # Reconciled state preserves or increments rev
+                next_rev = redis_rev if redis_rev is not None else cur_rev
                 self._states[camera_id] = CameraClassState(
                     camera_id=camera_id,
                     active_classes=cur_classes,
                     confidence_threshold=cur_conf,
-                    rev=cur_rev,
+                    rev=next_rev,
                 )
             return True
         except (redis.RedisError, json.JSONDecodeError, ValueError, KeyError, OSError, TypeError) as exc:
@@ -168,10 +182,7 @@ class ToggleSynchronizer:
         channel: str = "ai:toggle",
         stop_event: threading.Event | None = None,
     ) -> None:
-        """
-        Listen to Redis pub/sub channel 'ai:toggle' and apply updates.
-        Blocks until stop_event is set or exception occurs.
-        """
+        """Listen to Redis pub/sub channel 'ai:toggle' and apply updates."""
         pubsub = redis_client.pubsub()
         pubsub.subscribe(channel)
         logger.info("Subscribed to Redis channel '%s'", channel)
@@ -201,9 +212,7 @@ class ToggleSynchronizer:
         stop_event: threading.Event,
         interval_sec: float = 5.0,
     ) -> None:
-        """
-        Periodically reconcile active classes and confidence thresholds every 5 seconds (Spec §6.2).
-        """
+        """Periodically reconcile active classes, confidence, and rev every 5 seconds (Spec §6.2)."""
         while not stop_event.is_set():
             try:
                 cids = camera_ids_provider()

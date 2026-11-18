@@ -3,10 +3,10 @@
   "version": "1.0.0",
   "private": true,
   "scripts": {
-    "verify": "pnpm -r --workspace-concurrency=1 run verify && uv run --directory services/ai-vision-worker --with pytest,ruff pytest && uv run --directory services/ai-vision-worker --with pytest,ruff ruff check .",
+    "verify": "pnpm -r --workspace-concurrency=1 run verify && uv run --python 3.12 --directory services/ai-vision-worker --with pytest,ruff pytest && uv run --python 3.12 --directory services/ai-vision-worker --with pytest,ruff ruff check . && uv run --python 3.12 --directory services/media-engine/rtsp-proxy --with pytest,ruff,cryptography,redis pytest && uv run --python 3.12 --directory services/media-engine/rtsp-proxy --with ruff ruff check .",
     "verify-gpu": "pnpm -r run verify-gpu",
-    "test": "pnpm -r --workspace-concurrency=1 run test && uv run --directory services/ai-vision-worker --with pytest pytest",
-    "lint": "pnpm -r run lint && uv run --directory services/ai-vision-worker --with ruff ruff check .",
+    "test": "pnpm -r --workspace-concurrency=1 run test && uv run --python 3.12 --directory services/ai-vision-worker --with pytest pytest && uv run --python 3.12 --directory services/media-engine/rtsp-proxy --with pytest,cryptography,redis pytest",
+    "lint": "pnpm -r run lint && uv run --python 3.12 --directory services/ai-vision-worker --with ruff ruff check . && uv run --python 3.12 --directory services/media-engine/rtsp-proxy --with ruff ruff check .",
     "typecheck": "pnpm -r run typecheck",
     "build": "pnpm -r run build",
     "env": "node scripts/gen-env.mjs",

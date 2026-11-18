@@ -1,64 +1,141 @@
-"""YOLO26 Detector Engine Runner with Dynamic Class Filtering (Spec §8.2, Errata E3, Gates G2.1, G2.2, G2.3)."""
+"""YOLO Detector Engine Runner with Dynamic Class Filtering & TensorRT Cache (Spec §8.2, Errata E3)."""
 
+import hashlib
+import inspect
 import logging
 import os
+import shutil
 import threading
 import time
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 import numpy as np
+import ultralytics
 from ultralytics import YOLO
 
 logger = logging.getLogger(__name__)
 
 
+def _compute_gpu_fingerprint() -> str:
+    gpu_name = "cpu"
+    arch = "cpu"
+    trt_ver = "none"
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            gpu_name = torch.cuda.get_device_name(0)
+            major, minor = torch.cuda.get_device_capability(0)
+            arch = f"sm{major}{minor}"
+    except (ImportError, RuntimeError) as exc:
+        logger.debug("CUDA device query unavailable for TensorRT fingerprint: %s", exc)
+
+    try:
+        import tensorrt as trt  # type: ignore[import-not-found]
+
+        trt_ver = str(getattr(trt, "__version__", "unknown"))
+    except ImportError:
+        trt_ver = "notrt"
+
+    ultra_ver = str(getattr(ultralytics, "__version__", "unknown"))
+    digest = hashlib.sha256(f"{gpu_name}:{arch}:{trt_ver}:{ultra_ver}".encode()).hexdigest()[:12]
+    return f"{arch}_{digest}"
+
+
 class YOLODetector:
     """
     Supervises a single loaded YOLO instance.
-    Supports dynamic sub-second class filtering by passing classes=<ids> to predict()
-    without reloading or recreating the model (Spec §8.2, Errata E3).
+    Supports optional GPU-fingerprinted TensorRT .engine caching in /data/models
+    and dynamic sub-second class filtering via classes=<ids> without reloading (Spec §8.2).
     """
 
-    def __init__(self, model_path: str = "yolov8n.pt", device: str | None = None) -> None:
+    def __init__(
+        self,
+        model_path: str = "yolov8n.pt",
+        device: str | None = None,
+        enable_tensorrt: bool | None = None,
+        cache_dir: str | None = None,
+    ) -> None:
         self.model_path = model_path
         if device is None:
             try:
                 import torch
+
                 self.device = "cuda:0" if torch.cuda.is_available() else "cpu"
             except (ImportError, RuntimeError):
                 self.device = "cpu"
         else:
             self.device = device
 
-        logger.info("Loading YOLO model from %s on device %s...", model_path, self.device)
-        self.model = YOLO(model_path)
-        if self.device.startswith("cuda"):
+        trt_enabled = (
+            enable_tensorrt
+            if enable_tensorrt is not None
+            else os.getenv("ENABLE_TENSORRT", "false").lower() == "true"
+        )
+        models_dir = cache_dir or os.getenv("MODEL_CACHE_DIR", "/data/models")
+        self.backend_format = "pytorch"
+        effective_model_path = model_path
+
+        if trt_enabled and self.device.startswith("cuda") and not model_path.endswith(".engine"):
+            cached_engine = self._resolve_or_build_tensorrt_engine(model_path, models_dir)
+            if cached_engine is not None:
+                effective_model_path = cached_engine
+                self.backend_format = "tensorrt"
+
+        logger.info(
+            "Loading YOLO model from %s on device %s (backend=%s)...",
+            effective_model_path,
+            self.device,
+            self.backend_format,
+        )
+        self.model = YOLO(effective_model_path)
+        if self.device.startswith("cuda") and self.backend_format == "pytorch":
             try:
                 self.model.to(self.device)
-            except (RuntimeError, ValueError) as e:
-                # Falling back here matters: predict() is called with
-                # device=self.device on every frame, so leaving "cuda:0" set
-                # after a failed move would raise a RuntimeError per frame.
-                logger.warning("Could not move model to %s (%s); falling back to CPU", self.device, e)
+            except (RuntimeError, ValueError) as exc:
+                logger.warning("Could not move model to %s (%s); falling back to CPU", self.device, exc)
                 self.device = "cpu"
+
         self._seq_by_camera: dict[int, int] = {}
         self._inference_lock = threading.Lock()
-        logger.info(
-            "YOLO model loaded successfully. Classes count: %d",
-            len(self.model.names),
-        )
+        logger.info("YOLO model loaded successfully. Classes count: %d", len(self.model.names))
+
+    def _resolve_or_build_tensorrt_engine(self, source_pt: str, cache_dir: str) -> str | None:
+        """Return cached TensorRT .engine path in cache_dir, exporting once if missing."""
+        try:
+            stem = Path(source_pt).stem
+            fp = _compute_gpu_fingerprint()
+            half = os.getenv("TENSORRT_FP16", "true").lower() != "false"
+            prec = "fp16" if half else "fp32"
+            os.makedirs(cache_dir, exist_ok=True)
+            target_engine = os.path.join(cache_dir, f"{stem}_{fp}_{prec}.engine")
+            if os.path.exists(target_engine) and os.path.getsize(target_engine) > 1024:
+                logger.info("Using cached TensorRT engine: %s", target_engine)
+                return target_engine
+
+            logger.info("Exporting TensorRT engine to %s (half=%s)...", target_engine, half)
+            exporter = YOLO(source_pt)
+            export_kwargs: dict[str, Any] = {"format": "engine", "device": 0, "imgsz": 640}
+            sig = inspect.signature(exporter.export)
+            if "half" in sig.parameters:
+                export_kwargs["half"] = half
+            exported_path = str(exporter.export(**export_kwargs))
+            if exported_path and os.path.exists(exported_path):
+                if os.path.abspath(exported_path) != os.path.abspath(target_engine):
+                    shutil.move(exported_path, target_engine)
+                return target_engine
+        except (ImportError, RuntimeError, OSError, ValueError, TypeError) as exc:
+            logger.warning("TensorRT engine export unavailable (%s); continuing with PyTorch", exc)
+        return None
 
     def get_class_names(self) -> dict[int, str]:
         """Return the mapping of class IDs to class names (Gate G2.1)."""
-        # Ensure integer keys
         return {int(k): str(v) for k, v in self.model.names.items()}
 
     def normalize_box(self, box: Any, img_w: int, img_h: int) -> dict[str, Any]:
-        """
-        Extract and normalize bounding box coordinates to [0.0, 1.0] range (Gate G2.2).
-        Clamps coordinates to guarantee strict adherence to [0.0, 1.0].
-        """
+        """Extract and normalize bounding box coordinates to [0.0, 1.0] range (Gate G2.2)."""
         cls_id = int(box.cls[0])
         conf = float(box.conf[0])
 
@@ -68,7 +145,6 @@ class YOLODetector:
         x2_px = float(raw_xyxy[2])
         y2_px = float(raw_xyxy[3])
 
-        # Normalize and clamp
         x1 = max(0.0, min(1.0, x1_px / max(1, img_w)))
         y1 = max(0.0, min(1.0, y1_px / max(1, img_h)))
         x2 = max(0.0, min(1.0, x2_px / max(1, img_w)))
@@ -92,20 +168,13 @@ class YOLODetector:
         confidence_threshold: float = 0.35,
         capture_ts_ms: int | None = None,
     ) -> dict[str, Any]:
-        """
-        Perform detection on a single frame.
-        - seq is incremented contiguously per camera.
-        - active_classes empty returns empty boxes immediately without GPU forward pass.
-        - Errata E3: classes=<active_classes> and conf=<threshold> passed to predict; no nms=False.
-        """
+        """Perform detection on a single frame with dynamic class filtering."""
         frame_ts_ms = capture_ts_ms if capture_ts_ms is not None else int(time.time() * 1000)
 
         with self._inference_lock:
-            # Contiguous sequence counter per camera (Gate G2.3)
             cur_seq = self._seq_by_camera.get(camera_id, 0) + 1
             self._seq_by_camera[camera_id] = cur_seq
 
-            # Optimization: if no classes are active, return empty detections immediately
             if not active_classes:
                 return {
                     "camera_id": camera_id,
@@ -133,9 +202,6 @@ class YOLODetector:
             except RuntimeError as exc:
                 if self.device == "cpu":
                     raise
-                # The GPU may disappear at runtime (driver reset, OOM, container
-                # losing the device). Retry once on CPU and stay there instead of
-                # failing every subsequent frame.
                 logger.warning("Inference failed on %s (%s); retrying on CPU", self.device, exc)
                 self.device = "cpu"
                 predict_kwargs["device"] = "cpu"
@@ -154,22 +220,3 @@ class YOLODetector:
             "boxes": boxes,
             "latency_ms": inference_duration_ms,
         }
-
-    def export_engine(
-        self,
-        target_path: str,
-        half: bool = True,
-        device: int | str = 0,
-    ) -> str:
-        """
-        Export YOLO model to TensorRT engine cached in /data/models (Spec §8.2, Errata E3).
-        """
-        os.makedirs(os.path.dirname(os.path.abspath(target_path)), exist_ok=True)
-        logger.info("Exporting YOLO model to TensorRT engine format: %s (half=%s)", target_path, half)
-        with self._inference_lock:
-            exported = self.model.export(
-                format="engine",
-                half=half,
-                device=device,
-            )
-        return str(exported)

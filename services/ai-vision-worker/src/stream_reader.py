@@ -103,12 +103,14 @@ class CameraStreamReader:
         rtsp_url: str,
         target_fps: float = 10.0,
         max_reconnect_backoff_sec: float = 30.0,
+        rtsp_transport: str = "tcp",
     ) -> None:
         self.camera_id = camera_id
         self.rtsp_url = rtsp_url
         self.target_fps = target_fps
         self.sample_interval_sec = 1.0 / max(0.1, target_fps)
         self.max_reconnect_backoff_sec = max_reconnect_backoff_sec
+        self.rtsp_transport = "udp" if str(rtsp_transport).lower() == "udp" else "tcp"
 
         self._last_sample_ts: float = -float("inf")
         self.last_frame_ts: float = 0.0
@@ -118,6 +120,10 @@ class CameraStreamReader:
         """Dynamically update target sampling FPS."""
         self.target_fps = max(0.1, min(60.0, float(target_fps)))
         self.sample_interval_sec = 1.0 / self.target_fps
+
+    def set_rtsp_transport(self, transport: str) -> None:
+        """Dynamically update RTSP transport preference for next connect."""
+        self.rtsp_transport = "udp" if str(transport).lower() == "udp" else "tcp"
 
     def should_sample_frame(self, timestamp: float) -> bool:
         """Determine if a frame at given timestamp should be sampled at AI_FPS."""
@@ -180,7 +186,7 @@ class CameraStreamReader:
                 # an otherwise healthy stream.
                 container = _av.open(
                     self.rtsp_url,
-                    options={"rtsp_transport": "tcp", "timeout": "15000000"},
+                    options={"rtsp_transport": self.rtsp_transport, "timeout": "15000000"},
                 )
                 container_holder["ref"] = container
                 video_stream = next((s for s in container.streams if s.type == "video"), None)

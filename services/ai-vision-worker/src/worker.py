@@ -21,10 +21,60 @@ from src.toggle_sync import ToggleSynchronizer
 logger = logging.getLogger(__name__)
 
 
+def partition_boxes_for_slice(
+    boxes: Sequence[dict[str, Any]],
+    slice_index: int,
+    split_count: int,
+    allowed_classes: set[int],
+    confidence_threshold: float,
+) -> list[dict[str, Any]]:
+    """Filter and vertically remap normalized boxes belonging to slice_index of split_count."""
+    if split_count <= 1:
+        return [
+            b
+            for b in boxes
+            if int(b["cls"]) in allowed_classes and float(b["conf"]) >= confidence_threshold
+        ]
+
+    min_y = slice_index / split_count
+    max_y = (slice_index + 1) / split_count
+    remapped: list[dict[str, Any]] = []
+
+    for b in boxes:
+        cls_id = int(b["cls"])
+        conf = float(b["conf"])
+        if cls_id not in allowed_classes or conf < confidence_threshold:
+            continue
+        y1 = float(b["y1"])
+        y2 = float(b["y2"])
+        cy = (y1 + y2) / 2.0
+        in_band = (min_y <= cy < max_y) or (slice_index == split_count - 1 and cy == max_y)
+        if not in_band:
+            continue
+
+        rel_y1 = round(max(0.0, min(1.0, (y1 - min_y) * split_count)), 4)
+        rel_y2 = round(max(0.0, min(1.0, (y2 - min_y) * split_count)), 4)
+        x1 = round(float(b["x1"]), 4)
+        x2 = round(float(b["x2"]), 4)
+        remapped.append(
+            {
+                "cls": cls_id,
+                "conf": conf,
+                "x1": x1,
+                "y1": rel_y1,
+                "x2": x2,
+                "y2": rel_y2,
+                "box": [x1, rel_y1, x2, rel_y2],
+                "slice_remapped": True,
+            }
+        )
+    return remapped
+
+
 class CameraWorkerPipeline:
     """
-    Coordinates streaming, dynamic class-filtered detection, Redis publication,
-    forensic activity indexing, and event deduplication for a single camera.
+    Coordinates streaming, dynamic class-filtered detection, multi-sensor slice partitioning,
+    Redis publication, forensic activity indexing, and event deduplication for a camera.
     """
 
     def __init__(
@@ -38,6 +88,9 @@ class CameraWorkerPipeline:
         db_connection: Any = None,
         window_duration_sec: int = 20,
         target_fps: float = 10.0,
+        rtsp_transport: str = "tcp",
+        split_count: int = 1,
+        child_slices: Sequence[dict[str, Any]] | None = None,
     ) -> None:
         self.camera_id = camera_id
         self.rtsp_url = rtsp_url
@@ -60,38 +113,89 @@ class CameraWorkerPipeline:
             camera_id=camera_id,
             rtsp_url=rtsp_url,
             target_fps=target_fps,
+            rtsp_transport=rtsp_transport,
         )
         self.frame_queue = FrameQueue(maxsize=2)
+
+        self._slices_lock = threading.Lock()
+        self._split_count = max(1, int(split_count))
+        self._child_slices: list[dict[str, Any]] = list(child_slices or [])
 
         self._stop_event = threading.Event()
         self._reader_thread: threading.Thread | None = None
         self._consumer_thread: threading.Thread | None = None
         self.current_recording_id: int | None = None
+        self._recording_lookup_ts: float = 0.0
         self.consumer_errors: int = 0
         self.dropped_activity_windows: int = 0
         self._buffered_windows: list[ActivityWindow] = []
 
+    def set_slices(self, split_count: int, child_slices: Sequence[dict[str, Any]]) -> None:
+        with self._slices_lock:
+            self._split_count = max(1, int(split_count))
+            self._child_slices = list(child_slices)
+
+    def get_slice_ids(self) -> list[int]:
+        with self._slices_lock:
+            return [int(s["id"]) for s in self._child_slices if "id" in s]
+
+    def notify_recording_status(self, recording_id: int, status: str) -> None:
+        if status == "RECORDING":
+            self.current_recording_id = int(recording_id)
+            self._recording_lookup_ts = time.time()
+        elif self.current_recording_id == int(recording_id):
+            self.current_recording_id = None
+            self._recording_lookup_ts = 0.0
+
     def is_reader_alive(self) -> bool:
-        """Return True if the stream reader thread is currently alive."""
         return bool(self._reader_thread and self._reader_thread.is_alive())
 
     def is_consumer_alive(self) -> bool:
-        """Return True if the frame consumer thread is currently alive."""
         return bool(self._consumer_thread and self._consumer_thread.is_alive())
 
     def _reconnect_db_safely(self) -> None:
-        """Attempt to ping/reconnect MySQL connection after a socket timeout or operational error."""
         if self.db_connection is not None and hasattr(self.db_connection, "ping"):
             try:
                 self.db_connection.ping(reconnect=True)
             except (pymysql.MySQLError, OSError) as exc:
                 logger.warning("DB reconnect failed for camera %d: %s", self.camera_id, exc)
 
+    def _resolve_active_recording_id(self, timestamp: float) -> int | None:
+        """Resolve active RECORDING row immediately so early detections never write recording_id=NULL."""
+        if self.db_connection is None:
+            return self.current_recording_id
+        if self.current_recording_id is not None and (timestamp - self._recording_lookup_ts) < 5.0:
+            return self.current_recording_id
+
+        lock = self._db_lock or threading.Lock()
+        try:
+            with lock:
+                self._reconnect_db_safely()
+                with self.db_connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT id, UNIX_TIMESTAMP(started_at) AS start_ts
+                        FROM recordings
+                        WHERE camera_id = %s
+                          AND status = 'RECORDING'
+                        ORDER BY started_at DESC, id DESC
+                        LIMIT 1
+                        """,
+                        (self.camera_id,),
+                    )
+                    row = cursor.fetchone()
+                    if isinstance(row, dict) and row.get("id"):
+                        self.current_recording_id = int(row["id"])
+                        if row.get("start_ts") is not None:
+                            self.activity_indexer.set_recording_start_ts(float(row["start_ts"]))
+                    elif isinstance(row, (list, tuple)) and len(row) > 0 and row[0]:
+                        self.current_recording_id = int(row[0])
+                self._recording_lookup_ts = timestamp
+        except (pymysql.MySQLError, OSError, ValueError, TypeError, KeyError, IndexError) as exc:
+            logger.debug("Active recording lookup skipped for camera %d: %s", self.camera_id, exc)
+        return self.current_recording_id
+
     def _persist_single_window(self, window: ActivityWindow, is_retry: bool = False) -> bool:
-        """
-        Attempt to match an activity window against a time-contained recording row and persist it.
-        Returns True if persisted, False if no time-contained recording row matched.
-        """
         win_start_epoch = (
             float(window.window_start_ts)
             if getattr(window, "window_start_ts", 0.0) > 0
@@ -126,7 +230,6 @@ class CameraWorkerPipeline:
                     rec_started_at = row[1] if len(row) > 1 else None
                     rec_ended_at = row[2] if len(row) > 2 else None
 
-        # Verify strict time containment even if mock cursor returned an unfiltered row
         if not rec_id:
             return False
         if rec_started_at is not None and win_start_epoch < float(rec_started_at):
@@ -184,18 +287,14 @@ class CameraWorkerPipeline:
         return True
 
     def flush_activity_window(self, window: ActivityWindow) -> None:
-        """Upsert completed activity window into MySQL recording_activity_windows table."""
         if self.db_connection is None:
             return
 
         lock = self._db_lock or threading.Lock()
         try:
-            # The whole read-modify-write sequence runs under the shared
-            # connection lock: pymysql connections are not thread-safe.
             with lock:
                 self._reconnect_db_safely()
 
-                # First attempt any buffered windows from the previous flush cycle
                 if self._buffered_windows:
                     pending = list(self._buffered_windows)
                     self._buffered_windows.clear()
@@ -209,14 +308,8 @@ class CameraWorkerPipeline:
                             )
 
                 if not self._persist_single_window(window, is_retry=False):
-                    # Buffer once for the next flush cycle in case of slight recorder insert lag
                     if len(self._buffered_windows) < 5:
                         self._buffered_windows.append(window)
-                        logger.debug(
-                            "Buffered activity window (ts=%.1f) for camera %d awaiting active recording row",
-                            getattr(window, "window_start_ts", window.start_offset_sec),
-                            self.camera_id,
-                        )
                     else:
                         self.dropped_activity_windows += 1
                         logger.warning(
@@ -232,7 +325,6 @@ class CameraWorkerPipeline:
             logger.error("Failed to flush activity window to MySQL: %s", exc)
 
     def flush_detection_event(self, event: dict[str, Any]) -> bool:
-        """Insert detection event into MySQL ai_detection_events table. Returns True if committed."""
         if self.db_connection is None:
             return True
 
@@ -270,83 +362,133 @@ class CameraWorkerPipeline:
             logger.error("Failed to flush detection event to MySQL: %s", exc)
             return False
 
+    def _publish_detections(self, target_camera_id: int, seq: int, frame_ts_ms: int, boxes: Sequence[dict[str, Any]]) -> None:
+        if self.redis_client is None:
+            return
+        try:
+            publish_payload = {
+                "camera_id": target_camera_id,
+                "seq": seq,
+                "frame_ts_ms": frame_ts_ms,
+                "boxes": [
+                    {
+                        "cls": b["cls"],
+                        "conf": b["conf"],
+                        "x1": b["x1"],
+                        "y1": b["y1"],
+                        "x2": b["x2"],
+                        "y2": b["y2"],
+                        **({"slice_remapped": True} if b.get("slice_remapped") else {}),
+                    }
+                    for b in boxes
+                ],
+            }
+            self.redis_client.publish("ai:detections", json.dumps(publish_payload))
+        except (redis.RedisError, OSError, TypeError, ValueError) as exc:
+            logger.error("Failed to publish ai:detections to Redis: %s", exc)
+
     def process_single_frame(
         self,
         frame: np.ndarray,
         timestamp: float,
     ) -> dict[str, Any]:
-        """
-        Process a single decoded frame through the vision worker pipeline:
-        1. Fetch dynamic class toggle state
-        2. Execute YOLO detection without reloading model
-        3. Publish ai:detections to Redis
-        4. Update activity indexer and flush any closed windows
-        5. Check event deduplicator and flush events
-        """
-        state = self.toggle_sync.get_state(self.camera_id)
+        parent_state = self.toggle_sync.get_state(self.camera_id)
         capture_ts_ms = int(timestamp * 1000)
 
-        # 1. Dynamic YOLO inference
+        with self._slices_lock:
+            split_count = self._split_count
+            child_slices = list(self._child_slices)
+
+        if split_count <= 1 or not child_slices:
+            dets = self.detector.detect_frame(
+                camera_id=self.camera_id,
+                frame=frame,
+                active_classes=parent_state.active_classes,
+                confidence_threshold=parent_state.confidence_threshold,
+                capture_ts_ms=capture_ts_ms,
+            )
+            self._publish_detections(self.camera_id, dets["seq"], dets["frame_ts_ms"], dets["boxes"])
+
+            closed_windows = self.activity_indexer.add_frame(timestamp, dets["boxes"])
+            for win in closed_windows:
+                self.flush_activity_window(win)
+
+            if dets["boxes"]:
+                rec_id = self._resolve_active_recording_id(timestamp)
+                for box in dets["boxes"]:
+                    event = self.event_dedup.process_detection(
+                        camera_id=self.camera_id,
+                        recording_id=rec_id,
+                        detection=box,
+                        timestamp=timestamp,
+                        confidence_threshold=parent_state.confidence_threshold,
+                    )
+                    if event is not None:
+                        committed = self.flush_detection_event(event)
+                        if not committed:
+                            self.event_dedup.revert_cooldown(self.camera_id, event["class_id"])
+            return dets
+
+        # Split-camera path (HIGH-16): run 1 forward pass with union of classes & min confidence,
+        # then partition and publish per-slice detections + per-slice events!
+        slice_targets: list[tuple[int, int]] = [(self.camera_id, 0)]
+        for s in child_slices:
+            slice_targets.append((int(s["id"]), int(s.get("slice_index", 1))))
+
+        union_classes: set[int] = set()
+        min_conf = 1.0
+        states_by_cam: dict[int, Any] = {}
+        for cam_id, _ in slice_targets:
+            st = self.toggle_sync.get_state(cam_id)
+            states_by_cam[cam_id] = st
+            union_classes.update(st.active_classes)
+            min_conf = min(min_conf, st.confidence_threshold)
+
         dets = self.detector.detect_frame(
             camera_id=self.camera_id,
             frame=frame,
-            active_classes=state.active_classes,
-            confidence_threshold=state.confidence_threshold,
+            active_classes=sorted(union_classes),
+            confidence_threshold=min_conf if union_classes else 0.35,
             capture_ts_ms=capture_ts_ms,
         )
 
-        # 2. Redis publication to 'ai:detections'
-        if self.redis_client is not None:
-            try:
-                publish_payload = {
-                    "camera_id": dets["camera_id"],
-                    "seq": dets["seq"],
-                    "frame_ts_ms": dets["frame_ts_ms"],
-                    # One canonical wire shape; the dashboard normalizes x1..y2.
-                    "boxes": [
-                        {
-                            "cls": b["cls"],
-                            "conf": b["conf"],
-                            "x1": b["x1"],
-                            "y1": b["y1"],
-                            "x2": b["x2"],
-                            "y2": b["y2"],
-                        }
-                        for b in dets["boxes"]
-                    ],
-                }
-                self.redis_client.publish("ai:detections", json.dumps(publish_payload))
-            except (redis.RedisError, OSError, TypeError, ValueError) as exc:
-                logger.error("Failed to publish ai:detections to Redis: %s", exc)
-
-        # 3. Activity Indexer aggregation
+        # Activity indexer indexes the composite recording under parent camera_id
         closed_windows = self.activity_indexer.add_frame(timestamp, dets["boxes"])
         for win in closed_windows:
             self.flush_activity_window(win)
 
-        # 4. Event deduplication ([PH3-03])
-        for box in dets["boxes"]:
-            event = self.event_dedup.process_detection(
-                camera_id=self.camera_id,
-                recording_id=self.current_recording_id,
-                detection=box,
-                timestamp=timestamp,
-                confidence_threshold=state.confidence_threshold,
+        rec_id = self._resolve_active_recording_id(timestamp) if dets["boxes"] else self.current_recording_id
+
+        for slice_cam_id, slice_idx in slice_targets:
+            st = states_by_cam[slice_cam_id]
+            slice_boxes = partition_boxes_for_slice(
+                dets["boxes"],
+                slice_index=slice_idx,
+                split_count=split_count,
+                allowed_classes=set(st.active_classes),
+                confidence_threshold=st.confidence_threshold,
             )
-            if event is not None:
-                committed = self.flush_detection_event(event)
-                if not committed:
-                    self.event_dedup.revert_cooldown(self.camera_id, event["class_id"])
+            self._publish_detections(slice_cam_id, dets["seq"], dets["frame_ts_ms"], slice_boxes)
+            for box in slice_boxes:
+                event = self.event_dedup.process_detection(
+                    camera_id=slice_cam_id,
+                    recording_id=rec_id,
+                    detection=box,
+                    timestamp=timestamp,
+                    confidence_threshold=st.confidence_threshold,
+                )
+                if event is not None:
+                    committed = self.flush_detection_event(event)
+                    if not committed:
+                        self.event_dedup.revert_cooldown(slice_cam_id, event["class_id"])
 
         return dets
 
     def _consumer_loop(self) -> None:
-        """Consumer thread: pops decoded frames from bounded queue and processes them."""
         while not self._stop_event.is_set():
             try:
                 timestamp, frame = self.frame_queue.get(timeout=1.0)
             except TimeoutError:
-                # No frame arrived; still close any window whose time has elapsed.
                 try:
                     now = time.time()
                     for win in self.activity_indexer.check_closed_windows(now):
@@ -356,8 +498,6 @@ class CameraWorkerPipeline:
                     logger.exception("Error flushing timed-out activity window for camera %d", self.camera_id)
                 continue
 
-            # A TimeoutError raised *inside* frame processing must not be
-            # mistaken for an idle-queue tick.
             try:
                 self.process_single_frame(frame, timestamp)
             except Exception:
@@ -367,7 +507,6 @@ class CameraWorkerPipeline:
                 logger.exception("Unhandled error processing frame for camera %d", self.camera_id)
 
     def start(self) -> None:
-        """Start reader and consumer threads."""
         self._stop_event.clear()
         self._reader_thread = threading.Thread(
             target=self.stream_reader.run_reader,
@@ -385,29 +524,24 @@ class CameraWorkerPipeline:
         logger.info("Started pipeline threads for camera %d", self.camera_id)
 
     def stop(self) -> None:
-        """Stop pipeline threads gracefully and flush the open activity window."""
         self._stop_event.set()
         if self._reader_thread and self._reader_thread.is_alive():
             self._reader_thread.join(timeout=2.0)
         if self._consumer_thread and self._consumer_thread.is_alive():
             self._consumer_thread.join(timeout=2.0)
 
-        # Persist the last partial window instead of silently dropping it.
         try:
             open_window = self.activity_indexer.flush_current_window()
             if open_window is not None:
                 self.flush_activity_window(open_window)
-        except Exception as exc:  # noqa: BLE001
+        except (pymysql.MySQLError, RuntimeError, OSError, ValueError, KeyError) as exc:
             logger.warning("Could not flush final activity window for camera %d: %s", self.camera_id, exc)
 
         logger.info("Stopped pipeline for camera %d", self.camera_id)
 
 
 class VisionWorkerManager:
-    """
-    Supervises all camera pipelines, Redis pub/sub listeners,
-    reconciliation, and GPU telemetry.
-    """
+    """Supervises all camera pipelines, Redis pub/sub listeners, reconciliation, and GPU telemetry."""
 
     def __init__(
         self,
@@ -417,10 +551,11 @@ class VisionWorkerManager:
         gpu_index: int = 0,
         window_duration_sec: int = 20,
         target_fps: float = 10.0,
+        rtsp_transport: str = "tcp",
     ) -> None:
         self.detector = YOLODetector(model_path=model_path)
         self.toggle_sync = ToggleSynchronizer()
-        self.event_dedup = EventDeduplicator(cooldown_sec=5.0)
+        self.event_dedup = EventDeduplicator()
         self.gpu_stats = GPUStatsCollector(gpu_index=gpu_index)
 
         self.redis_client = redis_client
@@ -434,18 +569,26 @@ class VisionWorkerManager:
                 logger.warning("Could not attach shared DB lock to connection: %s", exc)
         self.window_duration_sec = window_duration_sec
         self.target_fps = target_fps
+        self.rtsp_transport = rtsp_transport
+        self._weights: dict[str, float | None] = {
+            "person": None,
+            "vehicle": None,
+            "pet": None,
+            "other": None,
+        }
 
         self.pipelines: dict[int, CameraWorkerPipeline] = {}
-        # The pipelines map is mutated by the camera-change listener, the
-        # watchdog loop, and config paths; guard it.
         self._pipelines_lock = threading.RLock()
         self._stop_event = threading.Event()
         self._bg_threads: list[threading.Thread] = []
 
-    def add_camera(self, camera_id: int, rtsp_url: str) -> None:
-        """Register and start a new camera pipeline."""
-        # Pop/stop the old pipeline OUTSIDE the lock: stop() joins threads and may
-        # flush to MySQL, and holding the map lock there would block healthchecks.
+    def add_camera(
+        self,
+        camera_id: int,
+        rtsp_url: str,
+        split_count: int = 1,
+        child_slices: Sequence[dict[str, Any]] | None = None,
+    ) -> None:
         with self._pipelines_lock:
             existing = self.pipelines.pop(camera_id, None)
         if existing is not None:
@@ -461,45 +604,77 @@ class VisionWorkerManager:
             db_connection=self.db_connection,
             window_duration_sec=self.window_duration_sec,
             target_fps=self.target_fps,
+            rtsp_transport=self.rtsp_transport,
+            split_count=split_count,
+            child_slices=child_slices,
         )
+        if any(w is not None for w in self._weights.values()):
+            pipeline.activity_indexer.set_weights(
+                person_weight=self._weights["person"],
+                vehicle_weight=self._weights["vehicle"],
+                pet_weight=self._weights["pet"],
+                other_weight=self._weights["other"],
+            )
         with self._pipelines_lock:
             self.pipelines[camera_id] = pipeline
         pipeline.start()
 
+    def update_camera_slices(
+        self,
+        camera_id: int,
+        split_count: int,
+        child_slices: Sequence[dict[str, Any]],
+    ) -> None:
+        with self._pipelines_lock:
+            pipeline = self.pipelines.get(camera_id)
+        if pipeline is not None:
+            pipeline.set_slices(split_count, child_slices)
+
+    def on_recording_status(self, payload: dict[str, Any]) -> None:
+        try:
+            cam_id = int(payload.get("camera_id") or 0)
+            rec_id = int(payload.get("recording_id") or 0)
+            status = str(payload.get("status") or "")
+        except (TypeError, ValueError):
+            return
+        if cam_id <= 0 or rec_id <= 0:
+            return
+        with self._pipelines_lock:
+            pipeline = self.pipelines.get(cam_id)
+        if pipeline is not None:
+            pipeline.notify_recording_status(rec_id, status)
+
     def remove_camera(self, camera_id: int) -> None:
-        """Stop and unregister an active camera pipeline."""
         with self._pipelines_lock:
             pipeline = self.pipelines.pop(camera_id, None)
         if pipeline is not None:
             pipeline.stop()
 
     def get_camera_ids(self) -> Sequence[int]:
-        """Return list of active camera IDs."""
         with self._pipelines_lock:
             return list(self.pipelines.keys())
 
+    def get_all_monitored_camera_ids(self) -> Sequence[int]:
+        ids: list[int] = []
+        for cid, p in self._pipeline_snapshot():
+            ids.append(cid)
+            ids.extend(p.get_slice_ids())
+        return ids
+
     def _pipeline_snapshot(self) -> list[tuple[int, CameraWorkerPipeline]]:
-        """Return a stable snapshot of the pipelines map for lock-free iteration."""
         with self._pipelines_lock:
             return list(self.pipelines.items())
 
     def get_reader_health(self) -> dict[int, bool]:
-        """Return whether each camera's reader thread is alive (for healthchecks)."""
         return {cid: p.is_reader_alive() for cid, p in self._pipeline_snapshot()}
 
     def get_consumer_health(self) -> dict[int, bool]:
-        """Return whether each camera's consumer thread is alive (for healthchecks)."""
         return {cid: p.is_consumer_alive() for cid, p in self._pipeline_snapshot()}
 
     def get_consumer_errors(self) -> dict[int, int]:
-        """Return cumulative consumer error counts per camera."""
         return {cid: p.consumer_errors for cid, p in self._pipeline_snapshot()}
 
     def check_and_restart_dead_pipelines(self) -> list[int]:
-        """
-        Watchdog check: inspect all active camera workers and restart any pipeline
-        whose reader_thread or consumer_thread has died unexpectedly.
-        """
         restarted: list[int] = []
         if self._stop_event.is_set():
             return restarted
@@ -516,16 +691,14 @@ class VisionWorkerManager:
                     reader_alive,
                     consumer_alive,
                 )
-                rtsp_url = pipeline.rtsp_url
-                self.add_camera(cid, rtsp_url)
+                with pipeline._slices_lock:
+                    split_count = pipeline._split_count
+                    slices = list(pipeline._child_slices)
+                self.add_camera(cid, pipeline.rtsp_url, split_count=split_count, child_slices=slices)
                 restarted.append(cid)
         return restarted
 
     def apply_ai_config(self, ai_cfg: dict[str, Any]) -> None:
-        """
-        Dynamically apply ai_engine configuration updates (inferenceFps, confidenceThreshold)
-        to active camera workers without restarting threads.
-        """
         if not isinstance(ai_cfg, dict):
             return
         if "inferenceFps" in ai_cfg and ai_cfg["inferenceFps"] is not None:
@@ -546,8 +719,38 @@ class VisionWorkerManager:
             except (ValueError, TypeError) as exc:
                 logger.warning("Invalid confidenceThreshold in ai_engine config: %s", exc)
 
+        weights_obj = ai_cfg.get("weights") if isinstance(ai_cfg.get("weights"), dict) else {}
+        wp = weights_obj.get("person", ai_cfg.get("weightPerson"))
+        wv = weights_obj.get("vehicle", ai_cfg.get("weightVehicle"))
+        wpet = weights_obj.get("pet", ai_cfg.get("weightPet"))
+        wo = weights_obj.get("other", ai_cfg.get("weightOther"))
+        if any(w is not None for w in (wp, wv, wpet, wo)):
+            if wp is not None:
+                self._weights["person"] = float(wp)
+            if wv is not None:
+                self._weights["vehicle"] = float(wv)
+            if wpet is not None:
+                self._weights["pet"] = float(wpet)
+            if wo is not None:
+                self._weights["other"] = float(wo)
+            for _, p in self._pipeline_snapshot():
+                p.activity_indexer.set_weights(
+                    person_weight=self._weights["person"],
+                    vehicle_weight=self._weights["vehicle"],
+                    pet_weight=self._weights["pet"],
+                    other_weight=self._weights["other"],
+                )
+
+    def apply_streaming_config(self, stream_cfg: dict[str, Any]) -> None:
+        if not isinstance(stream_cfg, dict):
+            return
+        transport = stream_cfg.get("defaultTransport")
+        if transport in ("tcp", "udp"):
+            self.rtsp_transport = str(transport)
+            for _, p in self._pipeline_snapshot():
+                p.stream_reader.set_rtsp_transport(self.rtsp_transport)
+
     def get_health_status(self) -> dict[str, Any]:
-        """Report health status including last-frame age per camera (Spec §8.2)."""
         now = time.time()
         cameras_health: dict[int, dict[str, Any]] = {}
         for cid, p in self._pipeline_snapshot():
@@ -565,25 +768,21 @@ class VisionWorkerManager:
         }
 
     def start(self) -> None:
-        """Start background threads: toggle listener, reconciliation, and GPU telemetry."""
         self._stop_event.clear()
 
         if self.redis_client is not None:
-            # 1. Redis pubsub listener for ai:toggle
             t_listen = threading.Thread(
                 target=self.toggle_sync.listen_loop,
                 args=(self.redis_client, "ai:toggle", self._stop_event),
                 daemon=True,
                 name="toggle-listener",
             )
-            # 2. Redis periodic reconciliation loop (5s)
             t_recon = threading.Thread(
                 target=self.toggle_sync.reconciliation_loop,
-                args=(self.redis_client, self.get_camera_ids, self._stop_event, 5.0),
+                args=(self.redis_client, self.get_all_monitored_camera_ids, self._stop_event, 5.0),
                 daemon=True,
                 name="reconciliation-loop",
             )
-            # 3. GPU stats publisher (2s)
             t_gpu = threading.Thread(
                 target=self.gpu_stats.publish_loop,
                 args=(self.redis_client, "hw:gpu", self._stop_event, 2.0),
@@ -596,7 +795,6 @@ class VisionWorkerManager:
                 t.start()
 
     def stop(self) -> None:
-        """Stop all pipelines and background supervisor threads."""
         self._stop_event.set()
         for cid in [cid for cid, _ in self._pipeline_snapshot()]:
             self.remove_camera(cid)

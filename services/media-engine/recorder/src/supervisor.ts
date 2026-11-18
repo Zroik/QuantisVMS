@@ -5,7 +5,11 @@ import path from "node:path";
 import { EventEmitter } from "node:events";
 import type { Redis } from "ioredis";
 
-export function sanitizeExitDiagnostics(code: number | null, signal: NodeJS.Signals | null, stderrTail: string): string {
+export function sanitizeExitDiagnostics(
+  code: number | null,
+  signal: NodeJS.Signals | null,
+  stderrTail: string
+): string {
   const lines = stderrTail.split(/\r?\n/).filter(Boolean).slice(-20);
   return `code=${code ?? "null"} signal=${signal ?? "null"}${lines.length ? ` stderr=${lines.join(" | ")}` : ""}`;
 }
@@ -22,6 +26,8 @@ export interface SupervisorConfig {
   rtspUrl: string;
   outputDir: string;
   segmentSec?: number;
+  clockAligned?: boolean;
+  rtspTransport?: "tcp" | "udp";
   redis?: Redis | null;
   onNewSegment?: (filePath: string, startedAt: Date) => Promise<void>;
   onFinalizeSegment?: (filePath: string) => Promise<void>;
@@ -31,21 +37,25 @@ export interface SupervisorConfig {
  * Parses timestamp from segment filename YYYYMMDD_HHMMSS.mp4.
  */
 export function parseTimestampFromFilename(filename: string): Date | null {
-  const match = filename.match(/(\d{4})(\d{2})(\d{2})_?(\d{2})(\d{2})(\d{2})(?:_\d+|_merged)*\.mp4$/);
+  const match = filename.match(
+    /(\d{4})(\d{2})(\d{2})_?(\d{2})(\d{2})(\d{2})(?:_\d+|_merged)*\.mp4$/
+  );
   if (!match) return null;
 
   const [_, year, month, day, hour, min, sec] = match;
   return new Date(
     Date.UTC(
-      parseInt(year, 10),
-      parseInt(month, 10) - 1,
-      parseInt(day, 10),
-      parseInt(hour, 10),
-      parseInt(min, 10),
-      parseInt(sec, 10)
+      parseInt(year!, 10),
+      parseInt(month!, 10) - 1,
+      parseInt(day!, 10),
+      parseInt(hour!, 10),
+      parseInt(min!, 10),
+      parseInt(sec!, 10)
     )
   );
 }
+
+const MAX_KNOWN_FILES = 512;
 
 /**
  * FFmpeg Supervisor for camera fragmented MP4 segmentation (Spec §8.1, §9.2, Gates G3.6, G3.7).
@@ -68,14 +78,24 @@ export class FFmpegSupervisor extends EventEmitter {
   private spawnSeq = 0;
   private fileEventChain: Promise<void> = Promise.resolve();
 
-  private enqueueFileEvent(task: () => Promise<void>): void {
-    // Serialize filesystem events so two discoveries cannot race the
-    // currentSegmentPath promotion (which could strand the newest segment).
-    this.fileEventChain = this.fileEventChain
+  private enqueueFileTask(task: () => Promise<void>): Promise<void> {
+    const next = this.fileEventChain
       .then(task)
       .catch((err) =>
         console.error(`[Supervisor:${this.config.cameraId}] File event error:`, err)
       );
+    this.fileEventChain = next;
+    return next;
+  }
+
+  private pruneKnownFiles(): void {
+    if (this.knownFiles.size <= MAX_KNOWN_FILES) return;
+    for (const candidate of this.knownFiles) {
+      if (this.knownFiles.size <= MAX_KNOWN_FILES) break;
+      if (candidate !== this.currentSegmentPath) {
+        this.knownFiles.delete(candidate);
+      }
+    }
   }
 
   constructor(public readonly config: SupervisorConfig) {
@@ -89,7 +109,6 @@ export class FFmpegSupervisor extends EventEmitter {
 
     await fsp.mkdir(this.config.outputDir, { recursive: true });
 
-    // Seed existing files in directory
     try {
       const existing = await fsp.readdir(this.config.outputDir);
       for (const f of existing) {
@@ -97,6 +116,7 @@ export class FFmpegSupervisor extends EventEmitter {
           this.knownFiles.add(path.join(this.config.outputDir, f));
         }
       }
+      this.pruneKnownFiles();
     } catch {}
 
     this.startDirectoryWatch();
@@ -153,15 +173,25 @@ export class FFmpegSupervisor extends EventEmitter {
       });
     }
 
-    if (this.currentSegmentPath && this.config.onFinalizeSegment) {
-      const finalizePath = this.currentSegmentPath;
-      this.currentSegmentPath = null;
+    // Drain any in-flight file discoveries and serialize finalization on fileEventChain (HIGH-17)
+    await this.enqueueFileTask(async () => {
       try {
-        await this.config.onFinalizeSegment(finalizePath);
-      } catch (err) {
-        console.error(`[Supervisor:${this.config.cameraId}] Finalize on stop failed:`, err);
+        const files = await fsp.readdir(this.config.outputDir);
+        for (const file of files) {
+          await this.processNewFile(file);
+        }
+      } catch {}
+
+      if (this.currentSegmentPath && this.config.onFinalizeSegment) {
+        const finalizePath = this.currentSegmentPath;
+        this.currentSegmentPath = null;
+        try {
+          await this.config.onFinalizeSegment(finalizePath);
+        } catch (err) {
+          console.error(`[Supervisor:${this.config.cameraId}] Finalize on stop failed:`, err);
+        }
       }
-    }
+    });
   }
 
   public getChildProcess(): ChildProcess | null {
@@ -177,35 +207,45 @@ export class FFmpegSupervisor extends EventEmitter {
   }
 
   private async processNewFile(filename: string): Promise<void> {
-    if (!filename || !filename.endsWith(".mp4") || filename.includes("_merged") || filename.startsWith(".")) return;
+    if (
+      !filename ||
+      !filename.endsWith(".mp4") ||
+      filename.includes("_merged") ||
+      filename.startsWith(".")
+    ) {
+      return;
+    }
 
     const fullPath = path.join(this.config.outputDir, filename);
 
     if (!this.knownFiles.has(fullPath)) {
       this.knownFiles.add(fullPath);
+      this.pruneKnownFiles();
 
-      // Finalize the previous segment BEFORE promoting the new one. If we
-      // promoted first, an ffmpeg exit during the await could finalize the
-      // brand-new (still empty) file and leave it stuck RECORDING.
       if (this.currentSegmentPath && this.currentSegmentPath !== fullPath) {
         const prevPath = this.currentSegmentPath;
         if (this.config.onFinalizeSegment) {
           try {
             await this.config.onFinalizeSegment(prevPath);
           } catch (err) {
-            console.error(`[Supervisor:${this.config.cameraId}] Error finalizing previous segment:`, err);
+            console.error(
+              `[Supervisor:${this.config.cameraId}] Error finalizing previous segment:`,
+              err
+            );
           }
         }
       }
       this.currentSegmentPath = fullPath;
 
-      // Register new segment
       const startedAt = parseTimestampFromFilename(filename) || new Date();
       if (this.config.onNewSegment) {
         try {
           await this.config.onNewSegment(fullPath, startedAt);
         } catch (err) {
-          console.error(`[Supervisor:${this.config.cameraId}] Error registering new segment:`, err);
+          console.error(
+            `[Supervisor:${this.config.cameraId}] Error registering new segment:`,
+            err
+          );
         }
       }
       this.emit("segment:new", { filePath: fullPath, startedAt });
@@ -216,11 +256,14 @@ export class FFmpegSupervisor extends EventEmitter {
     try {
       this.dirWatcher = fs.watch(this.config.outputDir, (_event, filename) => {
         if (filename) {
-          this.enqueueFileEvent(() => this.processNewFile(filename));
+          void this.enqueueFileTask(() => this.processNewFile(filename));
         }
       });
       this.dirWatcher.on("error", (err) => {
-        console.error(`[Supervisor:${this.config.cameraId}] Directory watch error; relying on poller:`, err);
+        console.error(
+          `[Supervisor:${this.config.cameraId}] Directory watch error; relying on poller:`,
+          err
+        );
         this.dirWatcher?.close();
         this.dirWatcher = null;
       });
@@ -228,49 +271,80 @@ export class FFmpegSupervisor extends EventEmitter {
       console.error(`[Supervisor:${this.config.cameraId}] Directory watch error:`, err);
     }
 
-    // Polling fallback every 1000ms for robust cross-filesystem detection (e.g. WSL bind mounts)
     this.dirPoller = setInterval(() => {
-      this.enqueueFileEvent(async () => {
+      void this.enqueueFileTask(async () => {
         try {
           const files = await fsp.readdir(this.config.outputDir);
+          const liveMp4Paths = new Set<string>();
           for (const file of files) {
+            if (file.endsWith(".mp4")) {
+              liveMp4Paths.add(path.join(this.config.outputDir, file));
+            }
             await this.processNewFile(file);
+          }
+          for (const tracked of this.knownFiles) {
+            if (tracked !== this.currentSegmentPath && !liveMp4Paths.has(tracked)) {
+              this.knownFiles.delete(tracked);
+            }
           }
         } catch {}
       });
     }, 1000);
   }
 
+  public buildFfmpegArgs(outputPattern: string): string[] {
+    const segmentSec = this.config.segmentSec || 60;
+    const transport = this.config.rtspTransport === "udp" ? "udp" : "tcp";
+    const clockAligned =
+      this.config.clockAligned !== undefined ? this.config.clockAligned : segmentSec >= 60;
+    const args = [
+      "-hide_banner",
+      "-loglevel",
+      "warning",
+      "-rtsp_transport",
+      transport,
+      "-timeout",
+      "10000000",
+      "-i",
+      this.config.rtspUrl,
+      "-map",
+      "0:v:0",
+      "-an",
+      "-c:v",
+      "copy",
+      "-f",
+      "segment",
+      "-segment_time",
+      String(segmentSec),
+    ];
+    if (clockAligned) {
+      args.push("-segment_atclocktime", "1");
+    }
+    args.push(
+      "-reset_timestamps",
+      "1",
+      "-strftime",
+      "1",
+      "-segment_format",
+      "mp4",
+      "-segment_format_options",
+      "movflags=+frag_keyframe+empty_moov+default_base_moof+global_sidx",
+      outputPattern
+    );
+    return args;
+  }
+
   private spawnFfmpeg(): void {
     if (!this.isRunning || this.isStopping) return;
     this.restartScheduled = false;
 
-    const segmentSec = this.config.segmentSec || 60;
-    // A per-spawn sequence (plus PID) prevents same-second restarts from
-    // overwriting a segment: ffmpeg silently truncates an existing target.
     this.spawnSeq += 1;
     const outputPattern = path.join(
       this.config.outputDir,
       `%Y%m%d_%H%M%S_${process.pid}_${this.spawnSeq}.mp4`
     );
 
-    const args = [
-      "-hide_banner",
-      "-loglevel", "warning",
-      "-rtsp_transport", "tcp",
-      "-timeout", "10000000",
-      "-i", this.config.rtspUrl,
-      "-map", "0:v:0",
-      "-an",
-      "-c:v", "copy",
-      "-f", "segment",
-      "-segment_time", String(segmentSec),
-      "-reset_timestamps", "1",
-      "-strftime", "1",
-      "-segment_format", "mp4",
-      "-segment_format_options", "movflags=+frag_keyframe+empty_moov+default_base_moof+global_sidx",
-      outputPattern,
-    ];
+    const args = this.buildFfmpegArgs(outputPattern);
 
     const proc = spawn("ffmpeg", args, {
       stdio: ["ignore", "pipe", "pipe"],
@@ -286,7 +360,6 @@ export class FFmpegSupervisor extends EventEmitter {
     this.stderrTail = "";
     this.emit("process:spawned", { pid: proc.pid });
 
-    // Drain stdout and stderr to prevent OS pipe deadlock
     proc.stdout?.resume();
     proc.stderr?.on("data", (chunk) => {
       this.stderrTail = (this.stderrTail + chunk.toString()).slice(-8192);
@@ -300,9 +373,8 @@ export class FFmpegSupervisor extends EventEmitter {
       this.restartTimeout = setTimeout(() => {
         if (this.isRunning && !this.isStopping) this.spawnFfmpeg();
       }, currentDelay * 1000);
-      const delaySec = currentDelay;
       console.error(
-        `[Supervisor:${this.config.cameraId}] ${reason}; restarting in ${delaySec}s (failures=${this.consecutiveFailures})`
+        `[Supervisor:${this.config.cameraId}] ${reason}; restarting in ${currentDelay}s (failures=${this.consecutiveFailures})`
       );
     };
 
@@ -314,7 +386,6 @@ export class FFmpegSupervisor extends EventEmitter {
       scheduleRestart(`spawn error: ${err.message}`);
     });
 
-    // Set 60s stable timer to reset backoff (Spec §8.1)
     if (this.stableTimer) clearTimeout(this.stableTimer);
     this.stableTimer = setTimeout(() => {
       this.backoffSec = 1;
@@ -322,21 +393,27 @@ export class FFmpegSupervisor extends EventEmitter {
       this.alertSent = false;
     }, 60000);
 
-    proc.on("exit", async (code, signal) => {
-      try {
-        if (this.stableTimer) {
-          clearTimeout(this.stableTimer);
-          this.stableTimer = null;
-        }
+    proc.on("exit", (code, signal) => {
+      if (this.stableTimer) {
+        clearTimeout(this.stableTimer);
+        this.stableTimer = null;
+      }
+      if (this.childProcess === proc) {
         this.childProcess = null;
-        this.emit("process:exit", { code, signal });
+      }
+      this.emit("process:exit", { code, signal });
 
+      if (this.isStopping) return;
+
+      const diagnostics = sanitizeExitDiagnostics(code, signal, this.stderrTail);
+      console.error(
+        `[Supervisor:${this.config.cameraId}] FFmpeg exited unexpectedly (${diagnostics})`
+      );
+      this.consecutiveFailures++;
+
+      // Serialize exit finalization onto fileEventChain before restarting (HIGH-17)
+      void this.enqueueFileTask(async () => {
         if (this.isStopping) return;
-
-        const diagnostics = sanitizeExitDiagnostics(code, signal, this.stderrTail);
-        console.error(`[Supervisor:${this.config.cameraId}] FFmpeg exited unexpectedly (${diagnostics})`);
-
-        // Finalize active file when ffmpeg exits
         if (this.currentSegmentPath && this.config.onFinalizeSegment) {
           const finalizePath = this.currentSegmentPath;
           this.currentSegmentPath = null;
@@ -347,10 +424,6 @@ export class FFmpegSupervisor extends EventEmitter {
           }
         }
 
-        this.consecutiveFailures++;
-      } catch (err) {
-        console.error(`[Supervisor:${this.config.cameraId}] Error in FFmpeg exit handler:`, err);
-      } finally {
         if (!this.isStopping && this.isRunning) {
           if (this.consecutiveFailures >= 5 && !this.alertSent && this.config.redis) {
             this.alertSent = true;
@@ -368,8 +441,7 @@ export class FFmpegSupervisor extends EventEmitter {
           }
           scheduleRestart("FFmpeg exited unexpectedly");
         }
-      }
+      });
     });
   }
 }
-

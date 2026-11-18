@@ -4,8 +4,6 @@ all: verify
 
 verify:
 	pnpm verify
-	uv run --directory services/ai-vision-worker --with pytest,ruff pytest
-	uv run --directory services/ai-vision-worker --with pytest,ruff ruff check .
 
 verify-gpu:
 	nvidia-smi
@@ -14,11 +12,9 @@ verify-gpu:
 
 test:
 	pnpm test
-	uv run --directory services/ai-vision-worker --with pytest pytest
 
 lint:
 	pnpm lint
-	uv run --directory services/ai-vision-worker --with ruff ruff check .
 
 typecheck:
 	pnpm typecheck

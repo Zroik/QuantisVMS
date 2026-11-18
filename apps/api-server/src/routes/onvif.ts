@@ -6,15 +6,12 @@ import { getDbPool } from "../db/connection.js";
 import { getRedisClient } from "../redis/client.js";
 import {
   deriveCredentialKey,
-  encryptRtspUrl,
   decryptRtspUrl,
-  encodeEncryptedRtspForRedis,
-  extractRtspHost,
   maskRtspUrl,
 } from "../crypto/credentials.js";
 import { assertSafeOutboundUrl } from "../security/outbound-guard.js";
 import { authenticateToken, requireRole } from "../auth/middleware.js";
-import { syncCameraToMediaMTX } from "../mediamtx/client.js";
+import { CameraProvisioningService } from "../cameras/provisioning.service.js";
 import {
   getClockOffset,
   getCapabilities,
@@ -83,11 +80,6 @@ async function resolveCachedCameraOnvif(
   return entry;
 }
 
-function encryptString(val: string): Buffer {
-  const key = deriveCredentialKey();
-  return encryptRtspUrl(val, key);
-}
-
 function decryptString(buf: Buffer): string {
   const key = deriveCredentialKey();
   return decryptRtspUrl(buf, key);
@@ -109,7 +101,7 @@ onvifRouter.get(
 
       const pool = getDbPool();
       const [existingRows] = (await pool.query(
-        "SELECT id, name, rtsp_host, onvif_xaddr FROM cameras"
+        "SELECT id, name, rtsp_host, onvif_xaddr FROM cameras WHERE archived_at IS NULL AND parent_camera_id IS NULL"
       )) as any[];
 
       const result = discovered.map((d: DiscoveredCamera) => {
@@ -233,8 +225,7 @@ onvifRouter.post(
       return;
     }
 
-    const pool = getDbPool();
-    const redis = getRedisClient();
+    const provisioning = new CameraProvisioningService(getDbPool(), getRedisClient());
     const addedIds: number[] = [];
     const errors: Array<{ name: string; error: string }> = [];
 
@@ -266,62 +257,29 @@ onvifRouter.post(
           streamUri = `rtsp://${authPart}${u.hostname}:554`;
         }
 
-        await assertSafeOutboundUrl(streamUri, { allowedProtocols: ["rtsp:", "rtsps:"] });
-
-        const rtspHost = extractRtspHost(streamUri);
-        const rtspEnc = encryptString(streamUri);
-        const passEnc = cam.password ? encryptString(cam.password) : null;
-        const capabilitiesJson = JSON.stringify({
-          ptz: Boolean(caps.ptz),
-          imaging: Boolean(caps.imaging),
-          events: Boolean(caps.events),
-          mediaUrl: caps.media,
-          imagingUrl: caps.imaging,
-          ptzUrl: caps.ptz,
-        });
-
-        const defaultYolo = JSON.stringify({
-          preset_groups: {},
-          custom_class_ids: [],
-          resolved_active_ids: [0, 1, 2, 3, 5, 7, 14, 15, 16],
-        });
-
         const targetVmaf = cam.target_vmaf ?? null;
         const targetVmafP25 = targetVmaf !== null ? Math.max(40, targetVmaf - 4) : null;
 
-        const [insertRes] = (await pool.query(
-          `INSERT INTO cameras (
-            name, rtsp_url_enc, rtsp_host, onvif_xaddr, onvif_user, onvif_pass_enc, onvif_capabilities,
-            enabled, active_yolo_classes, confidence_threshold, target_vmaf, target_vmaf_p25,
-            preferred_encoder, smart_ai_sampling, split_count, slice_index
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, 0.35, COALESCE(?, 85.0), COALESCE(?, 81.0), ?, 1, 1, 0)`,
-          [
-            cam.name,
-            rtspEnc,
-            rtspHost,
-            cam.xaddr,
-            cam.username || null,
-            passEnc,
-            capabilitiesJson,
-            defaultYolo,
-            targetVmaf,
-            targetVmafP25,
-            cam.preferred_encoder,
-          ]
-        )) as any[];
-
-        const newId = insertRes.insertId;
-        addedIds.push(newId);
-
-        await redis.set(`cam:${newId}:rtsp_url`, encodeEncryptedRtspForRedis(rtspEnc));
-        await redis.set(`cam:${newId}:classes`, JSON.stringify([0, 1, 2, 3, 5, 7, 14, 15, 16]));
-        await redis.set(`cam:${newId}:conf`, "0.35");
-        await redis.set(`cam:${newId}:rev`, "1");
-        await syncCameraToMediaMTX(newId);
-        await redis.publish(
-          "camera:changed",
-          JSON.stringify({ camera_id: newId, action: "added", enabled: true })
-        );
+        const { camera } = await provisioning.createCamera({
+          name: cam.name,
+          rtsp_url: streamUri,
+          enabled: true,
+          target_vmaf: targetVmaf,
+          target_vmaf_p25: targetVmafP25,
+          preferred_encoder: cam.preferred_encoder,
+          onvif_xaddr: cam.xaddr,
+          onvif_user: cam.username || null,
+          onvif_pass: cam.password || null,
+          onvif_capabilities: {
+            ptz: Boolean(caps.ptz),
+            imaging: Boolean(caps.imaging),
+            events: Boolean(caps.events),
+            mediaUrl: caps.media,
+            imagingUrl: caps.imaging,
+            ptzUrl: caps.ptz,
+          },
+        });
+        addedIds.push(camera.id);
       } catch (err: any) {
         errors.push({ name: cam.name, error: err?.message || "Failed to provision camera" });
       }

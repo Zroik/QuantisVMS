@@ -282,6 +282,27 @@ A comprehensive audit was executed across the entire Quantis codebase, including
    - Removed 0-byte file `scripts/update-compose.cjs`.
    - **Verification**: Monorepo integrity command `pnpm verify` PASSED with exit code 0.
 
+---
+
+## 2026-11-18 Master Remediation Blueprint (`carbon_fixplan.md`) Execution Log
+
+### Skills Loaded & Applied
+- `mandatory-secure-web-skills`, `antislop`, `antislop-ui`, `antislop-human`, `antislop-layoutmobile`, `antislop-copywriting`, `antislop-code`, `frontend-ui-engineering`, `scan_dependencies`.
+
+### Gate G-P0 & G-P1 (Commits `2eb2a87`, `5817aa3`)
+- `node scripts/scan-secrets.mjs`: `Secret scan PASSED: zero cleartext secrets or high-risk credential patterns found.`
+- `pnpm --filter @vms/api-server test`: `Test Files 25 passed | 1 skipped (26), Tests 137 passed | 5 skipped (142)`.
+- Hardware FFmpeg CUDA image build (`Dockerfile.ffmpeg` / `libvmaf_cuda` on physical RTX 4060): `UNVERIFIED-HW` in local shell (`docker build -f services/media-engine/Dockerfile.ffmpeg -t vms-ffmpeg-cuda:8.1 . && docker run --rm --gpus all --entrypoint /usr/local/bin/check-ffmpeg.sh vms-ffmpeg-cuda:8.1`).
+
+### Gate G-P2 — Media Engine, Split-Sensor Parity, Universal RTSP Proxy & AI Vision Worker
+- `pnpm --filter @vms/recorder typecheck && pnpm --filter @vms/recorder test`: `tsc --noEmit` clean; `Test Files 3 passed | 1 skipped (4), Tests 11 passed | 3 skipped (14)`.
+- `pnpm --filter @vms/api-server typecheck && pnpm --filter @vms/api-server exec vitest run src/routes/cameras.test.ts`: `tsc --noEmit` clean; `6 passed (6)` (including `.strict()` schema rejection, nullable VMAF override defaults, transactional split-sensor child slice guard, soft-archive, restore, and `?purgeMedia=true`).
+- `uv run --python 3.12 --directory services/ai-vision-worker pytest -q`: `38 passed in 4.84s`.
+- `uv run --python 3.12 --directory services/ai-vision-worker ruff check .`: `All checks passed!`.
+- `uv run --python 3.12 --with pytest,ruff,cryptography,redis pytest services/media-engine/rtsp-proxy/test_digest_auth.py -q`: `7 passed in 0.20s`.
+- `uv run --python 3.12 --with ruff ruff check services/media-engine/rtsp-proxy`: `All checks passed!`.
+
+
 
 
 

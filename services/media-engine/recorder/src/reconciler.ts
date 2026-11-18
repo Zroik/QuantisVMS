@@ -118,12 +118,20 @@ export async function reconcileOrphanRecordings(
 
   // Reverse pass: scan data/raw for orphan MP4 files on disk with no DB row
   try {
+    const [camIdRows] = await pool.query<any[]>("SELECT id FROM cameras");
+    const validCameraIds = new Set<number>(camIdRows.map((r) => Number(r.id)));
     const rawRoot = path.resolve(rawDir);
     const entries = await fs.readdir(rawRoot, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
       if (entry.isDirectory() && entry.name.startsWith("cam")) {
         const cameraId = parseInt(entry.name.replace("cam", ""), 10);
         if (isNaN(cameraId)) continue;
+        if (!validCameraIds.has(cameraId)) {
+          console.warn(
+            `[Reconciler] Skipping orphaned directory ${entry.name}: camera ${cameraId} is not registered in database`
+          );
+          continue;
+        }
         const camDir = path.join(rawRoot, entry.name);
         const files = await fs.readdir(camDir).catch(() => []);
         for (const file of files) {

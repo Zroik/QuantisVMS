@@ -156,5 +156,84 @@ describe("Gates G3.3 & G3.4: Cameras API, Encryption, and Toggle Recomputation",
     const person = res.body.classes.find((c: any) => c.id === 0);
     expect(person).toEqual({ id: 0, name: "person", group: "person" });
   });
+
+  it("D-009 & HIGH-16: splits camera transactionally, guards child slice deletion, soft-archives by default, restores, and purges", async () => {
+    const splitRes = await request(app)
+      .post(`/api/cameras/${testCamId}/split`)
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ split_count: 2 });
+    expect(splitRes.status).toBe(200);
+
+    const listRes = await request(app)
+      .get("/api/cameras")
+      .set("Authorization", `Bearer ${adminToken}`);
+    const child = listRes.body.find((c: any) => c.parent_camera_id === testCamId);
+    expect(child).toBeDefined();
+
+    // Direct delete on child slice is rejected with 400
+    const childDel = await request(app)
+      .delete(`/api/cameras/${child.id}`)
+      .set("Authorization", `Bearer ${adminToken}`);
+    expect(childDel.status).toBe(400);
+
+    // Default DELETE soft-archives parent + child slice
+    const archiveRes = await request(app)
+      .delete(`/api/cameras/${testCamId}`)
+      .set("Authorization", `Bearer ${adminToken}`);
+    expect(archiveRes.status).toBe(200);
+    expect(archiveRes.body.purged).toBe(false);
+
+    const activeList = await request(app)
+      .get("/api/cameras")
+      .set("Authorization", `Bearer ${adminToken}`);
+    expect(activeList.body.find((c: any) => c.id === testCamId)).toBeUndefined();
+
+    const archivedList = await request(app)
+      .get("/api/cameras?include_archived=true")
+      .set("Authorization", `Bearer ${adminToken}`);
+    expect(archivedList.body.find((c: any) => c.id === testCamId)?.archived_at).toBeTruthy();
+
+    // Restore brings camera back
+    const restoreRes = await request(app)
+      .post(`/api/cameras/${testCamId}/restore`)
+      .set("Authorization", `Bearer ${adminToken}`);
+    expect(restoreRes.status).toBe(200);
+
+    // Explicit purge via ?purgeMedia=true deletes parent + child slice rows
+    const purgeRes = await request(app)
+      .delete(`/api/cameras/${testCamId}?purgeMedia=true`)
+      .set("Authorization", `Bearer ${adminToken}`);
+    expect(purgeRes.status).toBe(200);
+    expect(purgeRes.body.purged).toBe(true);
+    testCamId = 0;
+  });
+
+  it("P2.1 & P5.1: rejects unknown JSON fields via .strict() and defaults target_vmaf overrides to null", async () => {
+    const strictRes = await request(app)
+      .post("/api/cameras")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({
+        name: "Unknown Field Cam",
+        rtsp_url: rawRtspUrl,
+        unexpected_extra: 123,
+      });
+    expect(strictRes.status).toBe(400);
+
+    const createRes = await request(app)
+      .post("/api/cameras")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({
+        name: "Global Policy Cam",
+        rtsp_url: rawRtspUrl,
+      });
+    expect(createRes.status).toBe(201);
+    expect(createRes.body.target_vmaf).toBeNull();
+    expect(createRes.body.target_vmaf_p25).toBeNull();
+    expect(createRes.body.preferred_encoder).toBeNull();
+
+    await request(app)
+      .delete(`/api/cameras/${createRes.body.id}?purgeMedia=true`)
+      .set("Authorization", `Bearer ${adminToken}`);
+  });
 });
 

@@ -20,6 +20,22 @@ logging.basicConfig(
 )
 logger = logging.getLogger("ai-vision-worker")
 
+_KNOWN_DEFAULT_SECRETS = {
+    "MYSQL_PASSWORD": {"vms_password_secret"},
+    "REDIS_PASSWORD": {"redis_password_secret"},
+    "MEDIAMTX_AUTH_SECRET": {"mediamtx_internal_token_secret"},
+}
+
+
+def assert_prod_secrets() -> None:
+    """Refuse to start in production with missing or known-public default secrets."""
+    if os.getenv("NODE_ENV", "development") != "production":
+        return
+    for env_key, weak_values in _KNOWN_DEFAULT_SECRETS.items():
+        val = os.getenv(env_key, "")
+        if not val or val in weak_values:
+            raise RuntimeError(f"Refusing to start ai-vision-worker with insecure {env_key}")
+
 
 def get_redis_client() -> redis.Redis:
     """Initialize Redis client from environment."""
@@ -30,7 +46,7 @@ def get_redis_client() -> redis.Redis:
 
 
 def get_mysql_connection() -> pymysql.Connection:
-    """Initialize MySQL connection from environment."""
+    """Initialize MySQL connection from environment (UTC session timezone)."""
     host = os.getenv("MYSQL_HOST", "mysql")
     port = int(os.getenv("MYSQL_PORT", "3306"))
     user = os.getenv("MYSQL_USER", "vms_user")
@@ -52,15 +68,74 @@ def get_mysql_connection() -> pymysql.Connection:
     )
 
 
+def _fetch_camera_slices(db_conn: Any, parent_id: int) -> tuple[int, list[dict[str, Any]]]:
+    """Fetch split_count and child slice metadata for a root camera."""
+    if db_conn is None:
+        return 1, []
+    lock = getattr(db_conn, "_lock", None) or threading.Lock()
+    try:
+        with lock:
+            db_conn.ping(reconnect=True)
+            with db_conn.cursor() as cur:
+                cur.execute(
+                    "SELECT split_count, enabled, archived_at, parent_camera_id FROM cameras WHERE id = %s",
+                    (parent_id,),
+                )
+                parent = cur.fetchone()
+                if not parent or parent.get("parent_camera_id") or not parent.get("enabled") or parent.get("archived_at"):
+                    return 0, []
+                split_count = max(1, int(parent.get("split_count") or 1))
+                if split_count <= 1:
+                    return 1, []
+                cur.execute(
+                    """
+                    SELECT id, slice_index
+                    FROM cameras
+                    WHERE parent_camera_id = %s AND archived_at IS NULL
+                    ORDER BY slice_index ASC
+                    """,
+                    (parent_id,),
+                )
+                children = list(cur.fetchall() or [])
+                return split_count, children
+    except (pymysql.MySQLError, OSError, ValueError, TypeError, KeyError) as exc:
+        logger.warning("Failed to fetch camera slices for %d: %s", parent_id, exc)
+        return 1, []
+
+
+def _load_initial_system_config(db_conn: Any, manager: VisionWorkerManager) -> None:
+    if db_conn is None:
+        return
+    lock = getattr(db_conn, "_lock", None) or threading.Lock()
+    try:
+        with lock, db_conn.cursor() as cur:
+            cur.execute(
+                "SELECT config_key, config_value FROM system_config WHERE config_key IN ('ai_engine', 'camera_streaming')"
+            )
+            for row in cur.fetchall() or []:
+                key = row.get("config_key")
+                raw_val = row.get("config_value")
+                if not raw_val:
+                    continue
+                parsed = json.loads(raw_val) if isinstance(raw_val, str) else raw_val
+                if key == "ai_engine" and isinstance(parsed, dict):
+                    manager.apply_ai_config(parsed)
+                elif key == "camera_streaming" and isinstance(parsed, dict):
+                    manager.apply_streaming_config(parsed)
+    except (pymysql.MySQLError, json.JSONDecodeError, OSError, ValueError, TypeError) as exc:
+        logger.warning("Could not load initial system_config in AI worker: %s", exc)
+
+
 def listen_camera_changes(
     redis_client: redis.Redis,
     manager: VisionWorkerManager,
+    db_conn: Any,
     stop_event: threading.Event,
 ) -> None:
-    """Listen to Redis channels 'camera:changed' and 'system:config_changed' and dynamically update pipelines."""
+    """Listen to Redis channels 'camera:changed', 'system:config_changed', and 'recording:status'."""
     pubsub = redis_client.pubsub()
-    pubsub.subscribe("camera:changed", "system:config_changed")
-    logger.info("Subscribed to channels 'camera:changed' and 'system:config_changed'")
+    pubsub.subscribe("camera:changed", "system:config_changed", "recording:status")
+    logger.info("Subscribed to channels 'camera:changed', 'system:config_changed', 'recording:status'")
 
     mediamtx_host = os.getenv("MEDIAMTX_HOST", "mediamtx")
     mediamtx_port = os.getenv("MEDIAMTX_RTSP_PORT", "8554")
@@ -78,12 +153,17 @@ def listen_camera_changes(
                     data = data.decode("utf-8")
                 payload = json.loads(data)
 
+                if channel == "recording:status":
+                    manager.on_recording_status(payload)
+                    continue
+
                 if channel == "system:config_changed":
-                    ai_cfg = payload.get("ai_engine")
-                    if ai_cfg is None and isinstance(payload.get("config"), dict):
-                        ai_cfg = payload["config"].get("ai_engine")
-                    if isinstance(ai_cfg, dict):
-                        manager.apply_ai_config(ai_cfg)
+                    cfg_root = payload.get("config") if isinstance(payload.get("config"), dict) else payload
+                    if isinstance(cfg_root, dict):
+                        if isinstance(cfg_root.get("ai_engine"), dict):
+                            manager.apply_ai_config(cfg_root["ai_engine"])
+                        if isinstance(cfg_root.get("camera_streaming"), dict):
+                            manager.apply_streaming_config(cfg_root["camera_streaming"])
                     continue
 
                 cam_id = int(payload.get("camera_id", 0))
@@ -95,11 +175,30 @@ def listen_camera_changes(
                         logger.info("Camera %d disabled, stopping pipeline...", cam_id)
                         manager.remove_camera(cam_id)
                         continue
-                    if action == "updated" and not payload.get("rtsp_url") and cam_id in manager.get_camera_ids():
+
+                    split_count, child_slices = _fetch_camera_slices(db_conn, cam_id)
+                    if split_count == 0 and db_conn is not None:
+                        manager.remove_camera(cam_id)
                         continue
+
+                    if (
+                        action == "updated"
+                        and not payload.get("rtsp_url")
+                        and not payload.get("rtsp_changed")
+                        and cam_id in manager.get_camera_ids()
+                    ):
+                        if payload.get("slices_changed"):
+                            manager.update_camera_slices(cam_id, split_count, child_slices)
+                        continue
+
                     rtsp_url = f"rtsp://internal_reader:{mediamtx_secret}@{mediamtx_host}:{mediamtx_port}/cam{cam_id}"
                     logger.info("Camera %d %s, updating pipeline via MediaMTX...", cam_id, action)
-                    manager.add_camera(cam_id, rtsp_url)
+                    manager.add_camera(
+                        cam_id,
+                        rtsp_url,
+                        split_count=max(1, split_count),
+                        child_slices=child_slices,
+                    )
                 elif action == "removed":
                     logger.info("Camera %d removed, stopping pipeline...", cam_id)
                     manager.remove_camera(cam_id)
@@ -108,12 +207,13 @@ def listen_camera_changes(
                 break
             logger.error("Error processing pubsub event: %s", exc)
 
-    pubsub.unsubscribe("camera:changed", "system:config_changed")
+    pubsub.unsubscribe("camera:changed", "system:config_changed", "recording:status")
     pubsub.close()
 
 
 def main() -> None:
     """Start the AI vision worker."""
+    assert_prod_secrets()
     logger.info("Starting AI Vision Worker (Spec §8.2)...")
 
     model_path = os.getenv("MODEL_PATH", "yolov8n.pt")
@@ -126,8 +226,6 @@ def main() -> None:
     if not os.path.exists(model_path):
         raise FileNotFoundError(f"MODEL_PATH does not exist: {model_path}")
 
-    # Connect to Redis (retry so a startup ordering blip does not permanently
-    # disable toggles/telemetry/camera changes).
     r_client: redis.Redis | None = None
     for attempt in range(15):
         try:
@@ -145,7 +243,6 @@ def main() -> None:
                 logger.warning("Waiting for Redis (attempt %d/15): %s", attempt + 1, exc)
                 time.sleep(2)
 
-    # Connect to MySQL
     db_conn: Any = None
     for attempt in range(15):
         try:
@@ -169,9 +266,9 @@ def main() -> None:
         window_duration_sec=activity_window_sec,
         target_fps=ai_fps,
     )
+    _load_initial_system_config(db_conn, manager)
     manager.start()
 
-    # Spec §10 item E10: Register initial cameras from MySQL via MediaMTX internal stream
     mediamtx_host = os.getenv("MEDIAMTX_HOST", "mediamtx")
     mediamtx_port = os.getenv("MEDIAMTX_RTSP_PORT", "8554")
     mediamtx_secret = os.getenv("MEDIAMTX_AUTH_SECRET", "mediamtx_internal_token_secret")
@@ -179,19 +276,27 @@ def main() -> None:
     if db_conn is not None:
         try:
             with db_conn.cursor() as cur:
-                cur.execute("SELECT id FROM cameras WHERE enabled = 1 AND parent_camera_id IS NULL")
+                cur.execute(
+                    "SELECT id FROM cameras WHERE enabled = 1 AND archived_at IS NULL AND parent_camera_id IS NULL"
+                )
                 rows = cur.fetchall()
                 for r in rows:
-                    c_id = r["id"]
+                    c_id = int(r["id"])
+                    split_count, child_slices = _fetch_camera_slices(db_conn, c_id)
                     rtsp_url = f"rtsp://internal_reader:{mediamtx_secret}@{mediamtx_host}:{mediamtx_port}/cam{c_id}"
-                    manager.add_camera(c_id, rtsp_url)
+                    manager.add_camera(
+                        c_id,
+                        rtsp_url,
+                        split_count=max(1, split_count),
+                        child_slices=child_slices,
+                    )
                     logger.info("Registered initial camera %d via MediaMTX stream", c_id)
         except (pymysql.MySQLError, RuntimeError, OSError) as exc:
             logger.error("Failed to load initial cameras from database: %s", exc)
 
     stop_event = threading.Event()
 
-    def handle_exit(sig: int, frame: Any) -> None:
+    def handle_exit(sig: int, _frame: Any) -> None:
         logger.info("Shutdown signal received (%d). Terminating worker...", sig)
         stop_event.set()
         manager.stop()
@@ -200,11 +305,10 @@ def main() -> None:
     signal.signal(signal.SIGINT, handle_exit)
     signal.signal(signal.SIGTERM, handle_exit)
 
-    # If Redis is active, start camera change listener and heartbeat.
     if r_client is not None:
         t_cam = threading.Thread(
             target=listen_camera_changes,
-            args=(r_client, manager, stop_event),
+            args=(r_client, manager, db_conn, stop_event),
             daemon=True,
             name="cam-listener",
         )

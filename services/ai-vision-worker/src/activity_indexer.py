@@ -79,8 +79,14 @@ class ActivityIndexer:
         window_duration_sec: int = 20,
         other_weight: float = 1.0,
         recording_start_ts: float | None = None,
+        person_weight: float = 3.0,
+        vehicle_weight: float = 2.0,
+        pet_weight: float = 1.0,
     ) -> None:
         self.window_duration_sec = window_duration_sec
+        self.person_weight = person_weight
+        self.vehicle_weight = vehicle_weight
+        self.pet_weight = pet_weight
         self.other_weight = other_weight
         self.recording_start_ts = recording_start_ts
 
@@ -92,6 +98,23 @@ class ActivityIndexer:
         self._pet_count: int = 0
         self._other_count: int = 0
         self._weighted_score: float = 0.0
+
+    def set_weights(
+        self,
+        person_weight: float | None = None,
+        vehicle_weight: float | None = None,
+        pet_weight: float | None = None,
+        other_weight: float | None = None,
+    ) -> None:
+        """Dynamically update forensic activity weights from system_config."""
+        if person_weight is not None:
+            self.person_weight = max(0.0, float(person_weight))
+        if vehicle_weight is not None:
+            self.vehicle_weight = max(0.0, float(vehicle_weight))
+        if pet_weight is not None:
+            self.pet_weight = max(0.0, float(pet_weight))
+        if other_weight is not None:
+            self.other_weight = max(0.0, float(other_weight))
 
     def set_recording_start_ts(self, recording_start_ts: float | None) -> None:
         """Update the active recording start timestamp used to compute relative offsets."""
@@ -175,16 +198,19 @@ class ActivityIndexer:
         for det in detections:
             cls_id = int(det.get("cls", 0))
             category = get_class_category(cls_id)
-            weight = get_class_weight(cls_id, self.other_weight)
 
             if category == "person":
                 self._person_count += 1
+                weight = self.person_weight
             elif category == "vehicle":
                 self._vehicle_count += 1
+                weight = self.vehicle_weight
             elif category == "pet":
                 self._pet_count += 1
+                weight = self.pet_weight
             else:
                 self._other_count += 1
+                weight = self.other_weight
 
             self._weighted_score += weight
 

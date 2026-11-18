@@ -83,6 +83,45 @@ def test_reconciliation_reads_redis_keys_gate_g2_4():
     assert state.camera_id == 1
 
 
+def test_reconciliation_syncs_rev_and_ignores_stale_redis_rev():
+    """HIGH-19: reconcile_camera syncs cam:{id}:rev and skips stale Redis revisions."""
+    sync = ToggleSynchronizer()
+    sync.update_from_message({
+        "camera_id": 5,
+        "resolved_active_ids": [0],
+        "confidence_threshold": 0.60,
+        "rev": 10,
+    })
+
+    stale_redis = MagicMock()
+    stale_redis.get.side_effect = lambda k: {
+        "cam:5:classes": "[2]",
+        "cam:5:conf": "0.25",
+        "cam:5:rev": "8",
+    }.get(k)
+    assert sync.reconcile_camera(stale_redis, camera_id=5) is False
+    assert sync.get_state(5).rev == 10
+    assert sync.get_state(5).active_classes == [0]
+
+    newer_redis = MagicMock()
+    newer_redis.get.side_effect = lambda k: {
+        "cam:5:classes": "[0, 2]",
+        "cam:5:conf": "0.45",
+        "cam:5:rev": "12",
+    }.get(k)
+    assert sync.reconcile_camera(newer_redis, camera_id=5) is True
+    assert sync.get_state(5).rev == 12
+    assert sync.get_state(5).active_classes == [0, 2]
+
+    mget_redis = MagicMock()
+    mget_redis.mget.return_value = [b"[1, 3]", b"0.50", b"15"]
+    assert sync.reconcile_camera(mget_redis, camera_id=5) is True
+    mget_redis.mget.assert_called_once_with(["cam:5:classes", "cam:5:conf", "cam:5:rev"])
+    assert sync.get_state(5).rev == 15
+    assert sync.get_state(5).active_classes == [1, 3]
+    assert sync.get_state(5).confidence_threshold == 0.50
+
+
 def test_thread_safety_concurrent_access():
     """Concurrent readers and writers do not throw or produce invalid states."""
     import concurrent.futures
