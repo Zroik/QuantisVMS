@@ -44,7 +44,7 @@ class EventDeduplicator:
         # Eligible event: record timestamp and build payload
         self._last_event_timestamps[key] = timestamp
         class_name = COCO_CLASSES.get(class_id, f"class_{class_id}")
-        detected_dt = datetime.fromtimestamp(timestamp, tz=UTC).isoformat()
+        detected_dt = datetime.fromtimestamp(timestamp, tz=UTC).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
         box = detection.get("box")
         if box is None and "x1" in detection:

@@ -105,5 +105,29 @@ describe("Gate G4.9: Disk Safety Watermark & Early Enqueuing (Spec §8.7, Gate G
     );
     expect(finalRows[0].count).toBe(2);
   });
+
+  it("item 3: critical disk usage (>= criticalWatermark) emits critical alert without enqueuing new scratch jobs (MED-01)", async () => {
+    const publishedAlerts: any[] = [];
+    const mockRedis = {
+      publish: vi.fn().mockImplementation((_channel, msg) => {
+        publishedAlerts.push(JSON.parse(msg));
+        return Promise.resolve(1);
+      }),
+    } as any;
+    const mockQueue = {
+      add: vi.fn(),
+    } as any;
+
+    const res = await evaluateDiskWatermark(96.5, pool, mockQueue, mockRedis, {
+      highWatermarkPct: 85,
+      criticalWatermarkPct: 95,
+    });
+
+    expect(res.level).toBe("critical");
+    expect(res.enqueuedCount).toBe(0);
+    expect(res.alertEmitted).toBe(true);
+    expect(mockQueue.add).not.toHaveBeenCalled();
+    expect(publishedAlerts[0].level).toBe("critical");
+  });
 });
 

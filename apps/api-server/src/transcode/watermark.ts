@@ -105,25 +105,27 @@ export async function evaluateDiskWatermark(
     return { level, usagePct, enqueuedCount: 0, alertEmitted: false };
   }
 
-  // Find finished RAW recordings, oldest first (Spec §8.7, Gate G4.9).
-  // At high/critical watermark, early transcode enqueue is triggered regardless of retention age.
-  const query =
-    "SELECT id, camera_id, raw_path FROM recordings WHERE status = 'RAW' AND ended_at IS NOT NULL ORDER BY started_at ASC LIMIT 50";
-  const params: any[] = [];
-  const [rows] = await pool.query<any[]>(query, params);
-
   let enqueuedCount = 0;
-  for (const row of rows) {
-    if (!queue) break;
-    try {
-      const queued = await enqueueRecording(pool, queue, {
-        recordingId: row.id,
-        cameraId: row.camera_id,
-        rawPath: row.raw_path,
-      });
-      if (queued) enqueuedCount++;
-    } catch (err: any) {
-      console.warn(`[Transcode Watermark] Could not enqueue #${row.id}: ${err.message}`);
+
+  // At high watermark (85%-94%), trigger early transcoding oldest-first to reclaim space.
+  // At critical watermark (>=95%), do NOT enqueue new transcode scratch work — emit critical alert only (MED-01).
+  if (level === "high") {
+    const query =
+      "SELECT id, camera_id, raw_path FROM recordings WHERE status = 'RAW' AND ended_at IS NOT NULL ORDER BY started_at ASC LIMIT 50";
+    const [rows] = await pool.query<any[]>(query);
+
+    for (const row of rows) {
+      if (!queue) break;
+      try {
+        const queued = await enqueueRecording(pool, queue, {
+          recordingId: row.id,
+          cameraId: row.camera_id,
+          rawPath: row.raw_path,
+        });
+        if (queued) enqueuedCount++;
+      } catch (err: any) {
+        console.warn(`[Transcode Watermark] Could not enqueue #${row.id}: ${err.message}`);
+      }
     }
   }
 

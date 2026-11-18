@@ -1,4 +1,5 @@
 import type { Pool, PoolConnection } from "mysql2/promise";
+import { tryPublishRedisEvent } from "../redis/client.js";
 
 export type RecordingStatus =
   | "RECORDING"
@@ -14,20 +15,21 @@ export type RecordingStatus =
 /**
  * Valid state transitions per Spec §7:
  * RECORDING → RAW → QUEUED → PROBING → ENCODING → VERIFYING → COMPLETED;
- * any step → FAILED (after retries);
+ * any non-terminal step → FAILED (after retries);
+ * PROBING/ENCODING/VERIFYING → QUEUED on transient worker retry or crash recovery;
  * VERIFYING → SKIPPED if no space gain;
- * FAILED/QUEUED → QUEUED on requeue.
+ * FAILED/SKIPPED/QUEUED → QUEUED on requeue.
  */
 const ALLOWED_TRANSITIONS: Record<RecordingStatus, RecordingStatus[]> = {
   RECORDING: ["RAW", "SKIPPED", "FAILED"],
   RAW: ["QUEUED", "FAILED"],
-  QUEUED: ["PROBING", "QUEUED", "FAILED", "RAW"], // QUEUED -> QUEUED allows priority updates; QUEUED -> RAW reverts a failed enqueue
-  PROBING: ["ENCODING", "FAILED"],
-  ENCODING: ["VERIFYING", "FAILED"],
-  VERIFYING: ["COMPLETED", "SKIPPED", "FAILED"],
-  COMPLETED: ["COMPLETED"], // Allows recording raw_deleted_at post-completion without breaking terminal status
-  SKIPPED: ["QUEUED"], // Can be requeued if policy changes
-  FAILED: ["QUEUED"], // Requeue allowed
+  QUEUED: ["PROBING", "QUEUED", "FAILED", "RAW"],
+  PROBING: ["ENCODING", "QUEUED", "FAILED"],
+  ENCODING: ["VERIFYING", "QUEUED", "FAILED"],
+  VERIFYING: ["COMPLETED", "SKIPPED", "QUEUED", "FAILED"],
+  COMPLETED: ["COMPLETED"],
+  SKIPPED: ["QUEUED"],
+  FAILED: ["QUEUED"],
 };
 
 export class IllegalStatusTransitionError extends Error {
@@ -78,7 +80,7 @@ export async function transitionRecordingStatus(
 
     // Lock the row for update
     const [rows] = await conn.query<any[]>(
-      "SELECT status FROM recordings WHERE id = ? FOR UPDATE",
+      "SELECT status, camera_id FROM recordings WHERE id = ? FOR UPDATE",
       [recordingId]
     );
 
@@ -87,6 +89,7 @@ export async function transitionRecordingStatus(
     }
 
     const currentStatus = rows[0].status as RecordingStatus;
+    const cameraId = Number(rows[0].camera_id || 0);
 
     // Check legality of transition
     const allowed = ALLOWED_TRANSITIONS[currentStatus] || [];
@@ -172,6 +175,15 @@ export async function transitionRecordingStatus(
 
     if (shouldManageTransaction) {
       await conn.commit();
+      if (currentStatus !== targetStatus) {
+        tryPublishRedisEvent("recording:status", {
+          recording_id: recordingId,
+          camera_id: cameraId,
+          previous_status: currentStatus,
+          status: targetStatus,
+          timestamp: new Date().toISOString(),
+        });
+      }
     }
 
     return { previousStatus: currentStatus, currentStatus: targetStatus };

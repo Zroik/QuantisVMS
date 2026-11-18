@@ -4,6 +4,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import type { Pool } from "mysql2/promise";
 import type { Redis } from "ioredis";
+import { killProcessTree, registerActiveProcess } from "./media-runner.js";
 
 export interface ConsolidationResult {
   hoursConsolidated: number;
@@ -14,20 +15,23 @@ export interface ConsolidationResult {
 let isConsolidating = false;
 
 /**
- * Runs FFmpeg concat with strict execution timeout and SIGKILL guarantee.
+ * Runs FFmpeg concat with strict execution timeout and process-tree termination guarantee.
  */
 function runFfmpegConcat(args: string[], timeoutMs: number = 300000): Promise<{ exitCode: number; stderr: string }> {
   return new Promise((resolve) => {
     let stderr = "";
-    const proc = spawn("ffmpeg", args, { stdio: ["ignore", "ignore", "pipe"] });
+    const proc = spawn("ffmpeg", args, {
+      detached: process.platform !== "win32",
+      windowsHide: true,
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    registerActiveProcess(proc);
     let isDone = false;
 
     const timer = setTimeout(() => {
       if (!isDone) {
         isDone = true;
-        try {
-          proc.kill("SIGKILL");
-        } catch {}
+        killProcessTree(proc);
         resolve({ exitCode: -1, stderr: `FFmpeg concat timed out after ${timeoutMs / 1000}s` });
       }
     }, timeoutMs);
@@ -55,50 +59,104 @@ function runFfmpegConcat(args: string[], timeoutMs: number = 300000): Promise<{ 
 }
 
 /**
- * Bounded tail-decode check for a merged artifact. Decoding the last few
- * seconds catches truncation/corruption that a duration probe can miss.
+ * Bounded tail-decode check for a merged artifact with strict 30s watchdog.
  */
-function verifyTailDecodable(filePath: string, seconds: number): Promise<boolean> {
+function verifyTailDecodable(filePath: string, seconds: number, timeoutMs: number = 30000): Promise<boolean> {
   return new Promise((resolve) => {
     let stderr = "";
+    let isDone = false;
     const proc = spawn(
       "ffmpeg",
       ["-v", "error", "-sseof", `-${Math.max(1, Math.ceil(seconds))}`, "-i", filePath, "-f", "null", "-"],
-      { stdio: ["ignore", "ignore", "pipe"] }
+      {
+        detached: process.platform !== "win32",
+        windowsHide: true,
+        stdio: ["ignore", "ignore", "pipe"],
+      }
     );
+    registerActiveProcess(proc);
+
+    const timer = setTimeout(() => {
+      if (!isDone) {
+        isDone = true;
+        killProcessTree(proc);
+        resolve(false);
+      }
+    }, timeoutMs);
+
     proc.stderr.on("data", (chunk) => {
       stderr += chunk.toString();
     });
-    proc.on("close", (code) => resolve(code === 0 && !stderr.trim()));
-    proc.on("error", () => resolve(false));
+    proc.on("close", (code) => {
+      if (!isDone) {
+        isDone = true;
+        clearTimeout(timer);
+        resolve(code === 0 && !stderr.trim());
+      }
+    });
+    proc.on("error", () => {
+      if (!isDone) {
+        isDone = true;
+        clearTimeout(timer);
+        resolve(false);
+      }
+    });
   });
 }
 
 /**
- * Probes a video file using ffprobe to get its duration in seconds.
+ * Probes a video file using ffprobe to get its duration in seconds with strict 30s watchdog.
  */
-async function probeDurationSec(filePath: string): Promise<number> {
+async function probeDurationSec(filePath: string, timeoutMs: number = 30000): Promise<number> {
   return new Promise((resolve) => {
-    const proc = spawn("ffprobe", [
-      "-v", "error",
-      "-show_entries", "format=duration",
-      "-of", "default=noprint_wrappers=1:nokey=1",
-      filePath,
-    ], { stdio: ["ignore", "pipe", "ignore"] });
-
     let stdout = "";
+    let isDone = false;
+    const proc = spawn(
+      "ffprobe",
+      [
+        "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        filePath,
+      ],
+      {
+        detached: process.platform !== "win32",
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "ignore"],
+      }
+    );
+    registerActiveProcess(proc);
+
+    const timer = setTimeout(() => {
+      if (!isDone) {
+        isDone = true;
+        killProcessTree(proc);
+        resolve(0);
+      }
+    }, timeoutMs);
+
     proc.stdout.on("data", (chunk) => {
       stdout += chunk.toString();
     });
     proc.on("close", (code) => {
-      if (code === 0 && stdout.trim()) {
-        const d = parseFloat(stdout.trim());
-        resolve(isNaN(d) ? 0 : Math.round(d));
-      } else {
+      if (!isDone) {
+        isDone = true;
+        clearTimeout(timer);
+        if (code === 0 && stdout.trim()) {
+          const d = parseFloat(stdout.trim());
+          resolve(isNaN(d) ? 0 : Math.round(d));
+        } else {
+          resolve(0);
+        }
+      }
+    });
+    proc.on("error", () => {
+      if (!isDone) {
+        isDone = true;
+        clearTimeout(timer);
         resolve(0);
       }
     });
-    proc.on("error", () => resolve(0));
   });
 }
 
@@ -196,11 +254,11 @@ export async function consolidateHourlyRecordings(
               DATE_FORMAT(started_at, '%Y-%m-%d %H:00:00') as hour_bucket,
               COUNT(*) as segment_count
        FROM recordings
-       WHERE status = 'RAW'
-         AND ended_at IS NOT NULL
-         AND raw_path NOT LIKE '%_merged.mp4'
-         AND started_at < DATE_FORMAT(NOW(), '%Y-%m-%d %H:00:00')
-       GROUP BY camera_id, DATE_FORMAT(started_at, '%Y-%m-%d %H:00:00')
+        WHERE status = 'RAW'
+          AND ended_at IS NOT NULL
+          AND raw_path NOT LIKE '%_merged.mp4'
+          AND started_at < DATE_FORMAT(UTC_TIMESTAMP(), '%Y-%m-%d %H:00:00')
+        GROUP BY camera_id, DATE_FORMAT(started_at, '%Y-%m-%d %H:00:00')
        HAVING segment_count > 1
        ORDER BY hour_bucket ASC`
     );
@@ -425,7 +483,7 @@ export async function consolidateHourlyRecordings(
               );
 
               for (const win of segWindows) {
-                const newWinIndex = currentBaseWinIndex + win.window_index;
+                const newWinIndex = currentBaseWinIndex++;
                 const newOffsetSec = cumulativeOffsetSec + win.start_offset_sec;
                 await conn.query(
                   `UPDATE recording_activity_windows
@@ -435,9 +493,6 @@ export async function consolidateHourlyRecordings(
                 );
               }
 
-              if (segWindows.length > 0) {
-                currentBaseWinIndex += segWindows.length;
-              }
               cumulativeOffsetSec += (seg.duration_sec || 0);
             }
 

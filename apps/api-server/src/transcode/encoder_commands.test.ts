@@ -1,5 +1,10 @@
 import { describe, it, expect } from "vitest";
-import { buildEncoderArgs, resolveEncoderPreset, frameCountTolerance } from "./pipeline.js";
+import {
+  buildEncoderArgs,
+  resolveEncoderPreset,
+  frameCountTolerance,
+  computeChunkVerifyStartSec,
+} from "./pipeline.js";
 
 describe("FFmpeg Encoder Commands Specification", () => {
   it("resolves user presets correctly", () => {
@@ -118,6 +123,62 @@ describe("Verification helpers (Spec §8.6 item 2)", () => {
     expect(frameCountTolerance(3)).toBe(6);
     // Guard against a zero/empty chunk list.
     expect(frameCountTolerance(0)).toBe(2);
+  });
+
+  it("uses 8-bit nv12 / yuv420p and strips audio (-an) in probe_8bit mode (CRIT-05)", () => {
+    const nvencProbe = buildEncoderArgs({
+      encoder: "av1_nvenc",
+      preset: "p5",
+      cqOrCrf: 30,
+      inputPath: "ref.mp4",
+      outputPath: "dist.mp4",
+      mode: "probe_8bit",
+    }).join(" ");
+    expect(nvencProbe).toContain("-vf scale_cuda=format=nv12");
+    expect(nvencProbe).toContain("-an");
+    expect(nvencProbe).not.toContain("p010le");
+    expect(nvencProbe).not.toContain("-c:a copy");
+
+    const cpuProbe = buildEncoderArgs({
+      encoder: "libx265",
+      preset: "fast",
+      cqOrCrf: 28,
+      inputPath: "ref.mp4",
+      outputPath: "dist.mp4",
+      mode: "probe_8bit",
+    }).join(" ");
+    expect(cpuProbe).toContain("-pix_fmt yuv420p");
+    expect(cpuProbe).toContain("-an");
+  });
+
+  it("computes exact multi-chunk Check 5 sample offsets without double-counting startOffsetSec (CRIT-04)", () => {
+    // 1-hour (3600s) recording split into six 600s chunks with 10s sample
+    // Chunk 0: [0, 600], peak at 240s -> absStart = 240
+    expect(
+      computeChunkVerifyStartSec(
+        { startOffsetSec: 0, durationSec: 600, sampleStartSec: 240 },
+        10,
+        3600
+      )
+    ).toBe(240);
+
+    // Chunk 1: [600, 1200], peak at 800s -> absStart MUST be 800 (NOT 600 + 590 = 1190!)
+    expect(
+      computeChunkVerifyStartSec(
+        { startOffsetSec: 600, durationSec: 600, sampleStartSec: 800 },
+        10,
+        3600
+      )
+    ).toBe(800);
+
+    // Chunk 5: [3000, 3600], midpoint at 3295s -> absStart MUST be 3295 (NOT 3590!)
+    expect(
+      computeChunkVerifyStartSec(
+        { startOffsetSec: 3000, durationSec: 600, sampleStartSec: 3295 },
+        10,
+        3600
+      )
+    ).toBe(3295);
   });
 });
 

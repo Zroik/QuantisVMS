@@ -2,9 +2,9 @@ import mysql, { type Pool } from "mysql2/promise";
 import path from "node:path";
 import dotenv from "dotenv";
 
-dotenv.config({ path: path.resolve(process.cwd(), ".env") });
-dotenv.config({ path: path.resolve(process.cwd(), "../.env") });
-dotenv.config({ path: path.resolve(process.cwd(), "../../.env") });
+dotenv.config({ path: path.resolve(process.cwd(), ".env"), quiet: true });
+dotenv.config({ path: path.resolve(process.cwd(), "../.env"), quiet: true });
+dotenv.config({ path: path.resolve(process.cwd(), "../../.env"), quiet: true });
 
 let pool: Pool | null = null;
 
@@ -19,6 +19,7 @@ export function getDbPool(): Pool {
       user: process.env.MYSQL_USER || "vms_user",
       password: process.env.MYSQL_PASSWORD || "vms_password_secret",
       database: process.env.MYSQL_DATABASE || "vms_db",
+      timezone: "Z",
       waitForConnections: true,
       connectionLimit: 10,
       queueLimit: 0,

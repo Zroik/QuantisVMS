@@ -549,16 +549,15 @@ statsRouter.get("/vmaf-probes", async (req: Request, res: Response): Promise<voi
   }
 });
 
-// POST /api/stats/trigger-probe (Manually enqueue latest RAW recording for probing)
+// POST /api/stats/trigger-probe (Manually enqueue latest finished RAW recording for probing)
 statsRouter.post("/trigger-probe", requireRole("admin"), async (req: Request, res: Response): Promise<void> => {
   try {
     const pool = getDbPool();
-    const redis = getRedisClient();
     const cameraId = req.body?.cameraId ? Number(req.body.cameraId) : null;
 
-    let q = "SELECT id, camera_id, raw_path FROM recordings WHERE status = 'RAW'";
+    let q = "SELECT id, camera_id, raw_path FROM recordings WHERE status = 'RAW' AND ended_at IS NOT NULL";
     const p: any[] = [];
-    if (cameraId) {
+    if (cameraId && Number.isInteger(cameraId) && cameraId > 0) {
       q += " AND camera_id = ?";
       p.push(cameraId);
     }
@@ -566,48 +565,41 @@ statsRouter.post("/trigger-probe", requireRole("admin"), async (req: Request, re
 
     const [rows] = await pool.query<any[]>(q, p);
     if (rows.length === 0) {
-      res.status(404).json({ error: "Tidak ada rekaman mentah yang siap di-probe." });
+      res.status(404).json({ error: "No finished RAW recording available for probing." });
       return;
     }
 
     const rec = rows[0];
-    const { Queue } = await import("bullmq");
-    const queue = new Queue("transcode", { connection: redis });
-    try {
-      const existing = await queue.getJob(`rec-${rec.id}`);
-      if (existing) {
-        res.status(409).json({ error: `Recording #${rec.id} is already queued` });
+    const { getTranscodeQueue } = await import("../transcode/queue-singleton.js");
+    const { enqueueRecording } = await import("../transcode/enqueue.js");
+    const queue = getTranscodeQueue();
+
+    const existing = await queue.getJob(`rec-${rec.id}`);
+    if (existing) {
+      const state = await existing.getState().catch(() => "unknown");
+      if (state === "waiting" || state === "active" || state === "prioritized" || state === "delayed") {
+        res.status(409).json({ error: `Recording #${rec.id} is already queued (${state})` });
         return;
       }
-      await queue.add(
-        "transcode",
-        {
-          recordingId: rec.id,
-          cameraId: rec.camera_id,
-          rawPath: rec.raw_path,
-        },
-        {
-          jobId: `rec-${rec.id}`,
-          priority: 1,
-          attempts: 3,
-          removeOnComplete: true,
-          removeOnFail: true,
-        }
-      );
-      await transitionRecordingStatus(pool, rec.id, "QUEUED");
-    } catch (err) {
-      await queue.remove(`rec-${rec.id}`).catch(() => {});
-      throw err;
-    } finally {
-      await queue.close();
+    }
+
+    const queued = await enqueueRecording(pool, queue, {
+      recordingId: rec.id,
+      cameraId: rec.camera_id,
+      rawPath: rec.raw_path,
+      priority: 1,
+    });
+    if (!queued) {
+      res.status(500).json({ error: `Failed to enqueue recording #${rec.id}` });
+      return;
     }
 
     res.json({
       ok: true,
       recordingId: rec.id,
-      message: `Rekaman #${rec.id} berhasil dimasukkan ke antrean proses VMAF.`,
+      message: `Recording #${rec.id} queued for VMAF probing.`,
     });
   } catch (err: any) {
-    res.status(500).json({ error: "Gagal memicu probe: " + err.message });
+    res.status(500).json({ error: "Failed to trigger probe: " + err.message });
   }
 });

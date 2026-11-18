@@ -1,8 +1,16 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { parseVmafJson, type VmafParsedResult } from "./parser.js";
+import { killProcessTree, registerActiveProcess } from "../transcode/media-runner.js";
+
+export { killProcessTree };
+
+export interface VmafDimensions {
+  width?: number;
+  height?: number;
+}
 
 export interface VmafRunOptions {
   ffmpegBin?: string;
@@ -10,8 +18,8 @@ export interface VmafRunOptions {
   watchdogTimeoutMs?: number;
   cudaEnabled?: boolean;
   referenceFrames?: number;
+  dimensions?: VmafDimensions;
   tempDir?: string;
-  // Dependency injection for testing execution / process behavior
   executor?: ProcessExecutor;
 }
 
@@ -34,33 +42,7 @@ export type ProcessExecutor = (
 ) => Promise<ProcessExecutionResult>;
 
 /**
- * Cross-platform process group killer.
- * On Windows uses taskkill /T /F. On POSIX sends SIGKILL to the process group.
- */
-export function killProcessTree(child: ChildProcess): void {
-  if (!child.pid || child.killed) return;
-
-  if (process.platform === "win32") {
-    try {
-      const killer = spawn("taskkill", ["/pid", child.pid.toString(), "/T", "/F"], {
-        stdio: "ignore",
-        windowsHide: true,
-      });
-      killer.unref();
-    } catch {
-      child.kill("SIGKILL");
-    }
-  } else {
-    try {
-      process.kill(-child.pid, "SIGKILL");
-    } catch {
-      child.kill("SIGKILL");
-    }
-  }
-}
-
-/**
- * Default process executor with strict watchdog timer and process tree termination.
+ * Default process executor with strict watchdog timer, active child registry, and process tree termination.
  */
 export const defaultProcessExecutor: ProcessExecutor = (
   command: string,
@@ -78,6 +60,7 @@ export const defaultProcessExecutor: ProcessExecutor = (
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
+    registerActiveProcess(child);
 
     if (timeoutMs > 0) {
       timer = setTimeout(() => {
@@ -117,10 +100,6 @@ export const defaultProcessExecutor: ProcessExecutor = (
   });
 };
 
-/**
- * Build FFmpeg command arguments for VMAF calculation.
- * Distorted is ALWAYS input 0 [dist], Reference is input 1 [ref] (Spec §2 E7).
- */
 export function getVmafSubsample(): number {
   const value = Number(process.env.VMAF_SUBSAMPLE);
   return Number.isFinite(value) && value >= 1 ? Math.floor(value) : 2;
@@ -132,50 +111,71 @@ export function expectedVmafFrames(referenceFrames: number, backend: "cuda" | "c
   return Math.ceil(referenceFrames / subsample);
 }
 
+/**
+ * Build FFmpeg command arguments for VMAF calculation.
+ * Distorted is ALWAYS input 0 [dist], Reference is input 1 [ref] (Spec §2 E7).
+ * Quotes log_path, threads CUDA JSON writeback, and scales >1080p inputs to 1920x1080
+ * for the standard 1080p VMAF model.
+ */
 export function buildVmafArgs(
   distortedPath: string,
   referencePath: string,
   logJsonPath: string,
-  backend: "cuda" | "cpu"
+  backend: "cuda" | "cpu",
+  dimensions?: VmafDimensions
 ): string[] {
   const normDist = distortedPath.replace(/\\/g, "/");
   const normRef = referencePath.replace(/\\/g, "/");
-  // On Windows, drive colons (e.g. D:) must be escaped as \: in FFmpeg filtergraphs
-  const escapedLog = logJsonPath.replace(/\\/g, "/").replace(/:/g, "\\:");
+  const escapedLog = logJsonPath.replace(/\\/g, "/").replace(/:/g, "\\:").replace(/'/g, "\\'");
+  const needsDownscale =
+    (dimensions?.width !== undefined && dimensions.width > 1920) ||
+    (dimensions?.height !== undefined && dimensions.height > 1080);
 
   if (backend === "cuda") {
-    // CUDA pipeline with format=yuv420p,hwupload_cuda (Spec §2 E7 & §9.4)
+    const cudaThreads = process.env.VMAF_CUDA_THREADS ? Number(process.env.VMAF_CUDA_THREADS) : 8;
+    const scaleChain = needsDownscale ? ",scale_cuda=1920:1080" : "";
     return [
       "-hide_banner",
-      "-loglevel", "warning",
-      "-i", normDist,
-      "-i", normRef,
+      "-loglevel",
+      "warning",
+      "-i",
+      normDist,
+      "-i",
+      normRef,
       "-filter_complex",
-      `[0:v]format=yuv420p,hwupload_cuda[dist];[1:v]format=yuv420p,hwupload_cuda[ref];[dist][ref]libvmaf_cuda=log_path=${escapedLog}:log_fmt=json`,
+      `[0:v]format=yuv420p,hwupload_cuda${scaleChain}[dist];[1:v]format=yuv420p,hwupload_cuda${scaleChain}[ref];[dist][ref]libvmaf_cuda=log_path='${escapedLog}':log_fmt=json:n_threads=${cudaThreads}`,
       "-an",
-      "-f", "null",
-      "-",
-    ];
-  } else {
-    // CPU fallback pipeline (Spec §9.4 & §8.4) - customizable threads & subsampling (defaults: 16 and 2)
-    const vmafThreads = process.env.VMAF_THREADS ? Number(process.env.VMAF_THREADS) : 16;
-    const vmafSubsample = getVmafSubsample();
-    return [
-      "-hide_banner",
-      "-loglevel", "warning",
-      "-i", normDist,
-      "-i", normRef,
-      "-filter_complex",
-      `[0:v][1:v]libvmaf=log_path='${escapedLog}':log_fmt=json:n_threads=${vmafThreads}:n_subsample=${vmafSubsample}`,
-      "-an",
-      "-f", "null",
+      "-f",
+      "null",
       "-",
     ];
   }
+
+  const vmafThreads = process.env.VMAF_THREADS ? Number(process.env.VMAF_THREADS) : 16;
+  const vmafSubsample = getVmafSubsample();
+  const filterGraph = needsDownscale
+    ? `[0:v]scale=1920:1080:flags=bicubic[dist];[1:v]scale=1920:1080:flags=bicubic[ref];[dist][ref]libvmaf=log_path='${escapedLog}':log_fmt=json:n_threads=${vmafThreads}:n_subsample=${vmafSubsample}`
+    : `[0:v][1:v]libvmaf=log_path='${escapedLog}':log_fmt=json:n_threads=${vmafThreads}:n_subsample=${vmafSubsample}`;
+
+  return [
+    "-hide_banner",
+    "-loglevel",
+    "warning",
+    "-i",
+    normDist,
+    "-i",
+    normRef,
+    "-filter_complex",
+    filterGraph,
+    "-an",
+    "-f",
+    "null",
+    "-",
+  ];
 }
 
 /**
- * Execute VMAF measurement with watchdog timeout, frame count check, and CUDA->CPU fallback.
+ * Execute VMAF measurement with watchdog timeout, strict frame count check, and CUDA->CPU fallback.
  */
 export async function runVmafWithFallback(
   distortedPath: string,
@@ -184,14 +184,18 @@ export async function runVmafWithFallback(
 ): Promise<VmafRunResult> {
   const ffmpegBin = options.ffmpegBin ?? "ffmpeg";
   const sampleDurationSec = options.sampleDurationSec ?? 20;
-  const timeoutMs = options.watchdogTimeoutMs ?? Math.max(180000, 6 * sampleDurationSec * 1000);
+  const timeoutMs = options.watchdogTimeoutMs ?? Math.max(60_000, 6 * sampleDurationSec * 1000);
   const cudaEnabled = options.cudaEnabled ?? true;
   const referenceFrames = options.referenceFrames;
+  const dimensions = options.dimensions;
   const executor = options.executor ?? defaultProcessExecutor;
   const tempDir = options.tempDir ?? os.tmpdir();
 
   const startMs = Date.now();
-  const logJsonPath = path.join(tempDir, `vmaf_${Date.now()}_${Math.random().toString(36).substring(2, 8)}.json`);
+  const logJsonPath = path.join(
+    tempDir,
+    `vmaf_${Date.now()}_${Math.random().toString(36).substring(2, 8)}.json`
+  );
 
   const cleanupLog = async () => {
     try {
@@ -203,12 +207,15 @@ export async function runVmafWithFallback(
 
   const attemptRun = async (backend: "cuda" | "cpu"): Promise<VmafParsedResult | null> => {
     await cleanupLog();
-    const args = buildVmafArgs(distortedPath, referencePath, logJsonPath, backend);
+    const args = buildVmafArgs(distortedPath, referencePath, logJsonPath, backend, dimensions);
     const execResult = await executor(ffmpegBin, args, timeoutMs);
 
     if (execResult.timedOut || execResult.exitCode !== 0) {
       if (backend === "cuda") {
-        console.warn(`[VMAF CUDA Warning] Backend failed with exitCode=${execResult.exitCode}, timedOut=${execResult.timedOut}:`, execResult.stderr?.slice(-300));
+        console.warn(
+          `[VMAF CUDA Warning] Backend failed with exitCode=${execResult.exitCode}, timedOut=${execResult.timedOut}:`,
+          execResult.stderr?.slice(-300)
+        );
       }
       return null;
     }
@@ -217,11 +224,9 @@ export async function runVmafWithFallback(
       const content = await fs.readFile(logJsonPath, "utf-8");
       const parsed = parseVmafJson(content);
 
-      // Frame-count validation check (Spec §2 E6, Gate G1.4)
       if (referenceFrames !== undefined && referenceFrames > 0) {
         const expected = expectedVmafFrames(referenceFrames, backend);
-        // n_subsample=N scores every N-th frame; compare to the subsampled expectation.
-        const tolerance = Math.max(5, backend === "cpu" ? getVmafSubsample() : 1);
+        const tolerance = backend === "cuda" ? 0 : 1;
         if (Math.abs(parsed.framesScored - expected) > tolerance) {
           return null;
         }
@@ -235,7 +240,6 @@ export async function runVmafWithFallback(
 
   try {
     if (cudaEnabled) {
-      // 1. First CUDA attempt
       let res = await attemptRun("cuda");
       if (res) {
         return {
@@ -245,7 +249,6 @@ export async function runVmafWithFallback(
         };
       }
 
-      // 2. Retry once on CUDA (Spec §2 E6 & §8.4)
       res = await attemptRun("cuda");
       if (res) {
         return {
@@ -256,7 +259,6 @@ export async function runVmafWithFallback(
       }
     }
 
-    // 3. Fall back to CPU (Spec §2 E6 & §8.4)
     const cpuRes = await attemptRun("cpu");
     if (cpuRes) {
       return {

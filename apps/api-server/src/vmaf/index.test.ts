@@ -109,6 +109,26 @@ describe("VMAF Command Arguments (Spec §2 E7)", () => {
     expect(filter).toContain("n_subsample=2");
     expect(filter).toContain("libvmaf=");
   });
+
+  it("quotes log_path, adds n_threads=8 on libvmaf_cuda, and downscales >1080p streams to 1920x1080 (HIGH-07)", () => {
+    const cuda4k = buildVmafArgs("dist.mp4", "ref.mp4", "D:/tmp/my log.json", "cuda", {
+      width: 2560,
+      height: 1440,
+    });
+    const cudaFilter = cuda4k[cuda4k.indexOf("-filter_complex") + 1]!;
+    expect(cudaFilter).toContain("hwupload_cuda,scale_cuda=1920:1080[dist]");
+    expect(cudaFilter).toContain("hwupload_cuda,scale_cuda=1920:1080[ref]");
+    expect(cudaFilter).toContain("log_path='D\\:/tmp/my log.json'");
+    expect(cudaFilter).toContain(":n_threads=8");
+
+    const cpu4k = buildVmafArgs("dist.mp4", "ref.mp4", "log.json", "cpu", {
+      width: 3840,
+      height: 2160,
+    });
+    const cpuFilter = cpu4k[cpu4k.indexOf("-filter_complex") + 1]!;
+    expect(cpuFilter).toContain("[0:v]scale=1920:1080:flags=bicubic[dist]");
+    expect(cpuFilter).toContain("[1:v]scale=1920:1080:flags=bicubic[ref]");
+  });
 });
 
 describe("VMAF Runner, Watchdog & Fallback (Gate G1.4, G1.5)", () => {

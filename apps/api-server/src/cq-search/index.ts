@@ -58,14 +58,20 @@ export async function searchCq(
     return result;
   };
 
-  // Optional: check initial hint if provided and within range
-  if (options.initialHint !== undefined && options.initialHint >= cqMin && options.initialHint <= cqMax) {
-    await runProbe(options.initialHint);
-  }
-
   let lo = cqMin;
   let hi = cqMax;
   let best: { cq: number; score: VmafScore } | null = null;
+
+  // Check initial hint if provided and narrow [lo, hi] immediately
+  if (options.initialHint !== undefined && options.initialHint >= cqMin && options.initialHint <= cqMax) {
+    const hintScore = await runProbe(options.initialHint);
+    if (gate(hintScore)) {
+      best = { cq: options.initialHint, score: hintScore };
+      lo = options.initialHint + 1;
+    } else {
+      hi = options.initialHint - 1;
+    }
+  }
 
   while (lo <= hi) {
     const mid = Math.floor((lo + hi) / 2);

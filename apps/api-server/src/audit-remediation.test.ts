@@ -73,10 +73,10 @@ describe("2026-11-06 Deep Audit Remediations Unit Suite", () => {
     expect(calculateWeightedVmafMean(chunks)).toBe(89);
   });
 
-  it("[TX-03 / Top-15 TX-02] honors system_config preferredEncoder unless camera explicitly overrides", () => {
-    expect(resolveSelectedEncoder(null, "av1_nvenc")).toBe("av1_nvenc");
+  it("[TX-03 / HIGH-09] honors system_config preferredEncoder when camera is null, and respects explicit camera override including av1_nvenc", () => {
+    expect(resolveSelectedEncoder(null, "hevc_nvenc")).toBe("hevc_nvenc");
     expect(resolveSelectedEncoder(undefined, "libsvtav1")).toBe("libsvtav1");
-    expect(resolveSelectedEncoder("av1_nvenc", "hevc_nvenc")).toBe("hevc_nvenc");
+    expect(resolveSelectedEncoder("av1_nvenc", "hevc_nvenc")).toBe("av1_nvenc");
     expect(resolveSelectedEncoder("libx265", "hevc_nvenc")).toBe("libx265");
   });
 

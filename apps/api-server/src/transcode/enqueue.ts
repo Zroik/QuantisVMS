@@ -35,7 +35,14 @@ export async function enqueueRecording(
     await queue.add(
       "transcode",
       { recordingId, cameraId, rawPath },
-      { jobId: `rec-${recordingId}`, priority, attempts: 3, removeOnComplete: true, removeOnFail: true }
+      {
+        jobId: `rec-${recordingId}`,
+        priority,
+        attempts: 3,
+        backoff: { type: "exponential", delay: 5000 },
+        removeOnComplete: true,
+        removeOnFail: false,
+      }
     );
     return true;
   } catch (err: any) {
@@ -51,20 +58,19 @@ export async function enqueueRecording(
 }
 
 /**
- * Re-queues rows stuck in QUEUED whose BullMQ job has vanished (e.g. the DB
- * transition committed but Redis dropped the job, or the worker crashed before
- * consuming it). Called from the scheduler tick. Returns the number recovered.
+ * Re-queues rows stuck in QUEUED/PROBING/ENCODING/VERIFYING whose BullMQ job
+ * has vanished or terminated without updating DB (e.g. SIGKILL / power loss).
  */
 export async function reconcileOrphanedQueued(
   pool: Pool,
   queue: Queue,
-  staleSeconds = 300
+  staleSeconds = 600
 ): Promise<number> {
   const [rows] = await pool.query<any[]>(
-    `SELECT id, camera_id, raw_path
+    `SELECT id, camera_id, raw_path, status
      FROM recordings
-     WHERE status = 'QUEUED'
-       AND updated_at < DATE_SUB(NOW(3), INTERVAL ? SECOND)
+     WHERE status IN ('QUEUED', 'PROBING', 'ENCODING', 'VERIFYING')
+       AND updated_at < DATE_SUB(UTC_TIMESTAMP(3), INTERVAL ? SECOND)
      ORDER BY updated_at ASC
      LIMIT 50`,
     [staleSeconds]

@@ -51,10 +51,36 @@ export function computeTranscodePriority(params: PriorityParams): { score: numbe
  */
 export async function recomputeHourlyPriorities(
   queue: Queue,
-  pool: Pool
+  pool: Pool,
+  weights?: { wAge?: number; wSize?: number; wCheap?: number }
 ): Promise<{ recomputed: number }> {
-  const waitingJobs = await queue.getWaiting();
+  const waitingJobs =
+    typeof (queue as any).getJobs === "function"
+      ? await queue.getJobs(["waiting", "prioritized"])
+      : await queue.getWaiting();
   if (waitingJobs.length === 0) return { recomputed: 0 };
+
+  let resolvedWeights = weights;
+  if (!resolvedWeights) {
+    try {
+      const [cfgRows] = await pool.query<any[]>(
+        "SELECT config_value FROM system_config WHERE config_key = 'compression' LIMIT 1"
+      );
+      if (cfgRows.length > 0 && cfgRows[0]?.config_value) {
+        const parsed =
+          typeof cfgRows[0].config_value === "string"
+            ? JSON.parse(cfgRows[0].config_value)
+            : cfgRows[0].config_value;
+        resolvedWeights = {
+          wAge: parsed?.queueWeightAge != null ? Number(parsed.queueWeightAge) : undefined,
+          wSize: parsed?.queueWeightSize != null ? Number(parsed.queueWeightSize) : undefined,
+          wCheap: parsed?.queueWeightCheap != null ? Number(parsed.queueWeightCheap) : undefined,
+        };
+      }
+    } catch {
+      resolvedWeights = undefined;
+    }
+  }
 
   const recordingIds = [
     ...new Set(
@@ -88,6 +114,9 @@ export async function recomputeHourlyPriorities(
       ageHours,
       rawSizeBytes: Number(row.raw_size_bytes || 0),
       totalActivityScore: Number(row.total_activity || 0),
+      ...(resolvedWeights?.wAge !== undefined ? { wAge: resolvedWeights.wAge } : {}),
+      ...(resolvedWeights?.wSize !== undefined ? { wSize: resolvedWeights.wSize } : {}),
+      ...(resolvedWeights?.wCheap !== undefined ? { wCheap: resolvedWeights.wCheap } : {}),
     });
 
     if (job.opts?.priority !== priority) {

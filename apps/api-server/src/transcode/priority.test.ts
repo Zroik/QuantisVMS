@@ -68,7 +68,7 @@ describe("Gate G4.2: Transcode Priority Ordering & Re-prioritization (Spec §8.7
     expect(worstCase.priority).toBe(100);
   });
 
-  it("item 5: hourly re-prioritization updates BullMQ waiting jobs", async () => {
+  it("item 5: hourly re-prioritization updates BullMQ waiting and prioritized jobs (HIGH-10)", async () => {
     const changePriorityMock = vi.fn().mockResolvedValue(true);
 
     const mockJob1 = {
@@ -78,7 +78,8 @@ describe("Gate G4.2: Transcode Priority Ordering & Re-prioritization (Spec §8.7
     };
 
     const mockQueue = {
-      getWaiting: vi.fn().mockResolvedValue([mockJob1]),
+      getJobs: vi.fn().mockResolvedValue([mockJob1]),
+      getWaiting: vi.fn().mockResolvedValue([]),
     } as any;
 
     const mockPool = {
@@ -94,7 +95,12 @@ describe("Gate G4.2: Transcode Priority Ordering & Re-prioritization (Spec §8.7
       ]),
     } as any;
 
-    const res = await recomputeHourlyPriorities(mockQueue, mockPool);
+    const res = await recomputeHourlyPriorities(mockQueue, mockPool, {
+      wAge: 0.5,
+      wSize: 0.2,
+      wCheap: 0.3,
+    });
+    expect(mockQueue.getJobs).toHaveBeenCalledWith(["waiting", "prioritized"]);
     expect(res.recomputed).toBe(1);
     expect(changePriorityMock).toHaveBeenCalledWith(
       expect.objectContaining({

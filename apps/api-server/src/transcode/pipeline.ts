@@ -1,5 +1,3 @@
-import { spawn } from "node:child_process";
-import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import type { Pool } from "mysql2/promise";
@@ -23,6 +21,7 @@ export interface TranscodeJobOptions {
   cqMin?: number;
   cqMax?: number;
   cqSafetyMargin?: number;
+  managedByWorker?: boolean;
   executor?: typeof defaultProcessExecutor;
 }
 
@@ -40,9 +39,6 @@ export interface TranscodeResult {
   failureReason?: string;
 }
 
-/**
- * Spawns an external command with argument array (never shell execution).
- */
 async function runCmd(
   cmd: string,
   args: string[],
@@ -60,25 +56,49 @@ async function runCmd(
 }
 
 /**
- * Probes video duration, frame count, width, and height with ffprobe.
+ * Probes video duration, packet/frame count, width, and height with ffprobe (-count_packets).
  */
-async function probeMedia(filePath: string): Promise<{ duration: number; frames: number; width: number; height: number; size: number; fps: number }> {
+async function probeMedia(
+  filePath: string,
+  executor = defaultProcessExecutor
+): Promise<{
+  duration: number;
+  frames: number;
+  width: number;
+  height: number;
+  size: number;
+  fps: number;
+}> {
   const args = [
-    "-v", "error",
-    "-select_streams", "v:0",
-    "-show_entries", "stream=width,height,nb_frames,nb_read_frames,r_frame_rate,avg_frame_rate,duration",
-    "-show_entries", "format=duration,size",
-    "-of", "json",
+    "-v",
+    "error",
+    "-count_packets",
+    "-select_streams",
+    "v:0",
+    "-show_entries",
+    "stream=width,height,nb_frames,nb_read_packets,nb_read_frames,r_frame_rate,avg_frame_rate,duration",
+    "-show_entries",
+    "format=duration,size",
+    "-of",
+    "json",
     filePath,
   ];
 
-  const stdout = await runCmd("ffprobe", args, 60000);
+  const stdout = await runCmd("ffprobe", args, 60000, executor);
   const data = JSON.parse(stdout);
   const stream = data.streams?.[0];
   const format = data.format;
 
   const duration = parseFloat(format?.duration || stream?.duration || "0");
-  const frames = stream?.nb_frames ? parseInt(stream.nb_frames, 10) : (stream?.nb_read_frames ? parseInt(stream.nb_read_frames, 10) : 0);
+  const rawFrames =
+    stream?.nb_frames && stream.nb_frames !== "N/A"
+      ? parseInt(stream.nb_frames, 10)
+      : stream?.nb_read_packets && stream.nb_read_packets !== "N/A"
+        ? parseInt(stream.nb_read_packets, 10)
+        : stream?.nb_read_frames && stream.nb_read_frames !== "N/A"
+          ? parseInt(stream.nb_read_frames, 10)
+          : 0;
+  const frames = Number.isFinite(rawFrames) && rawFrames > 0 ? rawFrames : 0;
   const width = stream?.width ? parseInt(stream.width, 10) : 0;
   const height = stream?.height ? parseInt(stream.height, 10) : 0;
   const size = format?.size ? parseInt(format.size, 10) : 0;
@@ -94,9 +114,9 @@ async function probeMedia(filePath: string): Promise<{ duration: number; frames:
 }
 
 /**
- * Resolves the active encoder with proper precedence:
- * - Explicit non-default per-camera overrides take precedence when set.
- * - Otherwise system-configured `compression.preferredEncoder` is used.
+ * Resolves the active encoder with strict nullable per-camera override precedence:
+ * - Explicit non-null per-camera `preferred_encoder` overrides global setting (including `av1_nvenc`).
+ * - Null/empty per-camera `preferred_encoder` inherits `compression.preferredEncoder`.
  * - Falls back to `av1_nvenc`.
  */
 export function resolveSelectedEncoder(
@@ -105,15 +125,9 @@ export function resolveSelectedEncoder(
 ): string {
   const camEnc = cameraPreferredEncoder?.trim() || "";
   const sysEnc = configuredEncoder?.trim() || "";
-  if (camEnc && camEnc !== "av1_nvenc") {
-    return camEnc;
-  }
-  return sysEnc || camEnc || "av1_nvenc";
+  return camEnc || sysEnc || "av1_nvenc";
 }
 
-/**
- * Computes duration-weighted VMAF mean across encoded chunks.
- */
 export function calculateWeightedVmafMean(
   chunks: Array<{ vmafMean: number; durationSec?: number }>
 ): number {
@@ -127,24 +141,47 @@ export function calculateWeightedVmafMean(
   );
 }
 
-/**
- * Frame-count tolerance allowed between the raw and compressed artifacts
- * (Spec §8.6 item 2: within ±2 frames × chunk count).
- */
 export function frameCountTolerance(chunkCount: number): number {
   return 2 * Math.max(1, chunkCount);
 }
 
 /**
- * Resolves the appropriate preset based on encoder type and user configuration.
+ * Computes the absolute sample start timestamp inside a multi-chunk recording for
+ * post-concat Check 5 verification without double-counting `startOffsetSec` (CRIT-04).
  */
+export function computeChunkVerifyStartSec(
+  chunk: { startOffsetSec: number; durationSec: number; sampleStartSec: number },
+  verifySampleSec: number,
+  totalDurationSec: number
+): number {
+  const maxOffsetInChunk = Math.max(0, chunk.durationSec - verifySampleSec);
+  const relOffset = Math.max(
+    0,
+    Math.min(chunk.sampleStartSec - chunk.startOffsetSec, maxOffsetInChunk)
+  );
+  return Math.min(
+    chunk.startOffsetSec + relOffset,
+    Math.max(0, totalDurationSec - verifySampleSec)
+  );
+}
+
 export function resolveEncoderPreset(encoder: string, userPreset?: string): string {
   const p = userPreset?.trim() || "";
   if (encoder === "av1_nvenc" || encoder === "hevc_nvenc") {
     return /^p[1-7]$/.test(p) ? p : "p5";
   }
   if (encoder === "libx265") {
-    const validX265 = ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"];
+    const validX265 = [
+      "ultrafast",
+      "superfast",
+      "veryfast",
+      "faster",
+      "fast",
+      "medium",
+      "slow",
+      "slower",
+      "veryslow",
+    ];
     return validX265.includes(p) ? p : "medium";
   }
   if (encoder === "libsvtav1") {
@@ -154,13 +191,6 @@ export function resolveEncoderPreset(encoder: string, userPreset?: string): stri
   return p || "p5";
 }
 
-/**
- * Builds FFmpeg command arguments for each encoder per system specifications:
- * - av1_nvenc: ffmpeg -y -hwaccel cuda -hwaccel_output_format cuda -i input.mp4 -vf "scale_cuda=format=p010le" -c:v av1_nvenc -preset <preset> -tune hq -rc vbr -cq <val> -b:v 0 -spatial-aq 1 -temporal-aq 0 -g 120 -fps_mode passthrough -c:a copy output.mp4
- * - hevc_nvenc: ffmpeg -y -hwaccel cuda -hwaccel_output_format cuda -i input.mp4 -vf "scale_cuda=format=p010le" -c:v hevc_nvenc -preset <preset> -tune hq -rc vbr -cq <val> -b:v 0 -spatial-aq 1 -temporal-aq 0 -g 120 -tag:v hvc1 -fps_mode passthrough -c:a copy output.mp4
- * - libx265: ffmpeg -y -i input.mp4 -c:v libx265 -preset <preset> -crf <val> -tag:v hvc1 -fps_mode passthrough -c:a copy output.mp4
- * - libsvtav1: ffmpeg -y -i input.mp4 -c:v libsvtav1 -preset <preset> -crf <val> -fps_mode passthrough -c:a copy output.mp4
- */
 export function buildEncoderArgs(options: {
   encoder: string;
   preset: string;
@@ -169,8 +199,23 @@ export function buildEncoderArgs(options: {
   outputPath: string;
   startOffsetSec?: number;
   durationSec?: number;
+  mode?: "probe_8bit" | "final";
+  pixelFormat?: "nv12" | "p010le";
 }): string[] {
-  const { encoder, preset, cqOrCrf, inputPath, outputPath, startOffsetSec, durationSec } = options;
+  const {
+    encoder,
+    preset,
+    cqOrCrf,
+    inputPath,
+    outputPath,
+    startOffsetSec,
+    durationSec,
+    mode = "final",
+    pixelFormat = "p010le",
+  } = options;
+  const isProbe = mode === "probe_8bit";
+  const nvencFmt = isProbe || pixelFormat === "nv12" ? "nv12" : "p010le";
+  const audioArgs = isProbe ? ["-an"] : ["-c:a", "copy"];
   const args: string[] = ["-hide_banner", "-y", "-loglevel", "warning"];
 
   if (encoder === "av1_nvenc") {
@@ -178,7 +223,7 @@ export function buildEncoderArgs(options: {
     if (startOffsetSec !== undefined) args.push("-ss", String(startOffsetSec));
     if (durationSec !== undefined) args.push("-t", String(durationSec));
     args.push("-i", inputPath);
-    args.push("-vf", "scale_cuda=format=p010le");
+    args.push("-vf", `scale_cuda=format=${nvencFmt}`);
     args.push("-c:v", "av1_nvenc");
     args.push("-preset", preset);
     args.push("-tune", "hq");
@@ -189,14 +234,14 @@ export function buildEncoderArgs(options: {
     args.push("-temporal-aq", "0");
     args.push("-g", "120");
     args.push("-fps_mode", "passthrough");
-    args.push("-c:a", "copy");
+    args.push(...audioArgs);
     args.push(outputPath);
   } else if (encoder === "hevc_nvenc") {
     args.push("-hwaccel", "cuda", "-hwaccel_output_format", "cuda");
     if (startOffsetSec !== undefined) args.push("-ss", String(startOffsetSec));
     if (durationSec !== undefined) args.push("-t", String(durationSec));
     args.push("-i", inputPath);
-    args.push("-vf", "scale_cuda=format=p010le");
+    args.push("-vf", `scale_cuda=format=${nvencFmt}`);
     args.push("-c:v", "hevc_nvenc");
     args.push("-preset", preset);
     args.push("-tune", "hq");
@@ -208,36 +253,41 @@ export function buildEncoderArgs(options: {
     args.push("-g", "120");
     args.push("-tag:v", "hvc1");
     args.push("-fps_mode", "passthrough");
-    args.push("-c:a", "copy");
+    args.push(...audioArgs);
     args.push(outputPath);
   } else if (encoder === "libx265") {
     if (startOffsetSec !== undefined) args.push("-ss", String(startOffsetSec));
     if (durationSec !== undefined) args.push("-t", String(durationSec));
     args.push("-i", inputPath);
+    if (isProbe || options.pixelFormat === "nv12") {
+      args.push("-pix_fmt", "yuv420p");
+    }
     args.push("-c:v", "libx265");
     args.push("-preset", preset);
     args.push("-crf", String(cqOrCrf));
     args.push("-tag:v", "hvc1");
     args.push("-fps_mode", "passthrough");
-    args.push("-c:a", "copy");
+    args.push(...audioArgs);
     args.push(outputPath);
   } else if (encoder === "libsvtav1") {
     if (startOffsetSec !== undefined) args.push("-ss", String(startOffsetSec));
     if (durationSec !== undefined) args.push("-t", String(durationSec));
     args.push("-i", inputPath);
+    if (isProbe || options.pixelFormat === "nv12") {
+      args.push("-pix_fmt", "yuv420p");
+    }
     args.push("-c:v", "libsvtav1");
     args.push("-preset", preset);
     args.push("-crf", String(cqOrCrf));
     args.push("-fps_mode", "passthrough");
-    args.push("-c:a", "copy");
+    args.push(...audioArgs);
     args.push(outputPath);
   } else {
-    // Default fallback (hevc_nvenc)
     args.push("-hwaccel", "cuda", "-hwaccel_output_format", "cuda");
     if (startOffsetSec !== undefined) args.push("-ss", String(startOffsetSec));
     if (durationSec !== undefined) args.push("-t", String(durationSec));
     args.push("-i", inputPath);
-    args.push("-vf", "scale_cuda=format=p010le");
+    args.push("-vf", `scale_cuda=format=${nvencFmt}`);
     args.push("-c:v", encoder);
     args.push("-preset", preset);
     args.push("-tune", "hq");
@@ -248,7 +298,7 @@ export function buildEncoderArgs(options: {
     args.push("-temporal-aq", "0");
     args.push("-g", "120");
     args.push("-fps_mode", "passthrough");
-    args.push("-c:a", "copy");
+    args.push(...audioArgs);
     args.push(outputPath);
   }
 
@@ -276,6 +326,7 @@ export async function processRecordingTranscode(
     cqMin = Number(process.env.CQ_MIN) || 18,
     cqMax = Number(process.env.CQ_MAX) || 48,
     cqSafetyMargin = Number(process.env.CQ_SAFETY_MARGIN) || 0,
+    managedByWorker = false,
     executor = defaultProcessExecutor,
   } = options;
 
@@ -302,33 +353,49 @@ export async function processRecordingTranscode(
     }
 
     const rec = recRows[0];
-    const cameraId = rec.camera_id;
+    const cameraId = Number(rec.camera_id);
     const rawPath = path.resolve(rec.raw_path);
-    const targetVmafMean = Number(rec.target_vmaf) || 85.0;
-    const targetVmafP25 = Number(rec.target_vmaf_p25) || 81.0;
     const smartAiSampling = Boolean(rec.smart_ai_sampling);
 
-    // Fetch system-configured compression settings if available
     let configuredEncoder = "";
     let configuredPreset = "";
+    let sysTargetVmafMean = 85.0;
+    let sysTargetVmafP25 = 81.0;
+    let finalPixelFormat: "nv12" | "p010le" = "p010le";
+
     try {
       const [cfgRows] = await pool.query<any[]>(
         "SELECT config_value FROM system_config WHERE config_key = 'compression' LIMIT 1"
       );
-      if (cfgRows.length > 0) {
-        const val = typeof cfgRows[0].config_value === "string"
-          ? JSON.parse(cfgRows[0].config_value)
-          : cfgRows[0].config_value;
-        if (val?.preferredEncoder) {
-          configuredEncoder = String(val.preferredEncoder);
+      if (cfgRows.length > 0 && cfgRows[0].config_value) {
+        const val =
+          typeof cfgRows[0].config_value === "string"
+            ? JSON.parse(cfgRows[0].config_value)
+            : cfgRows[0].config_value;
+        if (val?.preferredEncoder) configuredEncoder = String(val.preferredEncoder);
+        if (val?.encoderPreset) configuredPreset = String(val.encoderPreset);
+        if (val?.targetVmafMean != null && Number(val.targetVmafMean) > 0) {
+          sysTargetVmafMean = Number(val.targetVmafMean);
         }
-        if (val?.encoderPreset) {
-          configuredPreset = String(val.encoderPreset);
+        if (val?.targetVmafP25 != null && Number(val.targetVmafP25) > 0) {
+          sysTargetVmafP25 = Number(val.targetVmafP25);
+        }
+        if (val?.pixelFormat === "nv12" || val?.pixelFormat === "yuv420p") {
+          finalPixelFormat = "nv12";
         }
       }
     } catch {
       // fallback
     }
+
+    const targetVmafMean =
+      rec.target_vmaf != null && Number(rec.target_vmaf) > 0
+        ? Number(rec.target_vmaf)
+        : sysTargetVmafMean;
+    const targetVmafP25 =
+      rec.target_vmaf_p25 != null && Number(rec.target_vmaf_p25) > 0
+        ? Number(rec.target_vmaf_p25)
+        : sysTargetVmafP25;
 
     const encoder = resolveSelectedEncoder(rec.preferred_encoder, configuredEncoder);
     const encoderPreset = resolveEncoderPreset(encoder, configuredPreset);
@@ -338,8 +405,10 @@ export async function processRecordingTranscode(
     const rawStat = await fsp.stat(rawPath);
     const rawSizeBytes = rec.raw_size_bytes ? Number(rec.raw_size_bytes) : rawStat.size;
 
-    // Transition to PROBING (via QUEUED if currently RAW, FAILED, etc.)
-    const [statusRows] = await pool.query<any[]>("SELECT status FROM recordings WHERE id = ?", [recordingId]);
+    const [statusRows] = await pool.query<any[]>(
+      "SELECT status FROM recordings WHERE id = ?",
+      [recordingId]
+    );
     let currentStatus = statusRows[0]?.status;
     if (currentStatus !== "PROBING") {
       if (currentStatus !== "QUEUED") {
@@ -359,8 +428,7 @@ export async function processRecordingTranscode(
       [recordingId]
     );
 
-    // Probe raw media for duration & frame counts
-    const rawProbe = await probeMedia(rawPath);
+    const rawProbe = await probeMedia(rawPath, executor);
     const totalDurationSec =
       Number.isFinite(rawProbe.duration) && rawProbe.duration > 0
         ? rawProbe.duration
@@ -369,9 +437,9 @@ export async function processRecordingTranscode(
       throw new Error(`Invalid raw recording duration: ${totalDurationSec}`);
     }
 
-    // Compute chunks
     const chunkCount = Math.max(1, Math.ceil(totalDurationSec / probeIntervalSec));
     const chunkResults: Array<{
+      chunkRowId: number | null;
       chunkIndex: number;
       startOffsetSec: number;
       durationSec: number;
@@ -394,7 +462,6 @@ export async function processRecordingTranscode(
       const chunkTmpDir = path.join(jobTmpDir, `chunk_${k}`);
       await fsp.mkdir(chunkTmpDir, { recursive: true });
 
-      // Window selection ([AI-03 / TX-01] decoupled ACTIVITY_WINDOW_SEC from PROBE_SAMPLE_SEC)
       const winResult = selectProbeWindow({
         chunkIndex: k,
         chunkStartSec,
@@ -403,38 +470,91 @@ export async function processRecordingTranscode(
         windowDurationSec: activityWindowSec,
         smartAiSampling,
         windows: winRows as ActivityWindow[],
-        staticCqCache: rec.static_cq_cache ? { cq: rec.static_cq_cache, cachedAt: rec.static_cq_cached_at } : null,
+        staticCqCache: rec.static_cq_cache
+          ? { cq: Number(rec.static_cq_cache), cachedAt: rec.static_cq_cached_at }
+          : null,
       });
 
       const sampleStart = winResult.sampleStartSec;
       const refSamplePath = path.join(chunkTmpDir, `ref_sample.mp4`);
 
-      // Extract reference sample: -ss {sampleStart} -t {probeSampleSec} -c copy
-      await runCmd("ffmpeg", [
-        "-hide_banner", "-y", "-loglevel", "warning",
-        "-ss", String(sampleStart),
-        "-t", String(probeSampleSec),
-        "-i", rawPath,
-        "-map", "0:v:0",
-        "-c", "copy",
-        "-an",
-        refSamplePath,
-      ], 60000, executor);
+      // Pre-create recording_chunks row BEFORE searchCq so vmaf_probe_logs.chunk_id is populated (MED-02)
+      await pool.query(
+        `INSERT INTO recording_chunks (
+          recording_id, chunk_index, start_offset_sec, duration_sec,
+          sampling_mode, sample_start_sec, status
+        ) VALUES (?, ?, ?, ?, ?, ?, 'PROBING')
+        ON DUPLICATE KEY UPDATE
+          start_offset_sec = VALUES(start_offset_sec),
+          duration_sec = VALUES(duration_sec),
+          sampling_mode = VALUES(sampling_mode),
+          sample_start_sec = VALUES(sample_start_sec),
+          status = 'PROBING'`,
+        [
+          recordingId,
+          k,
+          Math.round(chunkStartSec),
+          Math.round(chunkDurationSec),
+          winResult.samplingMode,
+          sampleStart,
+        ]
+      );
+      const [chunkIdRows] = await pool.query<any[]>(
+        "SELECT id FROM recording_chunks WHERE recording_id = ? AND chunk_index = ? LIMIT 1",
+        [recordingId, k]
+      );
+      const chunkRowId: number | null = chunkIdRows[0]?.id ? Number(chunkIdRows[0].id) : null;
 
-      let refProbe = await probeMedia(refSamplePath);
-      if (refProbe.frames <= 1 || refProbe.duration < 0.5) {
-        // Fallback to extraction from start of file if sampleStart was in an unindexed region
-        await runCmd("ffmpeg", [
-          "-hide_banner", "-y", "-loglevel", "warning",
-          "-ss", "0",
-          "-t", String(probeSampleSec),
-          "-i", rawPath,
-          "-map", "0:v:0",
-          "-c", "copy",
+      await runCmd(
+        "ffmpeg",
+        [
+          "-hide_banner",
+          "-y",
+          "-loglevel",
+          "warning",
+          "-ss",
+          String(sampleStart),
+          "-t",
+          String(probeSampleSec),
+          "-i",
+          rawPath,
+          "-map",
+          "0:v:0",
+          "-c",
+          "copy",
           "-an",
           refSamplePath,
-        ], 60000, executor);
-        refProbe = await probeMedia(refSamplePath);
+        ],
+        60000,
+        executor
+      );
+
+      let refProbe = await probeMedia(refSamplePath, executor);
+      if (refProbe.frames <= 1 || refProbe.duration < 0.5) {
+        await runCmd(
+          "ffmpeg",
+          [
+            "-hide_banner",
+            "-y",
+            "-loglevel",
+            "warning",
+            "-ss",
+            "0",
+            "-t",
+            String(probeSampleSec),
+            "-i",
+            rawPath,
+            "-map",
+            "0:v:0",
+            "-c",
+            "copy",
+            "-an",
+            refSamplePath,
+          ],
+          60000,
+          executor
+        );
+        refProbe = await probeMedia(refSamplePath, executor);
       }
 
       let optimalCq = winResult.cachedCq || 28;
@@ -445,7 +565,6 @@ export async function processRecordingTranscode(
       if (winResult.samplingMode === "static_cache" && winResult.cachedCq) {
         optimalCq = winResult.cachedCq;
       } else {
-        // Run bisection CQ search
         let iteration = 0;
         const cqSearchRes = await searchCq(
           async (testedCq: number): Promise<VmafScore> => {
@@ -453,37 +572,38 @@ export async function processRecordingTranscode(
             const distSamplePath = path.join(chunkTmpDir, `dist_cq${testedCq}.mp4`);
             const probeStartMs = Date.now();
 
-            // Encode sample per encoder specifications and user configured preset
+            // Encode 8-bit probe sample so VMAF scores 8-bit vs 8-bit without truncation bias (CRIT-05)
             const probeEncArgs = buildEncoderArgs({
               encoder,
               preset: encoderPreset,
               cqOrCrf: testedCq,
               inputPath: refSamplePath,
               outputPath: distSamplePath,
+              mode: "probe_8bit",
             });
 
             await runCmd("ffmpeg", probeEncArgs, 60000, executor);
 
-            // Run VMAF with fallback (B-M21: pass referenceFrames for frame-count validation)
             const vmafRes = await runVmafWithFallback(distSamplePath, refSamplePath, {
               ffmpegBin: "ffmpeg",
               sampleDurationSec: probeSampleSec,
-              referenceFrames: refProbe.fps > 0 ? Math.round(refProbe.duration * refProbe.fps) : refProbe.frames,
+              referenceFrames: refProbe.frames > 0 ? refProbe.frames : undefined,
+              dimensions: { width: refProbe.width, height: refProbe.height },
               tempDir: chunkTmpDir,
               executor,
             });
 
             const durationMs = Date.now() - probeStartMs;
 
-            // Log to DB vmaf_probe_logs
             await pool.query(
               `INSERT INTO vmaf_probe_logs (
-                recording_id, iteration_num, tested_cq, sample_vmaf_mean,
+                recording_id, chunk_id, iteration_num, tested_cq, sample_vmaf_mean,
                 sample_vmaf_p25, sample_vmaf_hmean, sample_vmaf_min, backend,
                 frames_scored, duration_ms
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
               [
                 recordingId,
+                chunkRowId,
                 iteration,
                 testedCq,
                 vmafRes.mean,
@@ -496,9 +616,10 @@ export async function processRecordingTranscode(
               ]
             );
 
-            // Gate G4.10: Emit transcode:probe_step per iteration
             const probeStepPayload = {
               recording_id: recordingId,
+              camera_id: cameraId,
+              chunk_id: chunkRowId,
               chunk_index: k,
               iteration,
               cq: testedCq,
@@ -510,9 +631,11 @@ export async function processRecordingTranscode(
 
             if (redis) {
               await redis.publish("transcode:probe_step", JSON.stringify(probeStepPayload));
+              await redis.publish("vmaf:progress", JSON.stringify(probeStepPayload));
             }
             if (io) {
               io.to("system").emit("transcode:probe_step", probeStepPayload);
+              io.to("system").emit("vmaf:progress", probeStepPayload);
             }
 
             return {
@@ -525,16 +648,32 @@ export async function processRecordingTranscode(
             };
           },
           (score) => score.mean >= targetVmafMean && score.p25 >= targetVmafP25,
-          { cqMin, cqMax, safetyMargin: cqSafetyMargin }
+          {
+            cqMin,
+            cqMax,
+            safetyMargin: cqSafetyMargin,
+            initialHint: rec.static_cq_cache ? Number(rec.static_cq_cache) : undefined,
+          }
         );
 
         optimalCq = cqSearchRes.cq;
         gateMet = cqSearchRes.gateMet;
         chunkVmafMean = cqSearchRes.score.mean;
         chunkVmafP25 = cqSearchRes.score.p25;
+
+        // Persist calibrated static CQ cache on static scene (HIGH-08)
+        if (winResult.isStaticScene && gateMet) {
+          await pool.query(
+            "UPDATE cameras SET static_cq_cache = ?, static_cq_cached_at = UTC_TIMESTAMP(3) WHERE id = ?",
+            [optimalCq, cameraId]
+          );
+          rec.static_cq_cache = optimalCq;
+          rec.static_cq_cached_at = new Date();
+        }
       }
 
       chunkResults.push({
+        chunkRowId,
         chunkIndex: k,
         startOffsetSec: chunkStartSec,
         durationSec: chunkDurationSec,
@@ -548,32 +687,11 @@ export async function processRecordingTranscode(
         rawSamplePath: refSamplePath,
       });
 
-      // Insert chunk row
       await pool.query(
-        `INSERT INTO recording_chunks (
-          recording_id, chunk_index, start_offset_sec, duration_sec,
-          sampling_mode, sample_start_sec, optimal_cq, gate_met,
-          vmaf_mean, vmaf_p25, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')
-        ON DUPLICATE KEY UPDATE
-          sampling_mode = VALUES(sampling_mode),
-          sample_start_sec = VALUES(sample_start_sec),
-          optimal_cq = VALUES(optimal_cq),
-          gate_met = VALUES(gate_met),
-          vmaf_mean = VALUES(vmaf_mean),
-          vmaf_p25 = VALUES(vmaf_p25)`,
-        [
-          recordingId,
-          k,
-          chunkStartSec,
-          chunkDurationSec,
-          winResult.samplingMode,
-          sampleStart,
-          optimalCq,
-          gateMet ? 1 : 0,
-          chunkVmafMean,
-          chunkVmafP25,
-        ]
+        `UPDATE recording_chunks
+         SET optimal_cq = ?, gate_met = ?, vmaf_mean = ?, vmaf_p25 = ?, status = 'PENDING'
+         WHERE recording_id = ? AND chunk_index = ?`,
+        [optimalCq, gateMet ? 1 : 0, chunkVmafMean, chunkVmafP25, recordingId, k]
       );
     }
 
@@ -581,7 +699,6 @@ export async function processRecordingTranscode(
     await transitionRecordingStatus(pool, recordingId, "ENCODING");
 
     for (const chunk of chunkResults) {
-      // Encode chunk per encoder specifications and user configured preset
       const chunkEncArgs = buildEncoderArgs({
         encoder,
         preset: encoderPreset,
@@ -590,9 +707,10 @@ export async function processRecordingTranscode(
         outputPath: chunk.chunkVideoPath,
         startOffsetSec: chunk.startOffsetSec,
         durationSec: chunk.durationSec,
+        mode: "final",
+        pixelFormat: finalPixelFormat,
       });
 
-      // B-M19: Scale chunk encode timeout with chunk duration (min 120s, up to 4x real-time)
       const chunkTimeoutMs = Math.max(120000, Math.round(chunk.durationSec * 4000));
       await runCmd("ffmpeg", chunkEncArgs, chunkTimeoutMs, executor);
 
@@ -604,7 +722,9 @@ export async function processRecordingTranscode(
 
     // Concat chunks into final.mp4.partial
     const concatListPath = path.join(jobTmpDir, "chunks.txt");
-    const concatLines = chunkResults.map((c) => `file '${c.chunkVideoPath.replace(/\\/g, "/")}'`).join("\n");
+    const concatLines = chunkResults
+      .map((c) => `file '${c.chunkVideoPath.replace(/\\/g, "/")}'`)
+      .join("\n");
     await fsp.writeFile(concatListPath, concatLines, "utf-8");
 
     const camOutDir = path.join(compressedDir, `cam${cameraId}`);
@@ -616,12 +736,20 @@ export async function processRecordingTranscode(
     partialFinalPath = `${finalFinalPath}.partial`;
 
     const concatArgs = [
-      "-hide_banner", "-y", "-loglevel", "warning",
-      "-f", "concat",
-      "-safe", "0",
-      "-i", concatListPath,
-      "-c", "copy",
-      "-movflags", "+faststart",
+      "-hide_banner",
+      "-y",
+      "-loglevel",
+      "warning",
+      "-f",
+      "concat",
+      "-safe",
+      "0",
+      "-i",
+      concatListPath,
+      "-c",
+      "copy",
+      "-movflags",
+      "+faststart",
     ];
     if (encoder === "hevc_nvenc" || encoder === "libx265") {
       concatArgs.push("-tag:v", "hvc1");
@@ -629,7 +757,8 @@ export async function processRecordingTranscode(
     concatArgs.push("-f", "mp4");
     concatArgs.push(partialFinalPath);
 
-    const mergedDurationSec = chunkResults.reduce((acc, c) => acc + c.durationSec, 0) || totalDurationSec;
+    const mergedDurationSec =
+      chunkResults.reduce((acc, c) => acc + c.durationSec, 0) || totalDurationSec;
     const concatTimeoutMs = Math.max(60000, Math.round(mergedDurationSec * 1500));
     await runCmd("ffmpeg", concatArgs, concatTimeoutMs, executor);
 
@@ -638,8 +767,7 @@ export async function processRecordingTranscode(
       compressed_path: partialFinalPath,
     });
 
-    // Check 1: ffprobe readable & duration within ±1s (or ±0.5%)
-    const compProbe = await probeMedia(partialFinalPath);
+    const compProbe = await probeMedia(partialFinalPath, executor);
     if (!Number.isFinite(compProbe.duration) || compProbe.duration <= 0) {
       throw new Error(`Compressed output has no readable duration: ${compProbe.duration}`);
     }
@@ -647,21 +775,21 @@ export async function processRecordingTranscode(
     const maxAllowedDelta = Math.max(1.0, totalDurationSec * 0.005);
 
     if (durationDelta > maxAllowedDelta) {
-      throw new Error(`Duration check failed: raw ${totalDurationSec}s vs compressed ${compProbe.duration}s (delta ${durationDelta}s > ${maxAllowedDelta}s)`);
+      throw new Error(
+        `Duration check failed: raw ${totalDurationSec}s vs compressed ${compProbe.duration}s (delta ${durationDelta}s > ${maxAllowedDelta}s)`
+      );
     }
 
-    // Check 2: Full decode test produces no errors (scale with real duration)
-    await runCmd("ffmpeg", [
-      "-v", "error",
-      "-i", partialFinalPath,
-      "-f", "null",
-      "-",
-    ], Math.max(60000, Math.round(mergedDurationSec * 1000)), executor);
+    await runCmd(
+      "ffmpeg",
+      ["-v", "error", "-i", partialFinalPath, "-f", "null", "-"],
+      Math.max(60000, Math.round(mergedDurationSec * 1000)),
+      executor
+    );
 
     const compStat = await fsp.stat(partialFinalPath);
     let compressedSizeBytes = compStat.size;
 
-    // Check 3: Gate G4.8: If compressed >= raw -> SKIPPED (keep raw)
     if (compressedSizeBytes >= rawSizeBytes) {
       await fsp.unlink(partialFinalPath);
       partialFinalPath = null;
@@ -683,7 +811,6 @@ export async function processRecordingTranscode(
       };
     }
 
-    // Check 4: frame-count parity (Spec §8.6 item 2: within ±2 frames × chunk count)
     const frameTolerance = frameCountTolerance(chunkResults.length);
     if (rawProbe.frames > 0 && compProbe.frames > 0) {
       const frameDelta = Math.abs(compProbe.frames - rawProbe.frames);
@@ -694,16 +821,15 @@ export async function processRecordingTranscode(
       }
     }
 
-    // Check 5: per-chunk sample re-check against the FINAL artifact (Spec §8.6 item 4).
-    // Extract the same window from the raw file and from the final file, run VMAF,
-    // and re-encode any chunk that fails the gate at cq−2 (max 2 retries).
+    // Check 5: per-chunk sample re-check against the FINAL artifact (CRIT-04 relative offset math)
     const allChunksProbeGateMet = chunkResults.every((c) => c.gateMet);
     const verifySampleSec = Math.max(1, Math.min(probeSampleSec, Math.floor(totalDurationSec)));
     const MAX_VERIFY_RETRIES = 2;
     const finalArtifactPath = partialFinalPath;
     const verifyStartMs = Date.now();
 
-    const recheckResults: Array<{ chunkIndex: number; mean: number; p25: number; gateMet: boolean }> = [];
+    const recheckResults: Array<{ chunkIndex: number; mean: number; p25: number; gateMet: boolean }> =
+      [];
     let failingChunks: typeof chunkResults = [];
     let verifyAttempt = 0;
     let lastBackend: "cuda" | "cpu" = "cuda";
@@ -714,42 +840,64 @@ export async function processRecordingTranscode(
       failingChunks = [];
 
       for (const chunk of chunkResults) {
-        const maxOffsetInChunk = Math.max(0, chunk.durationSec - verifySampleSec);
-        const offsetInChunk = Math.max(0, Math.min(chunk.sampleStartSec, maxOffsetInChunk));
-        const absStart = Math.min(
-          chunk.startOffsetSec + offsetInChunk,
-          Math.max(0, totalDurationSec - verifySampleSec)
-        );
+        const absStart = computeChunkVerifyStartSec(chunk, verifySampleSec, totalDurationSec);
         const refPath = path.join(jobTmpDir, `verify_ref_${chunk.chunkIndex}.mp4`);
         const distPath = path.join(jobTmpDir, `verify_dist_${chunk.chunkIndex}.mp4`);
 
-        await runCmd("ffmpeg", [
-          "-hide_banner", "-y", "-loglevel", "warning",
-          "-ss", String(absStart),
-          "-t", String(verifySampleSec),
-          "-i", rawPath,
-          "-map", "0:v:0",
-          "-c", "copy",
-          "-an",
-          refPath,
-        ], 60000, executor);
+        await runCmd(
+          "ffmpeg",
+          [
+            "-hide_banner",
+            "-y",
+            "-loglevel",
+            "warning",
+            "-ss",
+            String(absStart),
+            "-t",
+            String(verifySampleSec),
+            "-i",
+            rawPath,
+            "-map",
+            "0:v:0",
+            "-c",
+            "copy",
+            "-an",
+            refPath,
+          ],
+          60000,
+          executor
+        );
 
-        await runCmd("ffmpeg", [
-          "-hide_banner", "-y", "-loglevel", "warning",
-          "-ss", String(absStart),
-          "-t", String(verifySampleSec),
-          "-i", finalArtifactPath,
-          "-map", "0:v:0",
-          "-c", "copy",
-          "-an",
-          distPath,
-        ], 60000, executor);
+        await runCmd(
+          "ffmpeg",
+          [
+            "-hide_banner",
+            "-y",
+            "-loglevel",
+            "warning",
+            "-ss",
+            String(absStart),
+            "-t",
+            String(verifySampleSec),
+            "-i",
+            finalArtifactPath,
+            "-map",
+            "0:v:0",
+            "-c",
+            "copy",
+            "-an",
+            distPath,
+          ],
+          60000,
+          executor
+        );
 
-        const refProbe = await probeMedia(refPath);
+        const verifyRefProbe = await probeMedia(refPath, executor);
         const vmaf = await runVmafWithFallback(distPath, refPath, {
           ffmpegBin: "ffmpeg",
           sampleDurationSec: verifySampleSec,
-          referenceFrames: refProbe.fps > 0 ? Math.round(refProbe.duration * refProbe.fps) : refProbe.frames,
+          referenceFrames: verifyRefProbe.frames > 0 ? verifyRefProbe.frames : undefined,
+          dimensions: { width: verifyRefProbe.width, height: verifyRefProbe.height },
           tempDir: jobTmpDir,
           executor,
         });
@@ -757,7 +905,12 @@ export async function processRecordingTranscode(
         lastBackend = vmaf.backend;
         lastFramesScored = vmaf.framesScored;
         const gateMet = vmaf.mean >= targetVmafMean && vmaf.p25 >= targetVmafP25;
-        recheckResults.push({ chunkIndex: chunk.chunkIndex, mean: vmaf.mean, p25: vmaf.p25, gateMet });
+        recheckResults.push({
+          chunkIndex: chunk.chunkIndex,
+          mean: vmaf.mean,
+          p25: vmaf.p25,
+          gateMet,
+        });
         if (!gateMet) failingChunks.push(chunk);
       }
 
@@ -765,7 +918,6 @@ export async function processRecordingTranscode(
         break;
       }
 
-      // Re-encode the failing chunks at cq−2 and re-concat before re-checking.
       verifyAttempt++;
       for (const chunk of failingChunks) {
         chunk.optimalCq = Math.max(cqMin, chunk.optimalCq - 2);
@@ -777,6 +929,8 @@ export async function processRecordingTranscode(
           outputPath: chunk.chunkVideoPath,
           startOffsetSec: chunk.startOffsetSec,
           durationSec: chunk.durationSec,
+          mode: "final",
+          pixelFormat: finalPixelFormat,
         });
         const reencodeTimeoutMs = Math.max(120000, Math.round(chunk.durationSec * 4000));
         await runCmd("ffmpeg", reencodeArgs, reencodeTimeoutMs, executor);
@@ -793,13 +947,12 @@ export async function processRecordingTranscode(
       await runCmd("ffmpeg", concatArgs, concatTimeoutMs, executor);
     }
 
-    // The retry loop may have re-encoded chunks and re-concatenated the final
-    // artifact, which changes its size (and can shift duration/frames). Re-measure
-    // the on-disk file so every downstream check and stored value is accurate.
-    const finalProbe = await probeMedia(finalArtifactPath);
+    const finalProbe = await probeMedia(finalArtifactPath, executor);
     compressedSizeBytes = (await fsp.stat(finalArtifactPath)).size;
     if (!Number.isFinite(finalProbe.duration) || finalProbe.duration <= 0) {
-      throw new Error(`Compressed output has no readable duration after verification: ${finalProbe.duration}`);
+      throw new Error(
+        `Compressed output has no readable duration after verification: ${finalProbe.duration}`
+      );
     }
     const finalDurationDelta = Math.abs(finalProbe.duration - totalDurationSec);
     if (finalDurationDelta > maxAllowedDelta) {
@@ -816,7 +969,6 @@ export async function processRecordingTranscode(
       }
     }
 
-    // Re-apply the no-space-gain gate against the post-retry artifact.
     if (compressedSizeBytes >= rawSizeBytes) {
       await fsp.unlink(finalArtifactPath);
       partialFinalPath = null;
@@ -836,37 +988,37 @@ export async function processRecordingTranscode(
       };
     }
 
-    // If probing already determined the target is unreachable, a failing final
-    // re-check is expected: keep the best-effort encode and flag the gate (the
-    // documented G4.7 contract). If probing passed but the final artifact fails,
-    // that is a real verification regression and the job is FAILED (raw kept).
     if (failingChunks.length > 0 && allChunksProbeGateMet) {
       throw new Error(
         `Post-concat VMAF gate failed for chunk(s) ${failingChunks.map((c) => c.chunkIndex).join(", ")} after ${MAX_VERIFY_RETRIES} retries`
       );
     }
 
-    // Aggregate the final-artifact re-check (duration-weighted mean, worst p25).
     const recheckDurationMs = Date.now() - verifyStartMs;
     const minOptimalCq = Math.min(...chunkResults.map((c) => c.optimalCq));
-    const chunkDurationByIndex = new Map(chunkResults.map((c) => [c.chunkIndex, c.durationSec || 1]));
+    const chunkDurationByIndex = new Map(
+      chunkResults.map((c) => [c.chunkIndex, c.durationSec || 1])
+    );
     const totalWeightedDuration = chunkResults.reduce((acc, c) => acc + (c.durationSec || 1), 0);
     const avgVmafMean = Number(
       (
-        recheckResults.reduce((acc, r) => acc + r.mean * (chunkDurationByIndex.get(r.chunkIndex) || 1), 0) /
-        Math.max(1, totalWeightedDuration)
+        recheckResults.reduce(
+          (acc, r) => acc + r.mean * (chunkDurationByIndex.get(r.chunkIndex) || 1),
+          0
+        ) / Math.max(1, totalWeightedDuration)
       ).toFixed(2)
     );
     const minVmafP25 = Number(Math.min(...recheckResults.map((r) => r.p25)).toFixed(2));
 
     await pool.query(
       `INSERT INTO vmaf_probe_logs (
-        recording_id, iteration_num, tested_cq, sample_vmaf_mean,
+        recording_id, chunk_id, iteration_num, tested_cq, sample_vmaf_mean,
         sample_vmaf_p25, sample_vmaf_hmean, sample_vmaf_min, backend,
         frames_scored, duration_ms
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         recordingId,
+        chunkResults.length === 1 ? chunkResults[0]!.chunkRowId : null,
         0,
         minOptimalCq,
         avgVmafMean,
@@ -879,11 +1031,13 @@ export async function processRecordingTranscode(
       ]
     );
 
-    // The final-artifact gate has passed (otherwise we threw above); completeness
-    // of the gate now depends on whether every chunk passed during probing.
+    await pool.query(
+      "UPDATE recording_chunks SET status = 'VERIFIED' WHERE recording_id = ?",
+      [recordingId]
+    );
+
     const finalQualityGateMet = allChunksProbeGateMet;
 
-    // Atomic rename .partial -> final path
     await fsp.rename(finalArtifactPath, finalFinalPath);
     partialFinalPath = null;
 
@@ -891,7 +1045,6 @@ export async function processRecordingTranscode(
     const savingsPct = Number(((savingsBytes / rawSizeBytes) * 100).toFixed(2));
     const verifiedAt = new Date();
 
-    // Update status to COMPLETED
     await transitionRecordingStatus(pool, recordingId, "COMPLETED", {
       compressed_path: finalFinalPath,
       compressed_size_bytes: compressedSizeBytes,
@@ -903,7 +1056,6 @@ export async function processRecordingTranscode(
       verified_at: verifiedAt,
     });
 
-    // Gate G4.7: If gate was not met for any chunk or post-concat verify, raise alert and KEEP raw
     if (!finalQualityGateMet) {
       if (redis) {
         await redis.publish(
@@ -919,7 +1071,6 @@ export async function processRecordingTranscode(
         );
       }
     } else if (deleteRawAfterVerify && rawDeleteGraceSec === 0) {
-      // Immediate raw deletion if grace period is explicitly 0 (Gate G4.4)
       try {
         await fsp.unlink(rawPath);
         await transitionRecordingStatus(pool, recordingId, "COMPLETED", {
@@ -943,32 +1094,34 @@ export async function processRecordingTranscode(
       compressedPath: finalFinalPath,
     };
   } catch (err: any) {
-    // Crash recovery: cleanup any .partial file
     if (partialFinalPath) {
       try {
         await fsp.unlink(partialFinalPath);
-      } catch { }
+      } catch {}
     }
 
-    // Never downgrade a terminal state. Pre-terminal failures go through the
-    // state machine; BullMQ retries can move FAILED -> QUEUED legally.
-    try {
-      const [rows] = await pool.query<any[]>("SELECT status FROM recordings WHERE id = ?", [recordingId]);
-      const status = rows[0]?.status;
-      if (status && status !== "COMPLETED" && status !== "SKIPPED") {
-        await transitionRecordingStatus(pool, recordingId, "FAILED", {
-          failure_reason: err?.message || "transcode failed",
-        });
+    if (!managedByWorker) {
+      try {
+        const [rows] = await pool.query<any[]>("SELECT status FROM recordings WHERE id = ?", [
+          recordingId,
+        ]);
+        const status = rows[0]?.status;
+        if (status && status !== "COMPLETED" && status !== "SKIPPED") {
+          await transitionRecordingStatus(pool, recordingId, "FAILED", {
+            failure_reason: err?.message || "transcode failed",
+          });
+        }
+      } catch (transitionErr: any) {
+        console.error(
+          `[Pipeline] Could not record failure for #${recordingId}: ${transitionErr.message}`
+        );
       }
-    } catch (transitionErr: any) {
-      console.error(`[Pipeline] Could not record failure for #${recordingId}: ${transitionErr.message}`);
     }
 
     throw err;
   } finally {
-    // Clean up temporary workspace directory
     try {
       await fsp.rm(jobTmpDir, { recursive: true, force: true });
-    } catch { }
+    } catch {}
   }
 }

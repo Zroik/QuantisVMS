@@ -87,11 +87,11 @@ describe("searchCq Bisection Algorithm (Spec §8.4 & Gate G1.7)", () => {
       initialHint: 33, // Initial hint touches 33
     });
 
-    // Check no CQ was queried more than once
+    // Check no CQ was queried more than once and hint narrowed search to <= 5 probes
     for (const [cq, count] of probeCountMap.entries()) {
       expect(count).toBe(1);
     }
-    expect(result.probesCount).toBeLessThanOrEqual(6);
+    expect(result.probesCount).toBeLessThanOrEqual(5);
   });
 
   it("handles noisy curve gracefully within bounds", async () => {

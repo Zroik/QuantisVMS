@@ -85,6 +85,12 @@ export function getRateLimitRedis(): Redis {
   return redisRateLimitClient;
 }
 
+export function tryPublishRedisEvent(channel: string, payload: unknown): void {
+  if (redisClient && redisClient.status === "ready") {
+    redisClient.publish(channel, JSON.stringify(payload)).catch(() => {});
+  }
+}
+
 export async function closeRedisClients(): Promise<void> {
   const clients = [redisClient, redisSubClient, redisRateLimitClient];
   redisClient = null;

@@ -175,6 +175,8 @@ export async function startServer(port: number = Number(process.env.PORT) || 300
     forceTimer.unref?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     clearTimeout(forceTimer);
+    const { closeTranscodeQueue } = await import("./transcode/queue-singleton.js");
+    await closeTranscodeQueue().catch(() => {});
     await closeRedisClients().catch(() => {});
     await closeDbPool().catch(() => {});
     process.exit(0);

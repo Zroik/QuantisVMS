@@ -1,19 +1,23 @@
 import dotenv from "dotenv";
 import path from "node:path";
-import { getDbPool } from "./db/connection.js";
-import { getRedisClient } from "./redis/client.js";
+import { getDbPool, closeDbPool } from "./db/connection.js";
+import { getRedisClient, closeRedisClients } from "./redis/client.js";
+import { assertSecureConfig } from "./config/validate.js";
 import {
   createTranscodeWorker,
   createTranscodeQueue,
   runSchedulerTick,
 } from "./transcode/worker.js";
 import { cleanupOrphanedConsolidatorFiles } from "./transcode/consolidator.js";
+import { killActiveProcesses } from "./transcode/media-runner.js";
+import { closeTranscodeQueue } from "./transcode/queue-singleton.js";
 
-dotenv.config({ path: path.resolve(process.cwd(), ".env") });
-dotenv.config({ path: path.resolve(process.cwd(), "../.env") });
-dotenv.config({ path: path.resolve(process.cwd(), "../../.env") });
+dotenv.config({ path: path.resolve(process.cwd(), ".env"), quiet: true });
+dotenv.config({ path: path.resolve(process.cwd(), "../.env"), quiet: true });
+dotenv.config({ path: path.resolve(process.cwd(), "../../.env"), quiet: true });
 
 export async function startWorker() {
+  assertSecureConfig(process.env, { mysql: true, redis: true });
   console.log("[Transcode Worker] Initializing BullMQ GPU worker (Spec §8.7)...");
   const pool = getDbPool();
   const redis = getRedisClient();
@@ -31,7 +35,6 @@ export async function startWorker() {
   let tickInProgress = false;
   let timerId: NodeJS.Timeout | null = null;
 
-  // Cleanup orphaned temporary files on startup
   try {
     await cleanupOrphanedConsolidatorFiles(dataDir);
   } catch {}
@@ -51,10 +54,8 @@ export async function startWorker() {
     }
   };
 
-  // Initial tick
   await runTickSafely();
 
-  // Recursive timeout loop ensures next tick ONLY runs after previous tick completely finishes
   const scheduleNext = () => {
     if (isShuttingDown) return;
     timerId = setTimeout(async () => {
@@ -65,15 +66,19 @@ export async function startWorker() {
   scheduleNext();
 
   const shutdown = async () => {
-    console.log("[Transcode Worker] Shutting down worker...");
+    if (isShuttingDown) return;
+    console.log("[Transcode Worker] Shutting down worker and active media child processes...");
     isShuttingDown = true;
     if (timerId) {
       clearTimeout(timerId);
       timerId = null;
     }
-    await worker.close();
-    await queue.close();
-    await pool.end();
+    killActiveProcesses();
+    await worker.close().catch(() => {});
+    await queue.close().catch(() => {});
+    await closeTranscodeQueue();
+    await closeDbPool();
+    await closeRedisClients();
     process.exit(0);
   };
 
@@ -85,6 +90,8 @@ if (
   process.argv[1] &&
   (process.argv[1].endsWith("worker.ts") || process.argv[1].endsWith("worker.js"))
 ) {
-  startWorker().catch(console.error);
+  startWorker().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
 }
-

@@ -2,16 +2,16 @@ import { Router, type Request, type Response } from "express";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { z } from "zod";
 import { getDbPool } from "../db/connection.js";
 import { resolveCameraFamilyIds } from "../db/camera-family.js";
-import { getRedisClient } from "../redis/client.js";
 import { authenticateToken, authenticateMediaToken, requireRole } from "../auth/middleware.js";
 import { issueRecordingTicket } from "../auth/media-ticket.js";
-import { transitionRecordingStatus } from "../db/transitions.js";
+import { getTranscodeQueue } from "../transcode/queue-singleton.js";
+import { enqueueRecording } from "../transcode/enqueue.js";
 
 export const recordingsRouter = Router();
 
-// Restrict media ticket / query authentication strictly to /:id/stream and /:id/download (B-H3 / [PH4-03])
 recordingsRouter.use((req, res, next) => {
   if (req.path.endsWith("/stream") || req.path.endsWith("/download")) {
     return authenticateMediaToken(req, res, next);
@@ -63,9 +63,6 @@ export function clearPathSafetyCache(): void {
   resolvedAllowedDirsPromise = null;
 }
 
-/**
- * Asynchronous path safety + existence check with bounded LRU/TTL cache ([PB-01, PB-03, U-04]).
- */
 export async function inspectPathAsync(
   targetPath: string
 ): Promise<{ safe: boolean; exists: boolean }> {
@@ -117,23 +114,53 @@ async function isPlayableFileAsync(targetPath: string | null | undefined): Promi
   return safe && exists;
 }
 
-// GET /api/recordings (Spec §6.4: filters camera, from, to, status; paginated)
+const recordingStatusEnum = z.enum([
+  "RECORDING",
+  "RAW",
+  "QUEUED",
+  "PROBING",
+  "ENCODING",
+  "VERIFYING",
+  "COMPLETED",
+  "SKIPPED",
+  "FAILED",
+]);
+
+const isoDateParamSchema = z
+  .string()
+  .min(1)
+  .max(64)
+  .refine((val) => !Number.isNaN(Date.parse(val)), { message: "Invalid timestamp format" });
+
+const recordingsListQuerySchema = z
+  .object({
+    camera_id: z.coerce.number().int().positive().optional(),
+    status: recordingStatusEnum.optional(),
+    from: isoDateParamSchema.optional(),
+    to: isoDateParamSchema.optional(),
+    page: z.coerce.number().int().min(1).max(100000).optional(),
+    limit: z.coerce.number().int().min(1).max(100).optional(),
+  })
+  .strict();
+
+// GET /api/recordings
 recordingsRouter.get("/", async (req: Request, res: Response): Promise<void> => {
+  const parsed = recordingsListQuerySchema.safeParse(req.query);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid query parameters", details: parsed.error.issues });
+    return;
+  }
+
   const pool = getDbPool();
-  const cameraId = req.query.camera_id ? Number(req.query.camera_id) : undefined;
-  const status = req.query.status as string | undefined;
-  const from = req.query.from as string | undefined;
-  const to = req.query.to as string | undefined;
-  const page = Math.max(1, Number(req.query.page) || 1);
-  const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 20));
+  const { camera_id: cameraId, status, from, to } = parsed.data;
+  const page = parsed.data.page ?? 1;
+  const limit = parsed.data.limit ?? 20;
   const offset = (page - 1) * limit;
 
   const whereClauses: string[] = ["1=1"];
   const params: any[] = [];
 
   if (cameraId) {
-    // Include the whole split-camera family (parent + all sibling slices) so a
-    // parent selection is not missing its children and vice versa (BE-S14).
     const family = await resolveCameraFamilyIds(pool, cameraId);
     whereClauses.push(`camera_id IN (${family.map(() => "?").join(",")})`);
     params.push(...family);
@@ -153,15 +180,14 @@ recordingsRouter.get("/", async (req: Request, res: Response): Promise<void> => 
 
   const whereSql = whereClauses.join(" AND ");
   const countSql = "SELECT COUNT(*) as total FROM recordings WHERE " + whereSql;
-  const selectSql = "SELECT * FROM recordings WHERE " + whereSql + " ORDER BY started_at DESC LIMIT ? OFFSET ?";
+  const selectSql =
+    "SELECT * FROM recordings WHERE " + whereSql + " ORDER BY started_at DESC LIMIT ? OFFSET ?";
 
   const [countResult] = await pool.query<any[]>(countSql, params);
   const total = Number(countResult[0]?.total || 0);
 
   const [rows] = await pool.query<any[]>(selectSql, [...params, limit, offset]);
 
-  // Mask internal server filesystem paths in API response (B-M6) and expose a
-  // server-verified playability flag asynchronously with bounded concurrency ([PB-01]).
   const CONCURRENCY = 16;
   const safeRecordings: any[] = new Array(rows.length);
   for (let i = 0; i < rows.length; i += CONCURRENCY) {
@@ -177,7 +203,7 @@ recordingsRouter.get("/", async (req: Request, res: Response): Promise<void> => 
           ...rest,
           has_raw: rawOk,
           has_compressed: compOk,
-          playable: (r.status === "RAW" || r.status === "COMPLETED") && (rawOk || compOk),
+          playable: r.status !== "RECORDING" && (rawOk || compOk),
         };
       })
     );
@@ -194,7 +220,7 @@ recordingsRouter.get("/", async (req: Request, res: Response): Promise<void> => 
   });
 });
 
-// POST /api/recordings/:id/ticket ([PB-04 / SEC-01] Short-lived scoped media ticket)
+// POST /api/recordings/:id/ticket
 recordingsRouter.post("/:id/ticket", async (req: Request, res: Response): Promise<void> => {
   const id = Number(req.params.id);
   if (!id || isNaN(id)) {
@@ -228,7 +254,7 @@ recordingsRouter.post("/:id/ticket", async (req: Request, res: Response): Promis
   });
 });
 
-// GET /api/recordings/:id (Spec §6.4: chunks, probes)
+// GET /api/recordings/:id (masks internal raw_path / compressed_path)
 recordingsRouter.get("/:id", async (req: Request, res: Response): Promise<void> => {
   const id = Number(req.params.id);
   if (!id || isNaN(id)) {
@@ -243,12 +269,21 @@ recordingsRouter.get("/:id", async (req: Request, res: Response): Promise<void> 
     return;
   }
 
-  const recording = rows[0];
+  const rawRow = rows[0];
+  const [rawOk, compOk] = await Promise.all([
+    isPlayableFileAsync(rawRow.raw_path),
+    isPlayableFileAsync(rawRow.compressed_path),
+  ]);
+  const { raw_path, compressed_path, ...safeRecording } = rawRow;
 
-  const [chunks] = await pool.query<any[]>(
+  const [chunkRows] = await pool.query<any[]>(
     "SELECT * FROM recording_chunks WHERE recording_id = ? ORDER BY chunk_index ASC",
     [id]
   );
+  const safeChunks = chunkRows.map(({ compressed_path: chunkPath, ...chunkRest }) => ({
+    ...chunkRest,
+    has_compressed: Boolean(chunkPath),
+  }));
 
   const [probes] = await pool.query<any[]>(
     "SELECT * FROM vmaf_probe_logs WHERE recording_id = ? ORDER BY iteration_num ASC",
@@ -256,13 +291,16 @@ recordingsRouter.get("/:id", async (req: Request, res: Response): Promise<void> 
   );
 
   res.json({
-    ...recording,
-    chunks,
+    ...safeRecording,
+    has_raw: rawOk,
+    has_compressed: compOk,
+    playable: rawRow.status !== "RECORDING" && (rawOk || compOk),
+    chunks: safeChunks,
     probes,
   });
 });
 
-// GET /api/recordings/:id/activity-windows ([PB-02] No fabricated forensic windows)
+// GET /api/recordings/:id/activity-windows
 recordingsRouter.get("/:id/activity-windows", async (req: Request, res: Response): Promise<void> => {
   const id = Number(req.params.id);
   if (!id || isNaN(id)) {
@@ -282,7 +320,6 @@ recordingsRouter.get("/:id/activity-windows", async (req: Request, res: Response
 
   const recording = recRows[0];
 
-  // Query real indexed forensic windows from recording_activity_windows
   const [rows] = await pool.query<any[]>(
     "SELECT window_index, start_offset_sec, person_count, vehicle_count, pet_count, other_count, frames_processed, weighted_activity_score FROM recording_activity_windows WHERE recording_id = ? ORDER BY window_index ASC",
     [id]
@@ -290,14 +327,14 @@ recordingsRouter.get("/:id/activity-windows", async (req: Request, res: Response
 
   if (rows.length > 0) {
     const recStartEpoch = Math.floor(new Date(recording.started_at).getTime() / 1000);
-    const maxDuration = recording.duration_sec || 60;
-    const normalizedRows = rows.map((r, idx) => {
+    const knownDuration = Number(recording.duration_sec) || 0;
+    const normalizedRows = rows.map((r) => {
       let offset = Number(r.start_offset_sec);
-      if (offset >= 1000000000) {
+      if (offset >= 1_000_000_000) {
         offset = Math.max(0, offset - recStartEpoch);
       }
-      if (offset >= maxDuration) {
-        offset = Math.min(maxDuration - 1, idx * 5);
+      if (knownDuration > 0 && offset >= knownDuration) {
+        offset = Math.max(0, knownDuration - 1);
       }
       return {
         ...r,
@@ -313,7 +350,6 @@ recordingsRouter.get("/:id/activity-windows", async (req: Request, res: Response
     return;
   }
 
-  // [PB-02] Never synthesize fake recording_activity_windows rows with frames_processed: 20.
   const startTime = new Date(recording.started_at);
   const endTime = recording.ended_at
     ? new Date(recording.ended_at)
@@ -345,7 +381,7 @@ recordingsRouter.get("/:id/activity-windows", async (req: Request, res: Response
   });
 });
 
-// GET /api/recordings/:id/stream (Gate G3.8: HTTP Range 206, unauth 401, traversal blocked)
+// GET /api/recordings/:id/stream
 recordingsRouter.get("/:id/stream", async (req: Request, res: Response): Promise<void> => {
   const id = Number(req.params.id);
   if (!id || isNaN(id)) {
@@ -383,7 +419,6 @@ recordingsRouter.get("/:id/stream", async (req: Request, res: Response): Promise
     return;
   }
 
-  // Gracefully fallback to raw_path if compressed file is not on disk yet
   try {
     await fsp.access(targetPath);
   } catch {
@@ -392,7 +427,6 @@ recordingsRouter.get("/:id/stream", async (req: Request, res: Response): Promise
     }
   }
 
-  // Gate G3.8 & [PB-03]: Asynchronous path traversal defense with LRU/TTL cache
   if (!(await isPathSafeAsync(targetPath))) {
     res.status(403).json({ error: "Access denied: file outside permitted storage path" });
     return;
@@ -410,26 +444,41 @@ recordingsRouter.get("/:id/stream", async (req: Request, res: Response): Promise
   const rangeHeader = req.headers.range;
 
   if (rangeHeader) {
-    // Range: bytes=start-end, bytes=-suffix, or bytes=start-
-    const parts = rangeHeader.replace(/bytes=/, "").trim().split("-");
+    if (fileSize <= 0) {
+      res.status(416).setHeader("Content-Range", "bytes */0").end();
+      return;
+    }
+
+    const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+    if (!match || (match[1] === "" && match[2] === "")) {
+      res.status(416).setHeader("Content-Range", `bytes */${fileSize}`).end();
+      return;
+    }
+
     let start: number;
     let end: number;
 
-    if (parts[0] === "" && parts[1] !== undefined) {
-      // Suffix range: bytes=-500 (last 500 bytes per RFC 7233)
-      const suffixLength = parseInt(parts[1], 10);
-      if (isNaN(suffixLength) || suffixLength <= 0) {
+    if (match[1] === "") {
+      const suffixLength = Number(match[2]);
+      if (!Number.isSafeInteger(suffixLength) || suffixLength <= 0) {
         res.status(416).setHeader("Content-Range", `bytes */${fileSize}`).end();
         return;
       }
       start = Math.max(0, fileSize - suffixLength);
       end = fileSize - 1;
     } else {
-      start = parseInt(parts[0], 10);
-      end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+      start = Number(match[1]);
+      end = match[2] !== "" ? Number(match[2]) : fileSize - 1;
     }
 
-    if (isNaN(start) || isNaN(end) || start >= fileSize || end >= fileSize || start > end) {
+    if (
+      !Number.isSafeInteger(start) ||
+      !Number.isSafeInteger(end) ||
+      start < 0 ||
+      start >= fileSize ||
+      end >= fileSize ||
+      start > end
+    ) {
       res.status(416).setHeader("Content-Range", `bytes */${fileSize}`).end();
       return;
     }
@@ -441,6 +490,7 @@ recordingsRouter.get("/:id/stream", async (req: Request, res: Response): Promise
       "Accept-Ranges": "bytes",
       "Content-Length": chunkSize,
       "Content-Type": "video/mp4",
+      "Cache-Control": "private, no-store",
     });
 
     const stream = fs.createReadStream(targetPath, { start, end });
@@ -458,6 +508,7 @@ recordingsRouter.get("/:id/stream", async (req: Request, res: Response): Promise
       "Content-Length": fileSize,
       "Content-Type": "video/mp4",
       "Accept-Ranges": "bytes",
+      "Cache-Control": "private, no-store",
     });
 
     const stream = fs.createReadStream(targetPath);
@@ -472,7 +523,7 @@ recordingsRouter.get("/:id/stream", async (req: Request, res: Response): Promise
   }
 });
 
-// GET /api/recordings/:id/download (Export / Download segment MP4)
+// GET /api/recordings/:id/download
 recordingsRouter.get("/:id/download", async (req: Request, res: Response): Promise<void> => {
   const id = Number(req.params.id);
   if (!id || isNaN(id)) {
@@ -482,7 +533,7 @@ recordingsRouter.get("/:id/download", async (req: Request, res: Response): Promi
 
   const pool = getDbPool();
   const [rows] = await pool.query<any[]>(
-    "SELECT id, camera_id, raw_path, compressed_path, started_at FROM recordings WHERE id = ?",
+    "SELECT id, camera_id, raw_path, compressed_path, started_at, status FROM recordings WHERE id = ?",
     [id]
   );
 
@@ -492,6 +543,11 @@ recordingsRouter.get("/:id/download", async (req: Request, res: Response): Promi
   }
 
   const rec = rows[0];
+  if (rec.status === "RECORDING") {
+    res.status(409).json({ error: "Recording is still in progress and cannot be downloaded yet" });
+    return;
+  }
+
   const mode = req.query.mode as string | undefined;
 
   let targetPath = rec.compressed_path || rec.raw_path;
@@ -526,6 +582,7 @@ recordingsRouter.get("/:id/download", async (req: Request, res: Response): Promi
     return;
   }
 
+  res.setHeader("Cache-Control", "private, no-store");
   const d = new Date(rec.started_at);
   const dateStr = d.toISOString().replace(/[-:T]/g, "").slice(0, 14);
   const filename = `Cam${rec.camera_id}_${dateStr}_#${id}.mp4`;
@@ -533,7 +590,7 @@ recordingsRouter.get("/:id/download", async (req: Request, res: Response): Promi
   res.download(targetPath, filename);
 });
 
-// POST /api/recordings/:id/requeue (Spec §6.4: Admin requeue, B-H1)
+// POST /api/recordings/:id/requeue
 recordingsRouter.post("/:id/requeue", requireRole("admin"), async (req: Request, res: Response): Promise<void> => {
   const id = Number(req.params.id);
   if (!id || isNaN(id)) {
@@ -552,26 +609,39 @@ recordingsRouter.post("/:id/requeue", requireRole("admin"), async (req: Request,
   }
 
   const recording = rows[0];
-  const currentStatus = recording.status;
-  if (currentStatus !== "FAILED" && currentStatus !== "QUEUED" && currentStatus !== "SKIPPED") {
+  const currentStatus = String(recording.status);
+  const requeueableStatuses = new Set([
+    "RAW",
+    "FAILED",
+    "SKIPPED",
+    "QUEUED",
+    "PROBING",
+    "ENCODING",
+    "VERIFYING",
+  ]);
+  if (!requeueableStatuses.has(currentStatus)) {
     res.status(400).json({ error: `Cannot requeue recording with status ${currentStatus}` });
     return;
   }
 
   try {
-    await transitionRecordingStatus(pool, id, "QUEUED", { attempts: 0 });
+    const queue = getTranscodeQueue();
+    const existing = await queue.getJob(`rec-${id}`);
+    if (existing) {
+      const state = await existing.getState().catch(() => "unknown");
+      if (state === "active") {
+        res.status(409).json({ error: `Recording #${id} is currently active in transcode worker` });
+        return;
+      }
+    }
 
-    // Enqueue via the shared helper so a failed enqueue cannot strand the row
-    // in QUEUED (it reverts to RAW for the scheduler to retry).
-    const redis = getRedisClient();
-    const { createTranscodeQueue } = await import("../transcode/worker.js");
-    const { enqueueRecording } = await import("../transcode/enqueue.js");
-    const queue = createTranscodeQueue(redis);
+    await pool.query("UPDATE recordings SET attempts = 0 WHERE id = ?", [id]);
 
     const queued = await enqueueRecording(pool, queue, {
       recordingId: id,
       cameraId: recording.camera_id,
       rawPath: recording.raw_path,
+      priority: 1,
     });
     if (!queued) {
       res.status(500).json({ error: "Failed to enqueue recording for transcoding" });
@@ -583,4 +653,3 @@ recordingsRouter.post("/:id/requeue", requireRole("admin"), async (req: Request,
     res.status(500).json({ error: `Failed to requeue recording: ${err.message}` });
   }
 });
-

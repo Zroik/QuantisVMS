@@ -45,6 +45,7 @@ def get_mysql_connection() -> pymysql.Connection:
         database=database,
         cursorclass=pymysql.cursors.DictCursor,
         autocommit=True,
+        init_command="SET time_zone = '+00:00'",
         connect_timeout=5,
         read_timeout=10,
         write_timeout=10,

@@ -37,7 +37,6 @@ export function createTranscodeWorker(
 ): Worker {
   const connection = redisClient || getRedisClient();
   const envConcurrency = Number(process.env.TRANSCODE_CONCURRENCY);
-  // Number(undefined) is NaN, and ?? does not treat NaN as nullish.
   const concurrency =
     options.concurrency ?? (Number.isFinite(envConcurrency) && envConcurrency > 0 ? envConcurrency : 1);
 
@@ -53,6 +52,7 @@ export function createTranscodeWorker(
         pool,
         redis: connection,
         io,
+        managedByWorker: true,
       });
 
       return result;
@@ -60,7 +60,7 @@ export function createTranscodeWorker(
     {
       connection,
       concurrency,
-      lockDuration: 300000, // 5 min lock extension
+      lockDuration: 300000,
     }
   );
 
@@ -70,20 +70,25 @@ export function createTranscodeWorker(
 
   worker.on("failed", async (job, err) => {
     if (job?.data?.recordingId) {
+      const recordingId = Number(job.data.recordingId);
+      const maxAttempts = job.opts?.attempts ?? 3;
+      const isTerminal = (job.attemptsMade ?? 1) >= maxAttempts;
+      const targetStatus = isTerminal ? "FAILED" : "QUEUED";
+
       try {
         await pool.query(
           "UPDATE recordings SET attempts = attempts + 1 WHERE id = ?",
-          [job.data.recordingId]
+          [recordingId]
         );
       } catch {}
+
       try {
-        await transitionRecordingStatus(pool, job.data.recordingId, "FAILED", {
+        await transitionRecordingStatus(pool, recordingId, targetStatus, {
           failure_reason: err.message,
         });
       } catch (transitionErr: any) {
-        // Terminal states (COMPLETED/SKIPPED) must never be downgraded.
         console.error(
-          `[Transcode Worker] Could not mark #${job.data.recordingId} FAILED: ${transitionErr.message}`
+          `[Transcode Worker] Could not mark #${recordingId} ${targetStatus}: ${transitionErr.message}`
         );
       }
     }
@@ -93,10 +98,13 @@ export function createTranscodeWorker(
 }
 
 /**
- * Hourly Cron Scheduler (Spec §8.7).
- * 1. Checks disk watermarks.
- * 2. Re-prioritizes waiting jobs.
- * 3. Enqueues eligible RAW recordings.
+ * Scheduler Tick (Spec §8.7).
+ * 1. Checks disk watermarks using DB thresholds.
+ * 2. Re-prioritizes waiting & prioritized BullMQ v6 jobs.
+ * 3. Consolidates past clock-hour segments if enabled.
+ * 4. Executes deferred raw deletion after grace period.
+ * 5. Enqueues eligible RAW recordings (honoring compressionDelayHours === 0 immediate mode).
+ * 6. Recovers orphaned QUEUED/PROBING/ENCODING/VERIFYING rows.
  */
 export async function runSchedulerTick(
   pool: Pool,
@@ -104,71 +112,96 @@ export async function runSchedulerTick(
   redis: Redis,
   dataDir: string
 ): Promise<{ enqueued: number; reprioritized: number; recovered: number }> {
-  // Liveness heartbeat belongs at the start of the tick: if a later step
-  // (consolidation/ffprobe) hangs, the healthcheck must still see the loop.
   await redis
     .set("transcode:heartbeat", String(Date.now()), "EX", 90)
     .catch((err) => console.warn("[Transcode Scheduler] Heartbeat failed:", err.message));
 
-  // Fetch configured compression delay and recording options from system_config
   let compressionDelayHours = 24;
+  let explicitCompressionDelay = false;
   let autoConsolidateHourly = true;
+  let highWatermarkPct: number | undefined;
+  let criticalWatermarkPct: number | undefined;
+  let deleteAfterVerify = process.env.DELETE_RAW_AFTER_VERIFY === "true";
+  let rawDeleteGraceSec = Number.isFinite(Number(process.env.RAW_DELETE_GRACE_SEC))
+    ? Math.max(0, Number(process.env.RAW_DELETE_GRACE_SEC))
+    : 3600;
+  let queueWeights: { wAge?: number; wSize?: number; wCheap?: number } = {};
+
   try {
     const [cfgRows] = await pool.query<any[]>(
       "SELECT config_key, config_value FROM system_config WHERE config_key IN ('compression', 'storage', 'recording')"
     );
     for (const row of cfgRows) {
-      if (row.config_value) {
-        const parsed = typeof row.config_value === "string" ? JSON.parse(row.config_value) : row.config_value;
-        if (row.config_key === "compression" && parsed?.compressionDelayHours != null) {
+      if (!row.config_value) continue;
+      const parsed =
+        typeof row.config_value === "string" ? JSON.parse(row.config_value) : row.config_value;
+
+      if (row.config_key === "compression") {
+        if (parsed?.compressionDelayHours != null) {
           compressionDelayHours = Number(parsed.compressionDelayHours);
-        } else if (row.config_key === "storage" && compressionDelayHours === 24 && parsed?.retentionGraceHours != null) {
-          compressionDelayHours = Number(parsed.retentionGraceHours);
-        } else if (row.config_key === "recording" && parsed?.autoConsolidateHourly !== undefined) {
-          autoConsolidateHourly = Boolean(parsed.autoConsolidateHourly);
+          explicitCompressionDelay = true;
         }
+        queueWeights = {
+          wAge: parsed?.queueWeightAge != null ? Number(parsed.queueWeightAge) : undefined,
+          wSize: parsed?.queueWeightSize != null ? Number(parsed.queueWeightSize) : undefined,
+          wCheap: parsed?.queueWeightCheap != null ? Number(parsed.queueWeightCheap) : undefined,
+        };
+      } else if (row.config_key === "storage") {
+        if (parsed?.highWatermarkPct != null && Number.isFinite(Number(parsed.highWatermarkPct))) {
+          highWatermarkPct = Number(parsed.highWatermarkPct);
+        }
+        if (
+          parsed?.criticalWatermarkPct != null &&
+          Number.isFinite(Number(parsed.criticalWatermarkPct))
+        ) {
+          criticalWatermarkPct = Number(parsed.criticalWatermarkPct);
+        }
+        if (parsed?.autoDeleteRaw !== undefined) {
+          deleteAfterVerify = Boolean(parsed.autoDeleteRaw);
+        }
+        if (parsed?.rawDeleteGraceSec != null && Number.isFinite(Number(parsed.rawDeleteGraceSec))) {
+          rawDeleteGraceSec = Math.max(0, Number(parsed.rawDeleteGraceSec));
+        } else if (
+          parsed?.retentionGraceHours != null &&
+          Number.isFinite(Number(parsed.retentionGraceHours))
+        ) {
+          rawDeleteGraceSec = Math.max(0, Math.round(Number(parsed.retentionGraceHours) * 3600));
+        }
+        if (!explicitCompressionDelay && parsed?.compressionDelayHours != null) {
+          compressionDelayHours = Number(parsed.compressionDelayHours);
+        }
+      } else if (row.config_key === "recording" && parsed?.autoConsolidateHourly !== undefined) {
+        autoConsolidateHourly = Boolean(parsed.autoConsolidateHourly);
       }
     }
   } catch {
     // fallback
   }
 
-  if (isNaN(compressionDelayHours) || compressionDelayHours <= 0) {
+  if (!Number.isFinite(compressionDelayHours) || compressionDelayHours < 0) {
     compressionDelayHours = 24;
   }
   const delaySeconds = Math.round(compressionDelayHours * 3600);
 
   // 1. Watermark check (Gate G4.9)
   const usage = await getDiskUsage(dataDir);
-  await evaluateDiskWatermark(usage.usagePct, pool, queue, redis);
+  await evaluateDiskWatermark(usage.usagePct, pool, queue, redis, {
+    highWatermarkPct,
+    criticalWatermarkPct,
+    delaySeconds,
+  });
 
-  // 2. Recompute priorities for waiting jobs (Gate G4.2)
-  const { recomputed } = await recomputeHourlyPriorities(queue, pool);
+  // 2. Recompute priorities for waiting & prioritized jobs (Gate G4.2)
+  const { recomputed } = await recomputeHourlyPriorities(queue, pool, queueWeights);
 
   // 2.5 Consolidate fragmented past clock-hour segments into 1 clean video (if enabled)
   if (autoConsolidateHourly) {
     await consolidateHourlyRecordings(pool, dataDir, redis);
   }
 
-  // 2.7 Deferred raw deletion pass. Only delete when the quality gate was
-  // met, the compressed artifact exists, and the operator opted in.
-  try {
-    const deleteAfterVerify = process.env.DELETE_RAW_AFTER_VERIFY === "true";
-    if (deleteAfterVerify) {
-      let rawDeleteGraceSec = 3600;
-      const envGrace = Number(process.env.RAW_DELETE_GRACE_SEC);
-      if (Number.isFinite(envGrace) && envGrace >= 0) rawDeleteGraceSec = envGrace;
-      try {
-        const [storageCfg] = await pool.query<any[]>(
-          "SELECT config_value FROM system_config WHERE config_key = 'storage'"
-        );
-        if (storageCfg.length > 0 && storageCfg[0].config_value) {
-          const parsed = typeof storageCfg[0].config_value === "string" ? JSON.parse(storageCfg[0].config_value) : storageCfg[0].config_value;
-          const configured = Number(parsed?.rawDeleteGraceSec);
-          if (Number.isFinite(configured) && configured >= 0) rawDeleteGraceSec = configured;
-        }
-      } catch {}
-
+  // 2.7 Deferred raw deletion pass (UTC_TIMESTAMP(3))
+  if (deleteAfterVerify) {
+    try {
       const [eligibleForRawDelete] = await pool.query<any[]>(
         `SELECT id, raw_path, compressed_path, verified_at
          FROM recordings
@@ -178,7 +211,7 @@ export async function runSchedulerTick(
            AND raw_deleted_at IS NULL
            AND raw_path IS NOT NULL
            AND verified_at IS NOT NULL
-           AND verified_at <= DATE_SUB(NOW(3), INTERVAL ? SECOND)
+           AND verified_at <= DATE_SUB(UTC_TIMESTAMP(3), INTERVAL ? SECOND)
          LIMIT 50`,
         [rawDeleteGraceSec]
       );
@@ -192,22 +225,22 @@ export async function runSchedulerTick(
           if (rec.raw_path && fs.existsSync(rec.raw_path)) {
             await fsp.unlink(rec.raw_path);
           }
-          await pool.query(
-            "UPDATE recordings SET raw_deleted_at = NOW(3) WHERE id = ?",
-            [rec.id]
-          );
+          await pool.query("UPDATE recordings SET raw_deleted_at = UTC_TIMESTAMP(3) WHERE id = ?", [
+            rec.id,
+          ]);
         } catch (err: any) {
-          console.warn(`[Worker] Failed deferred raw deletion for recording #${rec.id}:`, err.message);
+          console.warn(
+            `[Worker] Failed deferred raw deletion for recording #${rec.id}:`,
+            err.message
+          );
         }
       }
+    } catch (err: any) {
+      console.warn(`[Worker] Error during deferred raw deletion pass:`, err.message);
     }
-  } catch (err: any) {
-    console.warn(`[Worker] Error during deferred raw deletion pass:`, err.message);
   }
 
-  // 3. Enqueue eligible RAW recordings whose age has reached the delay threshold (Spec §8.7)
-  // Age is calculated from started_at per user specification:
-  // e.g. recording 18:00 - 19:00 begins probing & transcode the following day at 18:00 (24h after started_at).
+  // 3. Enqueue eligible RAW recordings whose age has reached delaySeconds (UTC_TIMESTAMP(3))
   const [rows] = await pool.query<any[]>(
     `SELECT r.id, r.camera_id, r.raw_path, r.started_at, r.ended_at, r.raw_size_bytes,
             COALESCE(SUM(w.weighted_activity_score), 0) as total_activity
@@ -215,7 +248,7 @@ export async function runSchedulerTick(
      LEFT JOIN recording_activity_windows w ON w.recording_id = r.id
      WHERE r.status = 'RAW'
        AND r.ended_at IS NOT NULL
-       AND TIMESTAMPDIFF(SECOND, r.started_at, NOW(3)) >= ?
+       AND TIMESTAMPDIFF(SECOND, r.started_at, UTC_TIMESTAMP(3)) >= ?
      GROUP BY r.id
      ORDER BY r.started_at ASC
      LIMIT 50`,
@@ -229,6 +262,9 @@ export async function runSchedulerTick(
       ageHours,
       rawSizeBytes: Number(row.raw_size_bytes || 0),
       totalActivityScore: Number(row.total_activity || 0),
+      ...(queueWeights.wAge !== undefined ? { wAge: queueWeights.wAge } : {}),
+      ...(queueWeights.wSize !== undefined ? { wSize: queueWeights.wSize } : {}),
+      ...(queueWeights.wCheap !== undefined ? { wCheap: queueWeights.wCheap } : {}),
     });
 
     try {
@@ -244,7 +280,7 @@ export async function runSchedulerTick(
     }
   }
 
-  // 4. Recover QUEUED rows whose BullMQ job vanished (failed enqueue / Redis loss).
+  // 4. Recover orphaned QUEUED/PROBING/ENCODING/VERIFYING rows
   const recovered = await reconcileOrphanedQueued(pool, queue).catch((err: any) => {
     console.warn("[Transcode Scheduler] Orphan reconcile failed:", err.message);
     return 0;
@@ -252,4 +288,3 @@ export async function runSchedulerTick(
 
   return { enqueued, reprioritized: recomputed, recovered };
 }
-

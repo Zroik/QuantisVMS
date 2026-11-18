@@ -31,6 +31,7 @@ export interface WindowSelectionResult {
   samplingMode: "ai_peak" | "static_cache" | "blind_mid" | "blind_fallback";
   sampleStartSec: number;
   coverage: number;
+  isStaticScene: boolean;
   cachedCq?: number;
   selectedWindow?: ActivityWindow;
 }
@@ -52,7 +53,6 @@ export function selectProbeWindow(params: WindowSelectionParams): WindowSelectio
     now = new Date(),
   } = params;
 
-  // Midpoint start offset helper
   const middleSampleStart =
     chunkDurationSec <= sampleDurationSec
       ? chunkStartSec
@@ -75,6 +75,7 @@ export function selectProbeWindow(params: WindowSelectionParams): WindowSelectio
       samplingMode: "blind_mid",
       sampleStartSec: middleSampleStart,
       coverage,
+      isStaticScene: false,
     };
   }
 
@@ -85,6 +86,7 @@ export function selectProbeWindow(params: WindowSelectionParams): WindowSelectio
       samplingMode: "blind_fallback",
       sampleStartSec: middleSampleStart,
       coverage,
+      isStaticScene: false,
     };
   }
 
@@ -97,7 +99,6 @@ export function selectProbeWindow(params: WindowSelectionParams): WindowSelectio
       maxScore = win.weighted_activity_score;
       peakWindow = win;
     } else if (win.weighted_activity_score === maxScore && peakWindow !== null) {
-      // Ties -> earliest window (Spec §8.3 item 5)
       if (win.start_offset_sec < peakWindow.start_offset_sec) {
         peakWindow = win;
       }
@@ -111,12 +112,12 @@ export function selectProbeWindow(params: WindowSelectionParams): WindowSelectio
       samplingMode: "ai_peak",
       sampleStartSec: peakWindow.start_offset_sec,
       coverage,
+      isStaticScene: false,
       selectedWindow: peakWindow,
     };
   }
 
-  // 6. If coverage >= 0.9 and all scores == 0:
-  // Check static_cq_cache freshness
+  // 6. coverage >= 0.9 and all scores == 0 -> static scene!
   if (staticCqCache && staticCqCache.cq > 0 && staticCqCache.cachedAt) {
     const ageSec = (now.getTime() - new Date(staticCqCache.cachedAt).getTime()) / 1000;
     if (ageSec >= 0 && ageSec <= staticCqTtlSec) {
@@ -125,17 +126,17 @@ export function selectProbeWindow(params: WindowSelectionParams): WindowSelectio
         samplingMode: "static_cache",
         sampleStartSec: middleSampleStart,
         coverage,
+        isStaticScene: true,
         cachedCq: staticCqCache.cq,
       };
     }
   }
 
-  // If cache is empty or expired, probe middle sample as blind_mid
   return {
     chunkIndex,
     samplingMode: "blind_mid",
     sampleStartSec: middleSampleStart,
     coverage,
+    isStaticScene: true,
   };
 }
-
