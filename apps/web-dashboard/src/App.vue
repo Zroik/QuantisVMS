@@ -7,7 +7,7 @@
   >
     <span class="conn-dot"></span>{{ t('nav.liveConnectionLost') }}
   </div>
-  <div v-if="socketStore.systemAlerts.length > 0" class="sys-alerts" role="region" aria-label="Peringatan Sistem">
+  <div v-if="socketStore.systemAlerts.length > 0" class="sys-alerts" role="region" :aria-label="t('common.systemAlerts')">
     <div
       v-for="alert in socketStore.systemAlerts"
       :key="alert.id"
@@ -19,7 +19,7 @@
         <strong>[{{ alert.type }}]</strong>
         <span>{{ alert.message }}</span>
       </div>
-      <button type="button" class="sys-alert-close" @click="socketStore.dismissAlert(alert.id)" aria-label="Tutup">
+      <button type="button" class="sys-alert-close" @click="socketStore.dismissAlert(alert.id)" :aria-label="t('common.close')">
         ×
       </button>
     </div>

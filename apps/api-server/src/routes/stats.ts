@@ -6,85 +6,60 @@ import path from "node:path";
 import { getRedisClient } from "../redis/client.js";
 import { getDbPool } from "../db/connection.js";
 import { authenticateToken, requireRole } from "../auth/middleware.js";
-import { transitionRecordingStatus } from "../db/transitions.js";
+import { getMediaMtxApiBaseUrl, getMediaMtxAuthHeader } from "../mediamtx/client.js";
+import { getStorageBreakdown, resolveDefaultStorageRoot } from "../config/storage-dirs.js";
+import { systemConfigStore } from "../config/store.js";
+import { getActiveSocketServer } from "../sockets/gateway.js";
 
 export const statsRouter = Router();
 
 statsRouter.use(authenticateToken);
 
-const dirSizeCache = new Map<string, { bytes: number; count: number; cachedAt: number }>();
-
-async function getDirSize(dirPath: string): Promise<{ bytes: number; count: number }> {
-  const now = Date.now();
-  const cached = dirSizeCache.get(dirPath);
-  if (cached && now - cached.cachedAt < 15000) {
-    return { bytes: cached.bytes, count: cached.count };
-  }
-
-  let totalBytes = 0;
-  let fileCount = 0;
-
-  try {
-    const entries = await fsp.readdir(dirPath, { withFileTypes: true });
-    for (const entry of entries) {
-      const fullPath = path.join(dirPath, entry.name);
-      if (entry.isDirectory()) {
-        const sub = await getDirSize(fullPath);
-        totalBytes += sub.bytes;
-        fileCount += sub.count;
-      } else if (entry.isFile() && !entry.name.startsWith(".")) {
-        const stat = await fsp.stat(fullPath);
-        totalBytes += stat.size;
-        fileCount++;
-      }
-    }
-  } catch {
-    // Return zeros if directory doesn't exist
-  }
-
-  const result = { bytes: totalBytes, count: fileCount };
-  dirSizeCache.set(dirPath, { ...result, cachedAt: now });
-  return result;
-}
-
-// CPU tick measurement for real CPU utilization
-let lastCpuMeasure = {
-  idle: 0,
-  total: 0,
-  time: Date.now(),
-};
-let lastCpuPercent: number | null = null;
-
-function getCpuTickDelta(): number {
+// Background CPU tick sampler (single 2000ms timer so concurrent HTTP polls never collide)
+function readCpuTotals(): { idle: number; total: number } {
   const cpus = os.cpus();
   let idle = 0;
   let total = 0;
-
   for (const cpu of cpus) {
     for (const [type, time] of Object.entries(cpu.times)) {
       total += time;
-      if (type === "idle") {
-        idle += time;
-      }
+      if (type === "idle") idle += time;
     }
   }
-
-  const idleDelta = idle - lastCpuMeasure.idle;
-  const totalDelta = total - lastCpuMeasure.total;
-
-  lastCpuMeasure = { idle, total, time: Date.now() };
-
-  if (totalDelta <= 0) {
-    return lastCpuPercent ?? 0;
-  }
-  const used = Math.max(0.5, Math.min(100, 100 - (idleDelta / totalDelta) * 100));
-  const rounded = Number(used.toFixed(1));
-  lastCpuPercent = rounded;
-  return rounded;
+  return { idle, total };
 }
 
-// Real filesystem storage statistics
+let prevCpuTotals = readCpuTotals();
+let cachedCpuPercent = 0.5;
+
+function sampleCpuTicks(): number {
+  const next = readCpuTotals();
+  const idleDelta = next.idle - prevCpuTotals.idle;
+  const totalDelta = next.total - prevCpuTotals.total;
+  prevCpuTotals = next;
+  if (totalDelta > 0) {
+    const used = Math.max(0.5, Math.min(100, 100 - (idleDelta / totalDelta) * 100));
+    cachedCpuPercent = Number(used.toFixed(1));
+  }
+  return cachedCpuPercent;
+}
+
+const cpuSamplerTimer = setInterval(sampleCpuTicks, 2000);
+cpuSamplerTimer.unref?.();
+
+function detectPlatformLabels(): { osPlatform: string; runtimePlatform: string } {
+  const rel = os.release().toLowerCase();
+  if (process.platform === "win32") {
+    return { osPlatform: "Windows Host", runtimePlatform: "Node.js Process" };
+  }
+  if (rel.includes("microsoft") || rel.includes("wsl")) {
+    return { osPlatform: "Windows Host", runtimePlatform: "WSL2 MicroVM" };
+  }
+  return { osPlatform: "Linux Host", runtimePlatform: "Container Runtime" };
+}
+
 async function getRealStorageStats(): Promise<{
+  mountPath: string;
   totalBytes: number;
   usedBytes: number;
   freeBytes: number;
@@ -95,60 +70,53 @@ async function getRealStorageStats(): Promise<{
   otherBytes: number;
   storageUnavailable: boolean;
 }> {
-  let dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : null;
-  if (!dataDir || !fs.existsSync(dataDir)) {
-    if (fs.existsSync("/data")) {
-      dataDir = "/data";
-    } else {
-      dataDir = path.resolve("data");
-    }
-  }
-
-  const rawDir = path.resolve(process.env.RAW_DIR || path.join(dataDir, "raw"));
-  const compDir = path.resolve(process.env.COMPRESSED_DIR || path.join(dataDir, "compressed"));
-  const snapDir = path.resolve(process.env.SNAPSHOTS_DIR || path.join(dataDir, "snapshots"));
-
-  let totalBytes = 0;
-  let freeBytes = 0;
-  let storageUnavailable = false;
-
   try {
-    const stat = await fsp.statfs(dataDir);
-    totalBytes = stat.blocks * stat.bsize;
-    freeBytes = stat.bavail * stat.bsize;
+    const cfg = await systemConfigStore.getFullConfig().catch(() => null);
+    const roles = cfg?.storage
+      ? {
+          rawDir: cfg.storage.rawDir,
+          compressedDir: cfg.storage.compressedDir,
+          tmpDir: cfg.storage.tmpDir,
+        }
+      : undefined;
+
+    const breakdown = await getStorageBreakdown(roles, resolveDefaultStorageRoot());
+    const vmsUsed = breakdown.raw.bytes + breakdown.compressed.bytes + breakdown.tmp.bytes;
+    const otherBytes = Math.max(0, breakdown.usedDiskBytes - vmsUsed);
+    const storageUnavailable = breakdown.totalDiskBytes <= 0;
+
+    return {
+      mountPath: breakdown.canonicalRoot || breakdown.rootPath || "/data",
+      totalBytes: breakdown.totalDiskBytes,
+      usedBytes: breakdown.usedDiskBytes,
+      freeBytes: breakdown.freeDiskBytes,
+      usedPercent: breakdown.usedPct,
+      rawBytes: breakdown.raw.bytes,
+      compressedBytes: breakdown.compressed.bytes,
+      snapshotsBytes: breakdown.tmp.bytes,
+      otherBytes,
+      storageUnavailable,
+    };
   } catch {
-    totalBytes = 0;
-    freeBytes = 0;
-    storageUnavailable = true;
+    return {
+      mountPath: "/data",
+      totalBytes: 0,
+      usedBytes: 0,
+      freeBytes: 0,
+      usedPercent: 0,
+      rawBytes: 0,
+      compressedBytes: 0,
+      snapshotsBytes: 0,
+      otherBytes: 0,
+      storageUnavailable: true,
+    };
   }
-
-  const usedBytes = Math.max(0, totalBytes - freeBytes);
-  const usedPercent = totalBytes > 0 ? Number(((usedBytes / totalBytes) * 100).toFixed(1)) : 0;
-
-  const [raw, comp, snap] = await Promise.all([
-    getDirSize(rawDir),
-    getDirSize(compDir),
-    getDirSize(snapDir),
-  ]);
-
-  const vmsUsed = raw.bytes + comp.bytes + snap.bytes;
-  const otherBytes = Math.max(0, usedBytes - vmsUsed);
-
-  return {
-    totalBytes,
-    usedBytes,
-    freeBytes,
-    usedPercent,
-    rawBytes: raw.bytes,
-    compressedBytes: comp.bytes,
-    snapshotsBytes: snap.bytes,
-    otherBytes,
-    storageUnavailable,
-  };
 }
 
-// Real-Time per-camera Ingest Bitrate Tracker from MediaMTX
-const cameraBitrateHistory = new Map<string, { lastBytes: number; lastTime: number; mbps: number; kbps: number }>();
+const cameraBitrateHistory = new Map<
+  string,
+  { lastBytes: number; lastTime: number; mbps: number; kbps: number }
+>();
 
 async function getMediaMtxNetworkStats(): Promise<{
   totalIngestMbps: number;
@@ -164,21 +132,21 @@ async function getMediaMtxNetworkStats(): Promise<{
     inboundBytes: number;
   }>;
 }> {
-  // Query active cameras from database so only valid configured cameras are reported
   let dbCameras: Array<{ id: number; name: string }> = [];
   try {
     const pool = getDbPool();
-    const [cams] = await pool.query<any[]>("SELECT id, name FROM cameras WHERE enabled = 1 AND parent_camera_id IS NULL");
+    const [cams] = await pool.query<any[]>(
+      "SELECT id, name FROM cameras WHERE enabled = 1 AND parent_camera_id IS NULL AND archived_at IS NULL"
+    );
     dbCameras = cams;
   } catch {
-    dbCameras = [{ id: 1, name: "Hikvision CCTV" }, { id: 2, name: "v380 pro" }];
+    dbCameras = [];
   }
 
   try {
-    const mediamtxSecret = process.env.MEDIAMTX_AUTH_SECRET;
-    const authHeader = mediamtxSecret ? "Basic " + Buffer.from(`internal_reader:${mediamtxSecret}`).toString("base64") : "";
-    const res = await fetch(`${process.env.MEDIAMTX_API_BASE || "http://mediamtx:9997"}/v3/paths/list`, {
-      headers: { Authorization: authHeader },
+    const authHeader = getMediaMtxAuthHeader();
+    const res = await fetch(`${getMediaMtxApiBaseUrl()}/v3/paths/list`, {
+      headers: authHeader ? { Authorization: authHeader } : {},
       signal: AbortSignal.timeout(1500),
     });
 
@@ -224,10 +192,6 @@ async function getMediaMtxNetworkStats(): Promise<{
         const deltaBytes = currentInbound - prev.lastBytes;
         bitrateMbps = Number(((deltaBytes * 8) / (dtSec * 1024 * 1024)).toFixed(2));
         bitrateKbps = Math.round((deltaBytes * 8) / (dtSec * 1024));
-      } else {
-        // Initial baseline based on actual camera configurations
-        bitrateMbps = 0;
-        bitrateKbps = Math.round(bitrateMbps * 1024);
       }
 
       cameraBitrateHistory.set(streamName, {
@@ -257,7 +221,6 @@ async function getMediaMtxNetworkStats(): Promise<{
       streams,
     };
   } catch {
-    // If MediaMTX is unavailable, report offline state for DB cameras
     return {
       totalIngestMbps: 0,
       totalReceivedBytes: 0,
@@ -275,8 +238,7 @@ async function getMediaMtxNetworkStats(): Promise<{
   }
 }
 
-// GET /api/stats (Aggregated statistics for telemetry store & hardware monitor)
-statsRouter.get("/", async (_req: Request, res: Response): Promise<void> => {
+export async function collectAggregatedTelemetry() {
   const redis = getRedisClient();
   let gpuStats: any = null;
 
@@ -286,26 +248,24 @@ statsRouter.get("/", async (_req: Request, res: Response): Promise<void> => {
       gpuStats = JSON.parse(rawGpu);
     }
   } catch {
-    // Keep null
+    // Keep null when GPU publisher is absent
   }
 
   const cpus = os.cpus();
   const cpuModel = cpus[0]?.model || "unknown";
   const cpuThreads = cpus.length;
   const cpuCores = cpus.length;
-  const cpuPct = getCpuTickDelta();
+  const cpuPct = cachedCpuPercent;
 
-  // 1. WSL2 / Local container memory
   const wslTotalMem = os.totalmem();
   const wslFreeMem = os.freemem();
   const wslUsedMem = Math.max(0, wslTotalMem - wslFreeMem);
   const wslRamPct = Number(((wslUsedMem / wslTotalMem) * 100).toFixed(1));
 
-  // 2. Windows host memory (from host_ram.json publisher)
-  let hostTotalMem = os.totalmem();
-  let hostUsedMem = os.totalmem() - os.freemem();
-  let hostFreeMem = hostTotalMem - hostUsedMem;
-  let hostRamPct = Number(((hostUsedMem / hostTotalMem) * 100).toFixed(1));
+  let hostTotalMem = wslTotalMem;
+  let hostUsedMem = wslUsedMem;
+  let hostFreeMem = wslFreeMem;
+  let hostRamPct = wslRamPct;
 
   try {
     let hostRamFile = path.resolve(process.env.DATA_DIR || "/data", "host_ram.json");
@@ -318,12 +278,12 @@ statsRouter.get("/", async (_req: Request, res: Response): Promise<void> => {
       if (parsed && parsed.totalBytes && Date.now() - (parsed.timestamp || 0) < 30000) {
         hostTotalMem = Number(parsed.totalBytes);
         hostFreeMem = Number(parsed.freeBytes || 0);
-        hostUsedMem = Number(parsed.usedBytes || (hostTotalMem - hostFreeMem));
+        hostUsedMem = Number(parsed.usedBytes || hostTotalMem - hostFreeMem);
         hostRamPct = Number(parsed.percent || Number(((hostUsedMem / hostTotalMem) * 100).toFixed(1)));
       }
     }
   } catch {
-    // Keep fallback
+    // Keep OS memory metrics
   }
 
   const [storage, network] = await Promise.all([
@@ -334,6 +294,7 @@ statsRouter.get("/", async (_req: Request, res: Response): Promise<void> => {
   const encUtil = Number(gpuStats?.enc_util ?? 0);
   const decUtil = Number(gpuStats?.dec_util ?? 0);
   const nvencActive = encUtil > 0 || decUtil > 0;
+  const { osPlatform, runtimePlatform } = detectPlatformLabels();
 
   const pool = getDbPool();
   const [queueRows] = await pool.query<any[]>(
@@ -348,7 +309,7 @@ statsRouter.get("/", async (_req: Request, res: Response): Promise<void> => {
   const completedRawBytes = Number(savingsRows[0]?.raw || 0);
   const completedCompressedBytes = Number(savingsRows[0]?.comp || 0);
 
-  res.json({
+  return {
     hardware: {
       cpuModel,
       cpuCores,
@@ -360,7 +321,11 @@ statsRouter.get("/", async (_req: Request, res: Response): Promise<void> => {
       wslRamPercent: wslRamPct,
       wslRamUsedBytes: wslUsedMem,
       wslRamTotalBytes: wslTotalMem,
-      gpuName: gpuStats?.name ?? "unknown",
+      osPlatform,
+      runtimePlatform,
+      mountPath: storage.mountPath,
+      gpuName: gpuStats?.name ?? "GPU",
+      gpuStatus: gpuStats ? "online" : "offline",
       gpuUtil: gpuStats?.gpu_util ?? null,
       vramUsedMb: gpuStats?.vram_used_mb ?? null,
       vramTotalMb: gpuStats?.vram_total_mb ?? null,
@@ -391,11 +356,48 @@ statsRouter.get("/", async (_req: Request, res: Response): Promise<void> => {
     savings: {
       totalRawBytes: completedRawBytes,
       totalCompressedBytes: completedCompressedBytes,
-      savingsPct: completedRawBytes > 0 && completedCompressedBytes > 0
-        ? Number((((completedRawBytes - completedCompressedBytes) / completedRawBytes) * 100).toFixed(1))
-        : 0,
+      savingsPct:
+        completedRawBytes > 0 && completedCompressedBytes > 0
+          ? Number((((completedRawBytes - completedCompressedBytes) / completedRawBytes) * 100).toFixed(1))
+          : 0,
     },
-  });
+  };
+}
+
+let hwBroadcasterTimer: ReturnType<typeof setInterval> | null = null;
+
+export function startHardwareTelemetryBroadcaster(intervalMs: number = 2000): void {
+  if (hwBroadcasterTimer) return;
+  hwBroadcasterTimer = setInterval(async () => {
+    const io = getActiveSocketServer();
+    if (!io) return;
+    const systemRoom = io.sockets.adapter.rooms.get("system");
+    if (!systemRoom || systemRoom.size === 0) return;
+    try {
+      const snapshot = await collectAggregatedTelemetry();
+      io.to("system").emit("hw:stats", snapshot);
+    } catch {
+      // Ignore transient telemetry errors on background broadcast
+    }
+  }, intervalMs);
+  hwBroadcasterTimer.unref?.();
+}
+
+export function stopHardwareTelemetryBroadcaster(): void {
+  if (hwBroadcasterTimer) {
+    clearInterval(hwBroadcasterTimer);
+    hwBroadcasterTimer = null;
+  }
+}
+
+// GET /api/stats (Aggregated statistics for telemetry store & hardware monitor)
+statsRouter.get("/", async (_req: Request, res: Response): Promise<void> => {
+  try {
+    const payload = await collectAggregatedTelemetry();
+    res.json(payload);
+  } catch {
+    res.status(500).json({ error: "Failed to collect system telemetry" });
+  }
 });
 
 // GET /api/stats/storage (Spec §6.4)
@@ -403,24 +405,25 @@ statsRouter.get("/storage", async (_req: Request, res: Response): Promise<void> 
   const storage = await getRealStorageStats();
 
   res.json({
+    mount_path: storage.mountPath,
     raw: {
       bytes: storage.rawBytes,
-      gb: Number((storage.rawBytes / (1024 ** 3)).toFixed(2)),
+      gb: Number((storage.rawBytes / 1024 ** 3).toFixed(2)),
     },
     compressed: {
       bytes: storage.compressedBytes,
-      gb: Number((storage.compressedBytes / (1024 ** 3)).toFixed(2)),
+      gb: Number((storage.compressedBytes / 1024 ** 3).toFixed(2)),
     },
     snapshots: {
       bytes: storage.snapshotsBytes,
-      gb: Number((storage.snapshotsBytes / (1024 ** 3)).toFixed(2)),
+      gb: Number((storage.snapshotsBytes / 1024 ** 3).toFixed(2)),
     },
     total_disk_bytes: storage.totalBytes,
-    total_disk_gb: Number((storage.totalBytes / (1024 ** 3)).toFixed(2)),
+    total_disk_gb: Number((storage.totalBytes / 1024 ** 3).toFixed(2)),
     total_used_bytes: storage.usedBytes,
-    total_used_gb: Number((storage.usedBytes / (1024 ** 3)).toFixed(2)),
+    total_used_gb: Number((storage.usedBytes / 1024 ** 3).toFixed(2)),
     free_bytes: storage.freeBytes,
-    free_gb: Number((storage.freeBytes / (1024 ** 3)).toFixed(2)),
+    free_gb: Number((storage.freeBytes / 1024 ** 3).toFixed(2)),
     used_percent: storage.usedPercent,
     storage_unavailable: storage.storageUnavailable,
   });
@@ -436,19 +439,25 @@ statsRouter.get("/hardware", async (_req: Request, res: Response): Promise<void>
     if (rawGpu) {
       gpuStats = JSON.parse(rawGpu);
     }
-  } catch { }
+  } catch {}
 
   const cpus = os.cpus();
   const totalMem = os.totalmem();
   const freeMem = os.freemem();
   const usedMem = totalMem - freeMem;
+  const storage = await getRealStorageStats();
+  const { osPlatform, runtimePlatform } = detectPlatformLabels();
 
   res.json({
+    osPlatform,
+    runtimePlatform,
+    mountPath: storage.mountPath,
+    gpuModel: gpuStats?.name ?? "GPU",
     cpu: {
       model: cpus[0]?.model || "unknown",
       cores: cpus.length,
       load_avg: os.loadavg(),
-      percent: getCpuTickDelta(),
+      percent: cachedCpuPercent,
     },
     memory: {
       total_bytes: totalMem,
@@ -456,19 +465,24 @@ statsRouter.get("/hardware", async (_req: Request, res: Response): Promise<void>
       free_bytes: freeMem,
       used_pct: Number(((usedMem / totalMem) * 100).toFixed(1)),
     },
-    gpu: gpuStats || {
-      name: gpuStats?.name ?? "unknown",
-      status: "online",
-      vram_used_mb: gpuStats?.vram_used_mb ?? null,
-      vram_total_mb: gpuStats?.vram_total_mb ?? null,
-      gpu_util: gpuStats?.gpu_util ?? null,
-      temp_c: gpuStats?.temp_c ?? null,
-    },
+    gpu: gpuStats
+      ? {
+          ...gpuStats,
+          status: "online",
+        }
+      : {
+          name: "unknown",
+          status: "offline",
+          vram_used_mb: null,
+          vram_total_mb: null,
+          gpu_util: null,
+          temp_c: null,
+        },
     uptime_sec: Math.floor(os.uptime()),
   });
 });
 
-// GET /api/stats/vmaf-probes (Historical VMAF probe logs & aggregated curve)
+// GET /api/stats/vmaf-probes (Historical VMAF probe logs & 30-day bounded curve)
 statsRouter.get("/vmaf-probes", async (req: Request, res: Response): Promise<void> => {
   try {
     const pool = getDbPool();
@@ -482,17 +496,17 @@ statsRouter.get("/vmaf-probes", async (req: Request, res: Response): Promise<voi
       FROM vmaf_probe_logs p
       JOIN recordings r ON r.id = p.recording_id
       JOIN cameras c ON c.id = r.camera_id
+      WHERE p.created_at >= DATE_SUB(UTC_TIMESTAMP(3), INTERVAL 30 DAY)
     `;
     const params: any[] = [];
     if (cameraId && Number.isInteger(cameraId) && cameraId > 0) {
-      query += ` WHERE r.camera_id = ? `;
+      query += ` AND r.camera_id = ? `;
       params.push(cameraId);
     }
     query += ` ORDER BY p.id DESC LIMIT 50 `;
 
     const [rows] = await pool.query<any[]>(query, params);
 
-    // Get aggregated curve per CQ value
     let curveQuery = `
       SELECT CAST(p.tested_cq AS FLOAT) as cq,
              ROUND(AVG(p.sample_vmaf_mean), 2) as avg_vmaf_mean,
@@ -500,17 +514,17 @@ statsRouter.get("/vmaf-probes", async (req: Request, res: Response): Promise<voi
              COUNT(*) as sample_count
       FROM vmaf_probe_logs p
       JOIN recordings r ON r.id = p.recording_id
+      WHERE p.created_at >= DATE_SUB(UTC_TIMESTAMP(3), INTERVAL 30 DAY)
     `;
     const curveParams: any[] = [];
     if (cameraId && Number.isInteger(cameraId) && cameraId > 0) {
-      curveQuery += ` WHERE r.camera_id = ? `;
+      curveQuery += ` AND r.camera_id = ? `;
       curveParams.push(cameraId);
     }
     curveQuery += ` GROUP BY p.tested_cq ORDER BY p.tested_cq ASC `;
 
     const [curveRows] = await pool.query<any[]>(curveQuery, curveParams);
 
-    // Queue status counts from database
     const [queueCounts] = await pool.query<any[]>(`
       SELECT status, COUNT(*) as cnt
       FROM recordings
@@ -544,8 +558,8 @@ statsRouter.get("/vmaf-probes", async (req: Request, res: Response): Promise<voi
         verifying: qMap.VERIFYING,
       },
     });
-  } catch (err: any) {
-    res.status(500).json({ error: "Failed to fetch VMAF probes: " + err.message });
+  } catch {
+    res.status(500).json({ error: "Failed to fetch VMAF probes" });
   }
 });
 
@@ -599,7 +613,7 @@ statsRouter.post("/trigger-probe", requireRole("admin"), async (req: Request, re
       recordingId: rec.id,
       message: `Recording #${rec.id} queued for VMAF probing.`,
     });
-  } catch (err: any) {
-    res.status(500).json({ error: "Failed to trigger probe: " + err.message });
+  } catch {
+    res.status(500).json({ error: "Failed to trigger probe" });
   }
 });

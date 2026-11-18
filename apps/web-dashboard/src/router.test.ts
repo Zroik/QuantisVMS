@@ -7,6 +7,7 @@ vi.mock("./views/LoginView.vue", () => ({ default: { name: "LoginView" } }));
 vi.mock("./views/LiveMatrixView.vue", () => ({ default: { name: "LiveMatrixView" } }));
 vi.mock("./views/TimelineView.vue", () => ({ default: { name: "TimelineView" } }));
 vi.mock("./views/HardwareMonitorView.vue", () => ({ default: { name: "HardwareMonitorView" } }));
+vi.mock("./views/vmaf/VmafTelemetryView.vue", () => ({ default: { name: "VmafTelemetryView" } }));
 vi.mock("./views/configuration/ConfigurationShell.vue", () => ({ default: { name: "ConfigurationShell" } }));
 
 const { routes } = await import("./router/index.js");
@@ -16,10 +17,11 @@ const children = layoutRoute?.children ?? [];
 const child = (path: string) => children.find((route) => route.path === path);
 
 describe("Dashboard routing (clean restructure)", () => {
-  it("registers the renamed primary views and enforces requiresAdmin on configuration", () => {
+  it("registers the primary views and enforces requiresAdmin on configuration", () => {
     expect(child("live")?.name).toBe("live");
     expect(child("playback")?.name).toBe("playback");
     expect(child("monitor")?.name).toBe("monitor");
+    expect(child("vmaf")?.name).toBe("vmaf-telemetry");
     expect(child("configuration")?.name).toBe("configuration");
     expect(child("configuration")?.meta?.requiresAdmin).toBe(true);
   });
@@ -32,10 +34,10 @@ describe("Dashboard routing (clean restructure)", () => {
     expect(child("settings")?.redirect).toBe("/configuration");
   });
 
-  it("retires the VMAF telemetry route but keeps a permanent redirect", () => {
-    expect(child("vmaf")?.redirect).toBe("/live");
-    expect(child("vmaf")?.component).toBeUndefined();
-    expect(children.some((route) => route.name === "vmaf")).toBe(false);
+  it("registers the VMAF telemetry center route under AppLayout", () => {
+    expect(child("vmaf")?.name).toBe("vmaf-telemetry");
+    expect(child("vmaf")?.component).toBeDefined();
+    expect(child("vmaf")?.meta?.requiresAuth).toBe(true);
   });
 
   it("sends unknown paths to the live view", () => {

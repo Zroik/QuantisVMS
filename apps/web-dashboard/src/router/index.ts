@@ -7,6 +7,7 @@ const LoginView = () => import("../views/LoginView.vue");
 const LiveMatrixView = () => import("../views/LiveMatrixView.vue");
 const TimelineView = () => import("../views/TimelineView.vue");
 const HardwareMonitorView = () => import("../views/HardwareMonitorView.vue");
+const VmafTelemetryView = () => import("../views/vmaf/VmafTelemetryView.vue");
 const ConfigurationShell = () => import("../views/configuration/ConfigurationShell.vue");
 
 export const routes: RouteRecordRaw[] = [
@@ -54,7 +55,9 @@ export const routes: RouteRecordRaw[] = [
       },
       {
         path: "vmaf",
-        redirect: "/live",
+        name: "vmaf-telemetry",
+        component: VmafTelemetryView,
+        meta: { requiresAuth: true },
       },
       {
         path: "configuration",

@@ -307,6 +307,14 @@ A comprehensive audit was executed across the entire Quantis codebase, including
 - `pnpm --filter @vms/web-dashboard typecheck && pnpm --filter @vms/web-dashboard test`: `vue-tsc --noEmit` clean; `Test Files 9 passed (9), Tests 39 passed (39)`.
 - `pnpm --filter @vms/web-dashboard build`: `vite v8.3.5 built in 1.26s` (`ConfigurationShell` modularized from 2,989-LOC monolith into 6 domain sections + 3 accessible modals).
 
+### Gate G-P4 — Unified Design System, View UX Repairs, Accessibility & Strict Non-Bypassable Gates
+- `node scripts/check-i18n.mjs`: `[PASS] check-i18n verified 633 symmetric keys + placeholders across 28 Vue components (0 violations).`
+- `node scripts/check-design-tokens.mjs`: `[PASS] check-design-tokens scanned 29 frontend files (0 violations).`
+- `pnpm --filter @vms/web-dashboard typecheck && pnpm --filter @vms/web-dashboard test`: `vue-tsc --noEmit` clean; `Test Files 8 passed (8), Tests 41 passed (41)`.
+- `pnpm --filter @vms/web-dashboard build`: `vite v8.3.5 built in 1.11s` (restored `VmafTelemetryView.vue` at `/vmaf`, repaired `TimelineView.vue`, `HardwareMonitorView.vue`, `CameraControlPanel.vue`, `ClassTogglePanel.vue`, WCAG 2.1 AA `ui/*` primitives, and deleted orphaned `Card*.vue` + `app.ts`).
+- `pnpm --filter @vms/api-server typecheck && pnpm --filter @vms/api-server test`: `tsc --noEmit` clean; `Test Files 26 passed | 1 skipped (27), Tests 143 passed | 5 skipped (148)`.
+
+
 
 
 

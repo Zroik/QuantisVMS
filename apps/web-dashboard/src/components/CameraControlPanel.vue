@@ -1,338 +1,266 @@
 <template>
   <div class="camera-control-panel">
     <!-- Loading State -->
-    <div v-if="loading" class="p-6 text-center text-sm text-zinc-400">
-      <div class="inline-block animate-spin rounded-full h-6 w-6 border-b-2 border-indigo-500 mb-2"></div>
-      <p>Membaca kapabilitas ONVIF kamera...</p>
+    <div v-if="loading" class="p-6 text-center text-sm text-zinc-600 dark:text-zinc-300">
+      <div class="inline-block animate-spin rounded-full h-6 w-6 border-2 border-[#1d5bbf] border-t-transparent mb-2"></div>
+      <p>{{ t('onvifCtrl.loading') }}</p>
     </div>
 
     <!-- Unsupported / No ONVIF State -->
     <div v-else-if="!supported" class="p-6 text-center">
-      <div class="w-12 h-12 mx-auto mb-3 rounded-full bg-zinc-800/60 flex items-center justify-center text-zinc-400">
-        <svg class="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+      <div class="w-12 h-12 mx-auto mb-3 rounded-full bg-zinc-200 dark:bg-zinc-800 flex items-center justify-center text-zinc-600 dark:text-zinc-300">
+        <svg class="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" />
         </svg>
       </div>
-      <h3 class="text-sm font-semibold text-zinc-200 mb-1">ONVIF Tidak Dikonfigurasi</h3>
-      <p class="text-xs text-zinc-400 mb-4">
-        Kamera ini streaming melalui RTSP langsung tanpa parameter kontrol ONVIF aktif. Anda dapat menghubungkan ONVIF di menu Konfigurasi.
+      <h3 class="text-sm font-semibold text-zinc-900 dark:text-zinc-100 mb-1">{{ t('onvifCtrl.unsupportedTitle') }}</h3>
+      <p class="text-xs text-zinc-600 dark:text-zinc-300 mb-2">
+        {{ t('onvifCtrl.unsupportedDesc') }}
       </p>
     </div>
 
     <!-- Active ONVIF Controls -->
     <div v-else class="space-y-4">
+      <div
+        v-if="statusBanner"
+        :role="statusBanner.error ? 'alert' : 'status'"
+        class="px-3 py-2 rounded-lg text-xs font-semibold border"
+        :class="
+          statusBanner.error
+            ? 'bg-[#fdecea] dark:bg-[#451513] text-[#a61d17] dark:text-[#fecaca] border-[#f5c2c0] dark:border-[#732320]'
+            : 'bg-[#e6f6ec] dark:bg-[#123822] text-[#165e32] dark:text-[#bbf7d0] border-[#b7e4c7] dark:border-[#1e5c38]'
+        "
+      >
+        {{ statusBanner.text }}
+      </div>
+
       <!-- Capability Badges Banner -->
-      <div class="flex items-center justify-between p-3 rounded-xl bg-zinc-100/80 dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-800 text-xs">
+      <div class="flex items-center justify-between p-3 rounded-xl bg-zinc-100 dark:bg-zinc-900/70 border border-zinc-200 dark:border-zinc-800 text-xs">
         <div class="flex items-center gap-2">
-          <span class="inline-block w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-          <span class="font-medium text-zinc-800 dark:text-zinc-200">ONVIF v2.x Aktif</span>
+          <span class="inline-block w-2 h-2 rounded-full bg-[#1c743e] dark:bg-[#4cc380]"></span>
+          <span class="font-semibold text-zinc-900 dark:text-zinc-100">{{ t('onvifCtrl.activeBadge') }}</span>
         </div>
         <div class="flex items-center gap-1.5">
-          <span v-if="hasPtz" class="px-2 py-0.5 rounded text-[10px] font-mono bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 border border-indigo-500/20">PTZ</span>
-          <span v-if="hasImaging" class="px-2 py-0.5 rounded text-[10px] font-mono bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20">Imaging</span>
-          <span class="px-2 py-0.5 rounded text-[10px] font-mono bg-zinc-200 dark:bg-zinc-700/40 text-zinc-700 dark:text-zinc-300">Profile S</span>
+          <Badge v-if="hasPtz" variant="default">PTZ</Badge>
+          <Badge v-if="hasImaging" variant="warning">{{ t('onvifCtrl.imagingBadge') }}</Badge>
+          <Badge variant="secondary">Profile S</Badge>
         </div>
       </div>
 
-      <!-- SECTION 1: PTZ CONTROLLER (If Supported) -->
-      <div v-if="hasPtz" class="p-4 rounded-xl bg-zinc-50/80 dark:bg-zinc-900/40 border border-zinc-200/80 dark:border-zinc-800/80">
+      <!-- SECTION 1: PTZ CONTROLLER -->
+      <div v-if="hasPtz" class="p-4 rounded-xl bg-zinc-50 dark:bg-zinc-900/50 border border-zinc-200 dark:border-zinc-800">
         <div class="flex items-center justify-between mb-3">
           <div class="flex items-center gap-2">
-            <svg class="w-4 h-4 text-indigo-500 dark:text-indigo-400" viewBox="0 0 24 24" fill="none" stroke="currentColor">
+            <svg class="w-4 h-4 text-[#1d5bbf] dark:text-[#6aa6ee]" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 2v20m10-10H2" />
             </svg>
-            <h4 class="text-xs font-semibold uppercase tracking-wider text-zinc-700 dark:text-zinc-300">Navigasi Pan / Tilt / Zoom</h4>
+            <h4 class="text-xs font-semibold uppercase tracking-wider text-zinc-800 dark:text-zinc-200">
+              {{ t('onvifCtrl.ptzHeading') }}
+            </h4>
           </div>
-          <span class="text-[10px] text-zinc-500 font-mono">Tahan tombol untuk gerak</span>
+          <span class="text-[11px] text-zinc-600 dark:text-zinc-300 font-mono">{{ t('onvifCtrl.ptzHoldHint') }}</span>
         </div>
 
         <div class="flex flex-col items-center gap-4 py-2">
-          <!-- 3x3 PTZ Directional D-Pad -->
           <div class="ptz-grid">
-            <!-- Top Left -->
             <button
+              v-for="dir in dpadButtons"
+              :key="dir.key"
               type="button"
               class="ptz-btn"
-              @pointerdown="startPtz(-0.6, 0.6)"
-              @pointerup="stopPtz"
-              @pointerleave="stopPtz"
-              title="Kiri Atas"
+              :class="{ center: dir.isCenter }"
+              :title="t(dir.labelKey)"
+              :aria-label="t(dir.labelKey)"
+              @pointerdown="dir.isCenter ? undefined : startPtz(dir.x, dir.y)"
+              @pointerup="dir.isCenter ? undefined : handlePointerStop()"
+              @pointerleave="dir.isCenter ? undefined : handlePointerLeave()"
+              @pointercancel="dir.isCenter ? undefined : handlePointerStop()"
+              @click="dir.isCenter ? stopPtz() : undefined"
+              @keydown.enter.prevent="dir.isCenter ? stopPtz() : startPtz(dir.x, dir.y)"
+              @keyup.enter="dir.isCenter ? undefined : handlePointerStop()"
+              @keydown.space.prevent="dir.isCenter ? stopPtz() : startPtz(dir.x, dir.y)"
+              @keyup.space="dir.isCenter ? undefined : handlePointerStop()"
             >
-              <svg class="w-4 h-4 -rotate-45" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 10l7-7m0 0l7 7m-7-7v18" /></svg>
-            </button>
-            <!-- Up -->
-            <button
-              type="button"
-              class="ptz-btn"
-              @pointerdown="startPtz(0, 0.8)"
-              @pointerup="stopPtz"
-              @pointerleave="stopPtz"
-              title="Atas"
-            >
-              <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 15l7-7 7 7" /></svg>
-            </button>
-            <!-- Top Right -->
-            <button
-              type="button"
-              class="ptz-btn"
-              @pointerdown="startPtz(0.6, 0.6)"
-              @pointerup="stopPtz"
-              @pointerleave="stopPtz"
-              title="Kanan Atas"
-            >
-              <svg class="w-4 h-4 rotate-45" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 10l7-7m0 0l7 7m-7-7v18" /></svg>
-            </button>
-
-            <!-- Left -->
-            <button
-              type="button"
-              class="ptz-btn"
-              @pointerdown="startPtz(-0.8, 0)"
-              @pointerup="stopPtz"
-              @pointerleave="stopPtz"
-              title="Kiri"
-            >
-              <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7" /></svg>
-            </button>
-            <!-- Center / Stop -->
-            <button
-              type="button"
-              class="ptz-btn center"
-              @click="stopPtz"
-              title="Pusat / Berhenti"
-            >
-              <div class="w-2.5 h-2.5 rounded-full bg-indigo-500 dark:bg-indigo-400"></div>
-            </button>
-            <!-- Right -->
-            <button
-              type="button"
-              class="ptz-btn"
-              @pointerdown="startPtz(0.8, 0)"
-              @pointerup="stopPtz"
-              @pointerleave="stopPtz"
-              title="Kanan"
-            >
-              <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" /></svg>
-            </button>
-
-            <!-- Bottom Left -->
-            <button
-              type="button"
-              class="ptz-btn"
-              @pointerdown="startPtz(-0.6, -0.6)"
-              @pointerup="stopPtz"
-              @pointerleave="stopPtz"
-              title="Kiri Bawah"
-            >
-              <svg class="w-4 h-4 -rotate-135" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 10l7-7m0 0l7 7m-7-7v18" /></svg>
-            </button>
-            <!-- Down -->
-            <button
-              type="button"
-              class="ptz-btn"
-              @pointerdown="startPtz(0, -0.8)"
-              @pointerup="stopPtz"
-              @pointerleave="stopPtz"
-              title="Bawah"
-            >
-              <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" /></svg>
-            </button>
-            <!-- Bottom Right -->
-            <button
-              type="button"
-              class="ptz-btn"
-              @pointerdown="startPtz(0.6, -0.6)"
-              @pointerup="stopPtz"
-              @pointerleave="stopPtz"
-              title="Kanan Bawah"
-            >
-              <svg class="w-4 h-4 rotate-135" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 10l7-7m0 0l7 7m-7-7v18" /></svg>
+              <div v-if="dir.isCenter" class="w-2.5 h-2.5 rounded-full bg-[#1d5bbf] dark:bg-[#6aa6ee]"></div>
+              <svg
+                v-else
+                class="w-4 h-4"
+                :style="{ transform: `rotate(${dir.rotateDeg}deg)` }"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                aria-hidden="true"
+              >
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 10l7-7m0 0l7 7m-7-7v18" />
+              </svg>
             </button>
           </div>
 
           <!-- Zoom In / Zoom Out Controls -->
-          <div class="flex items-center gap-3 w-full max-w-[220px]">
+          <div class="flex items-center gap-3 w-full max-w-[240px]">
             <button
               type="button"
-              class="flex-1 flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg bg-zinc-100 hover:bg-zinc-200 dark:bg-zinc-800 dark:hover:bg-zinc-700 text-xs font-medium text-zinc-800 dark:text-zinc-200 border border-zinc-200 dark:border-zinc-700 transition"
+              class="flex-1 min-h-[44px] flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg bg-zinc-100 hover:bg-zinc-200 dark:bg-zinc-800 dark:hover:bg-zinc-700 text-xs font-semibold text-zinc-900 dark:text-zinc-100 border border-zinc-300 dark:border-zinc-700 transition"
               @pointerdown="startZoom(-0.5)"
-              @pointerup="stopPtz"
-              @pointerleave="stopPtz"
+              @pointerup="handlePointerStop"
+              @pointerleave="handlePointerLeave"
+              @pointercancel="handlePointerStop"
+              @keydown.enter.prevent="startZoom(-0.5)"
+              @keyup.enter="handlePointerStop"
             >
-              <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M20 12H4" /></svg>
-              Zoom -
+              <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M20 12H4" /></svg>
+              {{ t('onvifCtrl.zoomOut') }}
             </button>
             <button
               type="button"
-              class="flex-1 flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg bg-zinc-100 hover:bg-zinc-200 dark:bg-zinc-800 dark:hover:bg-zinc-700 text-xs font-medium text-zinc-800 dark:text-zinc-200 border border-zinc-200 dark:border-zinc-700 transition"
+              class="flex-1 min-h-[44px] flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg bg-zinc-100 hover:bg-zinc-200 dark:bg-zinc-800 dark:hover:bg-zinc-700 text-xs font-semibold text-zinc-900 dark:text-zinc-100 border border-zinc-300 dark:border-zinc-700 transition"
               @pointerdown="startZoom(0.5)"
-              @pointerup="stopPtz"
-              @pointerleave="stopPtz"
+              @pointerup="handlePointerStop"
+              @pointerleave="handlePointerLeave"
+              @pointercancel="handlePointerStop"
+              @keydown.enter.prevent="startZoom(0.5)"
+              @keyup.enter="handlePointerStop"
             >
-              <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4" /></svg>
-              Zoom +
+              <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4" /></svg>
+              {{ t('onvifCtrl.zoomIn') }}
             </button>
           </div>
         </div>
       </div>
 
-      <!-- SECTION 2: DAY / NIGHT IR CUT FILTER (If Supported) -->
-      <div v-if="hasImaging" class="p-4 rounded-xl bg-zinc-50/80 dark:bg-zinc-900/40 border border-zinc-200/80 dark:border-zinc-800/80 space-y-3">
+      <!-- SECTION 2: DAY / NIGHT IR CUT FILTER -->
+      <div v-if="hasImaging" class="p-4 rounded-xl bg-zinc-50 dark:bg-zinc-900/50 border border-zinc-200 dark:border-zinc-800 space-y-3">
         <div class="flex items-center justify-between">
           <div class="flex items-center gap-2">
-            <svg class="w-4 h-4 text-amber-500 dark:text-amber-400" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z" />
-            </svg>
-            <h4 class="text-xs font-semibold uppercase tracking-wider text-zinc-700 dark:text-zinc-300">Mode Siang / Malam (IR-Cut)</h4>
+            <Moon class="w-4 h-4 text-[#8a3c00] dark:text-[#fed7aa]" aria-hidden="true" />
+            <h4 class="text-xs font-semibold uppercase tracking-wider text-zinc-800 dark:text-zinc-200">
+              {{ t('onvifCtrl.irCutHeading') }}
+            </h4>
           </div>
-          <span class="text-[10px] text-zinc-500 font-mono">{{ imagingForm.irCutFilter }}</span>
+          <span class="text-[11px] text-zinc-600 dark:text-zinc-300 font-mono">{{ imagingForm.irCutFilter }}</span>
         </div>
 
-        <!-- Segmented Mode Control -->
-        <div class="grid grid-cols-3 gap-1.5 p-1 rounded-lg bg-zinc-100 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800/80">
+        <div class="grid grid-cols-3 gap-1.5 p-1 rounded-lg bg-zinc-200/70 dark:bg-zinc-950 border border-zinc-300 dark:border-zinc-800">
           <button
             type="button"
-            class="py-1.5 px-2 rounded text-xs font-medium transition"
-            :class="imagingForm.irCutFilter === 'AUTO' ? 'bg-indigo-600 text-white font-semibold shadow' : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'"
+            class="min-h-[38px] py-1.5 px-2 rounded text-xs font-semibold transition"
+            :class="imagingForm.irCutFilter === 'AUTO' ? 'bg-[#1d5bbf] text-white' : 'text-zinc-700 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-zinc-100'"
             @click="setIrCut('AUTO')"
           >
-            AUTO
+            {{ t('onvifCtrl.irAuto') }}
           </button>
           <button
             type="button"
-            class="py-1.5 px-2 rounded text-xs font-medium transition flex items-center justify-center gap-1"
-            :class="imagingForm.irCutFilter === 'ON' ? 'bg-amber-600 text-white font-semibold shadow' : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'"
+            class="min-h-[38px] py-1.5 px-2 rounded text-xs font-semibold transition flex items-center justify-center gap-1.5"
+            :class="imagingForm.irCutFilter === 'ON' ? 'bg-[#9e4800] text-white' : 'text-zinc-700 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-zinc-100'"
             @click="setIrCut('ON')"
           >
-            <span>☀️</span> Siang
+            <Sun class="w-3.5 h-3.5" aria-hidden="true" />
+            <span>{{ t('onvifCtrl.irDay') }}</span>
           </button>
           <button
             type="button"
-            class="py-1.5 px-2 rounded text-xs font-medium transition flex items-center justify-center gap-1"
-            :class="imagingForm.irCutFilter === 'OFF' ? 'bg-blue-600 text-white font-semibold shadow' : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'"
+            class="min-h-[38px] py-1.5 px-2 rounded text-xs font-semibold transition flex items-center justify-center gap-1.5"
+            :class="imagingForm.irCutFilter === 'OFF' ? 'bg-[#1d5bbf] text-white' : 'text-zinc-700 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-zinc-100'"
             @click="setIrCut('OFF')"
           >
-            <span>🌙</span> Malam (IR)
+            <Moon class="w-3.5 h-3.5" aria-hidden="true" />
+            <span>{{ t('onvifCtrl.irNight') }}</span>
           </button>
         </div>
       </div>
 
-      <!-- SECTION 3: IMAGE TUNING (Brightness, Contrast, Saturation, Sharpness) -->
-      <div v-if="hasImaging" class="p-4 rounded-xl bg-zinc-50/80 dark:bg-zinc-900/40 border border-zinc-200/80 dark:border-zinc-800/80 space-y-3.5">
+      <!-- SECTION 3: IMAGE TUNING -->
+      <div v-if="hasImaging" class="p-4 rounded-xl bg-zinc-50 dark:bg-zinc-900/50 border border-zinc-200 dark:border-zinc-800 space-y-3.5">
         <div class="flex items-center justify-between">
-          <h4 class="text-xs font-semibold uppercase tracking-wider text-zinc-700 dark:text-zinc-300">Penyesuaian Citra Sensor</h4>
-          <button
-            type="button"
-            class="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline"
-            :disabled="savingImaging"
-            @click="saveImaging"
-          >
-            {{ savingImaging ? 'Menerapkan...' : 'Terapkan' }}
-          </button>
+          <h4 class="text-xs font-semibold uppercase tracking-wider text-zinc-800 dark:text-zinc-200">
+            {{ t('onvifCtrl.imagingHeading') }}
+          </h4>
+          <Button variant="default" size="sm" :loading="savingImaging" @click="saveImaging">
+            {{ savingImaging ? t('onvifCtrl.applying') : t('onvifCtrl.apply') }}
+          </Button>
         </div>
 
-        <!-- Brightness Slider -->
         <div class="space-y-1">
           <div class="flex items-center justify-between text-xs">
-            <span class="text-zinc-600 dark:text-zinc-400">Kecerahan (Brightness)</span>
-            <span class="font-mono text-zinc-900 dark:text-zinc-200">{{ imagingForm.brightness }}</span>
+            <span class="text-zinc-700 dark:text-zinc-300">{{ t('onvifCtrl.brightness') }}</span>
+            <span class="font-mono text-zinc-900 dark:text-zinc-100">{{ imagingForm.brightness }}</span>
           </div>
-          <input
-            type="range"
-            min="0"
-            max="100"
-            v-model.number="imagingForm.brightness"
-            class="w-full accent-indigo-500 bg-zinc-200 dark:bg-zinc-800 h-1.5 rounded-lg cursor-pointer"
-          />
+          <Slider v-model="imagingForm.brightness" :min="0" :max="100" :step="1" :aria-label="t('onvifCtrl.brightness')" />
         </div>
 
-        <!-- Contrast Slider -->
         <div class="space-y-1">
           <div class="flex items-center justify-between text-xs">
-            <span class="text-zinc-600 dark:text-zinc-400">Kontras (Contrast)</span>
-            <span class="font-mono text-zinc-900 dark:text-zinc-200">{{ imagingForm.contrast }}</span>
+            <span class="text-zinc-700 dark:text-zinc-300">{{ t('onvifCtrl.contrast') }}</span>
+            <span class="font-mono text-zinc-900 dark:text-zinc-100">{{ imagingForm.contrast }}</span>
           </div>
-          <input
-            type="range"
-            min="0"
-            max="100"
-            v-model.number="imagingForm.contrast"
-            class="w-full accent-indigo-500 bg-zinc-200 dark:bg-zinc-800 h-1.5 rounded-lg cursor-pointer"
-          />
+          <Slider v-model="imagingForm.contrast" :min="0" :max="100" :step="1" :aria-label="t('onvifCtrl.contrast')" />
         </div>
 
-        <!-- Saturation Slider -->
         <div class="space-y-1">
           <div class="flex items-center justify-between text-xs">
-            <span class="text-zinc-600 dark:text-zinc-400">Saturasi Warna</span>
-            <span class="font-mono text-zinc-900 dark:text-zinc-200">{{ imagingForm.colorSaturation }}</span>
+            <span class="text-zinc-700 dark:text-zinc-300">{{ t('onvifCtrl.saturation') }}</span>
+            <span class="font-mono text-zinc-900 dark:text-zinc-100">{{ imagingForm.colorSaturation }}</span>
           </div>
-          <input
-            type="range"
-            min="0"
-            max="100"
-            v-model.number="imagingForm.colorSaturation"
-            class="w-full accent-indigo-500 bg-zinc-200 dark:bg-zinc-800 h-1.5 rounded-lg cursor-pointer"
-          />
+          <Slider v-model="imagingForm.colorSaturation" :min="0" :max="100" :step="1" :aria-label="t('onvifCtrl.saturation')" />
         </div>
 
-        <!-- Sharpness Slider -->
         <div class="space-y-1">
           <div class="flex items-center justify-between text-xs">
-            <span class="text-zinc-600 dark:text-zinc-400">Ketajaman (Sharpness)</span>
-            <span class="font-mono text-zinc-900 dark:text-zinc-200">{{ imagingForm.sharpness }}</span>
+            <span class="text-zinc-700 dark:text-zinc-300">{{ t('onvifCtrl.sharpness') }}</span>
+            <span class="font-mono text-zinc-900 dark:text-zinc-100">{{ imagingForm.sharpness }}</span>
           </div>
-          <input
-            type="range"
-            min="0"
-            max="100"
-            v-model.number="imagingForm.sharpness"
-            class="w-full accent-indigo-500 bg-zinc-200 dark:bg-zinc-800 h-1.5 rounded-lg cursor-pointer"
-          />
+          <Slider v-model="imagingForm.sharpness" :min="0" :max="100" :step="1" :aria-label="t('onvifCtrl.sharpness')" />
         </div>
 
-        <!-- WDR Toggle -->
         <div class="flex items-center justify-between pt-1">
-          <span class="text-xs text-zinc-600 dark:text-zinc-400">WDR (Wide Dynamic Range)</span>
-          <button
-            type="button"
-            class="relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none"
-            :class="imagingForm.wdr ? 'bg-indigo-600' : 'bg-zinc-300 dark:bg-zinc-700'"
-            @click="imagingForm.wdr = !imagingForm.wdr"
-          >
-            <span
-              class="pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out"
-              :class="imagingForm.wdr ? 'translate-x-4' : 'translate-x-0'"
-            />
-          </button>
+          <span class="text-xs text-zinc-700 dark:text-zinc-300">{{ t('onvifCtrl.wdr') }}</span>
+          <Switch v-model="imagingForm.wdr" :aria-label="t('onvifCtrl.wdr')" />
         </div>
       </div>
 
       <!-- SECTION 4: HARDWARE REBOOT -->
       <div class="pt-1">
-        <button
-          type="button"
-          class="w-full py-2 px-3 rounded-lg border border-red-500/30 hover:bg-red-500/10 text-red-500 dark:text-red-400 text-xs font-medium transition flex items-center justify-center gap-1.5"
-          :disabled="isRebooting"
-          @click="confirmReboot"
+        <Button
+          variant="destructive"
+          class="w-full"
+          :loading="isRebooting"
+          @click="showRebootDialog = true"
         >
-          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-          </svg>
-          {{ isRebooting ? 'Mengirim perintah reboot...' : 'Reboot Perangkat Kamera' }}
-        </button>
+          {{ isRebooting ? t('onvifCtrl.rebooting') : t('onvifCtrl.rebootBtn') }}
+        </Button>
       </div>
     </div>
+
+    <ConfirmDialog
+      :open="showRebootDialog"
+      :title="t('onvifCtrl.rebootConfirmTitle')"
+      :description="t('onvifCtrl.rebootConfirmDesc')"
+      :confirm-label="t('onvifCtrl.rebootBtn')"
+      :cancel-label="t('common.cancel')"
+      variant="destructive"
+      @confirm="executeReboot"
+      @cancel="showRebootDialog = false"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, watch, onMounted } from "vue";
+import { ref, reactive, watch, onMounted, onUnmounted } from "vue";
+import { Sun, Moon } from "lucide-vue-next";
+import Badge from "./ui/Badge.vue";
+import Button from "./ui/Button.vue";
+import Slider from "./ui/Slider.vue";
+import Switch from "./ui/Switch.vue";
+import ConfirmDialog from "./ui/ConfirmDialog.vue";
 import { apiFetch } from "../services/api.js";
+import { useI18n } from "../i18n/index.js";
 
 const props = defineProps<{
   cameraId: number;
 }>();
+
+const { t } = useI18n();
 
 const loading = ref<boolean>(true);
 const supported = ref<boolean>(false);
@@ -340,9 +268,24 @@ const hasPtz = ref<boolean>(false);
 const hasImaging = ref<boolean>(false);
 const savingImaging = ref<boolean>(false);
 const isRebooting = ref<boolean>(false);
+const isPtzActive = ref<boolean>(false);
+const showRebootDialog = ref<boolean>(false);
+const statusBanner = ref<{ text: string; error: boolean } | null>(null);
+
+const dpadButtons = [
+  { key: "upLeft", x: -0.6, y: 0.6, rotateDeg: -45, isCenter: false, labelKey: "onvifCtrl.dirUpLeft" },
+  { key: "up", x: 0, y: 0.8, rotateDeg: 0, isCenter: false, labelKey: "onvifCtrl.dirUp" },
+  { key: "upRight", x: 0.6, y: 0.6, rotateDeg: 45, isCenter: false, labelKey: "onvifCtrl.dirUpRight" },
+  { key: "left", x: -0.8, y: 0, rotateDeg: -90, isCenter: false, labelKey: "onvifCtrl.dirLeft" },
+  { key: "center", x: 0, y: 0, rotateDeg: 0, isCenter: true, labelKey: "onvifCtrl.dirStop" },
+  { key: "right", x: 0.8, y: 0, rotateDeg: 90, isCenter: false, labelKey: "onvifCtrl.dirRight" },
+  { key: "downLeft", x: -0.6, y: -0.6, rotateDeg: -135, isCenter: false, labelKey: "onvifCtrl.dirDownLeft" },
+  { key: "down", x: 0, y: -0.8, rotateDeg: 180, isCenter: false, labelKey: "onvifCtrl.dirDown" },
+  { key: "downRight", x: 0.6, y: -0.6, rotateDeg: 135, isCenter: false, labelKey: "onvifCtrl.dirDownRight" },
+];
 
 const imagingForm = reactive({
-  irCutFilter: "AUTO",
+  irCutFilter: "AUTO" as "AUTO" | "ON" | "OFF",
   brightness: 50,
   contrast: 50,
   colorSaturation: 50,
@@ -353,6 +296,7 @@ const imagingForm = reactive({
 const loadControls = async () => {
   if (!props.cameraId) return;
   loading.value = true;
+  statusBanner.value = null;
   try {
     const res = await apiFetch(`/api/onvif/camera/${props.cameraId}/controls`);
     if (!res.ok) {
@@ -380,6 +324,7 @@ const loadControls = async () => {
 };
 
 const startPtz = async (x: number, y: number) => {
+  isPtzActive.value = true;
   try {
     await apiFetch(`/api/onvif/camera/${props.cameraId}/ptz`, {
       method: "POST",
@@ -390,6 +335,7 @@ const startPtz = async (x: number, y: number) => {
 };
 
 const startZoom = async (zoom: number) => {
+  isPtzActive.value = true;
   try {
     await apiFetch(`/api/onvif/camera/${props.cameraId}/ptz`, {
       method: "POST",
@@ -400,6 +346,7 @@ const startZoom = async (zoom: number) => {
 };
 
 const stopPtz = async () => {
+  isPtzActive.value = false;
   try {
     await apiFetch(`/api/onvif/camera/${props.cameraId}/ptz`, {
       method: "POST",
@@ -409,15 +356,41 @@ const stopPtz = async () => {
   } catch {}
 };
 
-const setIrCut = async (mode: string) => {
+const handlePointerStop = () => {
+  if (isPtzActive.value) {
+    void stopPtz();
+  }
+};
+
+const handlePointerLeave = () => {
+  if (isPtzActive.value) {
+    void stopPtz();
+  }
+};
+
+// Only sends irCutFilter so unapplied slider drafts are never inadvertently pushed
+const setIrCut = async (mode: "AUTO" | "ON" | "OFF") => {
+  const prev = imagingForm.irCutFilter;
   imagingForm.irCutFilter = mode;
-  await saveImaging();
+  statusBanner.value = null;
+  try {
+    const res = await apiFetch(`/api/onvif/camera/${props.cameraId}/imaging`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ irCutFilter: mode }),
+    });
+    if (!res.ok) throw new Error(t("onvifCtrl.imagingFailed"));
+  } catch (err: any) {
+    imagingForm.irCutFilter = prev;
+    statusBanner.value = { text: err?.message || t("onvifCtrl.imagingFailed"), error: true };
+  }
 };
 
 const saveImaging = async () => {
   savingImaging.value = true;
+  statusBanner.value = null;
   try {
-    await apiFetch(`/api/onvif/camera/${props.cameraId}/imaging`, {
+    const res = await apiFetch(`/api/onvif/camera/${props.cameraId}/imaging`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -429,36 +402,51 @@ const saveImaging = async () => {
         wdr: imagingForm.wdr,
       }),
     });
-  } catch {
+    if (!res.ok) throw new Error(t("onvifCtrl.imagingFailed"));
+    statusBanner.value = { text: t("onvifCtrl.imagingSaved"), error: false };
+  } catch (err: any) {
+    statusBanner.value = { text: err?.message || t("onvifCtrl.imagingFailed"), error: true };
   } finally {
     savingImaging.value = false;
   }
 };
 
-const confirmReboot = async () => {
-  if (!confirm(`Reboot kamera hardware sekarang? Kamera akan offline sekitar 30-60 detik.`)) {
-    return;
-  }
+const executeReboot = async () => {
+  showRebootDialog.value = false;
   isRebooting.value = true;
+  statusBanner.value = null;
   try {
     const res = await apiFetch(`/api/onvif/camera/${props.cameraId}/reboot`, {
       method: "POST",
     });
-    const d = await res.json();
-    alert(d.message || "Perintah reboot berhasil dikirim.");
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(d.error || t("onvifCtrl.rebootFailed"));
+    }
+    statusBanner.value = { text: d.message || t("onvifCtrl.rebootSent"), error: false };
   } catch (err: any) {
-    alert("Gagal reboot: " + err.message);
+    statusBanner.value = { text: err?.message || t("onvifCtrl.rebootFailed"), error: true };
   } finally {
     isRebooting.value = false;
   }
 };
 
-watch(() => props.cameraId, () => {
-  loadControls();
-});
+watch(
+  () => props.cameraId,
+  () => {
+    if (isPtzActive.value) void stopPtz();
+    void loadControls();
+  }
+);
 
 onMounted(() => {
-  loadControls();
+  void loadControls();
+});
+
+onUnmounted(() => {
+  if (isPtzActive.value) {
+    void stopPtz();
+  }
 });
 </script>
 
@@ -476,50 +464,27 @@ onMounted(() => {
   align-items: center;
   justify-content: center;
   border-radius: 10px;
-  background: #f4f4f5;
-  color: #18181b;
-  border: 1px solid rgba(0, 0, 0, 0.1);
-  transition: all 0.15s ease;
+  background: var(--surface-2);
+  color: var(--tx);
+  border: 1px solid var(--line);
+  transition: background-color 0.15s ease, color 0.15s ease, transform 0.12s ease;
   user-select: none;
+  touch-action: none;
   cursor: pointer;
 }
 
-:root.dark .ptz-btn,
-.dark .ptz-btn {
-  background: #27272a;
-  color: #e4e4e7;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-}
-
 .ptz-btn:hover {
-  background: #e4e4e7;
-  color: #000000;
-}
-
-:root.dark .ptz-btn:hover,
-.dark .ptz-btn:hover {
-  background: #3f3f46;
-  color: #ffffff;
+  background: var(--well);
 }
 
 .ptz-btn:active {
-  background: #6366f1;
+  background: #1d5bbf;
   color: #ffffff;
-  transform: scale(0.94);
+  transform: scale(0.95);
 }
 
 .ptz-btn.center {
-  background: #ffffff;
-  border-color: rgba(99, 102, 241, 0.4);
-}
-
-:root.dark .ptz-btn.center,
-.dark .ptz-btn.center {
-  background: #18181b;
-  border-color: rgba(99, 102, 241, 0.3);
-}
-
-.ptz-btn.center:hover {
-  background: rgba(99, 102, 241, 0.15);
+  background: var(--raised);
+  border-color: var(--iris);
 }
 </style>

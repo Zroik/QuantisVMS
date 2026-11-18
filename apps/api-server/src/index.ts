@@ -4,6 +4,10 @@ import fs from "node:fs/promises";
 import dotenv from "dotenv";
 import { createApp } from "./app.js";
 import { setupSocketGateway } from "./sockets/gateway.js";
+import {
+  startHardwareTelemetryBroadcaster,
+  stopHardwareTelemetryBroadcaster,
+} from "./routes/stats.js";
 import { migrateUp } from "./db/migrator.js";
 import { applyServiceTableGrants } from "./db/privileges.js";
 import { getDbPool, closeDbPool } from "./db/connection.js";
@@ -154,12 +158,14 @@ export async function startServer(port: number = Number(process.env.PORT) || 300
   const server = http.createServer(app);
   const io = setupSocketGateway(server);
   app.set("io", io);
+  startHardwareTelemetryBroadcaster(2000);
 
   let shuttingDown = false;
   const shutdown = async (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[API Server] ${signal} received; shutting down gracefully...`);
+    stopHardwareTelemetryBroadcaster();
     try {
       io.close();
     } catch {}

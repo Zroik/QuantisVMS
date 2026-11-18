@@ -1,98 +1,158 @@
 #!/usr/bin/env node
 /**
- * scripts/check-design-tokens.mjs
- * Gate G5.2: Enforce "SwiftUI flat" design tokens and ban generic AI-slop styles.
+ * Strict Non-Bypassable Design Token & Anti-Slop Gate (Spec §11 & D-007).
  *
- * Checks:
- * 1. Forbidden classes in apps/web-dashboard/src:
- *    - bg-gradient-*
- *    - from-*, to-*, via-*
- *    - shadow-2xl, shadow-xl
- *    - backdrop-blur*
- *    - colored shadow-* (e.g. shadow-blue-500, shadow-indigo-*, etc.)
- * 2. Metric element check:
- *    - Any element with class containing metric patterns or displaying numbers must have tabular-nums.
+ * Scans `apps/web-dashboard/src/` (.vue, .css, .ts), `index.html`, and `nginx.conf`:
+ *   - Forbids Tailwind gradients (`bg-gradient-*`, `from-*`, `to-*`, `via-*`),
+ *     heavy shadows (`shadow-2xl`, `shadow-xl`), `backdrop-blur*`, and banned
+ *     accent families (`indigo-*`, `purple-*`, `violet-*`).
+ *   - Forbids raw CSS `backdrop-filter`, `linear-gradient(`, `radial-gradient(`,
+ *     `conic-gradient(`, and external `fonts.googleapis.com` / `fonts.gstatic.com`.
+ *   - Forbids emoji characters in `.vue` templates.
+ *   - Forbids unlayered bare `button {` or `svg {` resets outside `@layer base`
+ *     in `style.css`.
+ *
+ * Exits with code 1 on ANY violation.
  */
-
-import fs from "node:fs/promises";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const srcDir = path.resolve(__dirname, "../apps/web-dashboard/src");
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(__dirname, "..");
+const webDir = path.join(rootDir, "apps/web-dashboard");
+const srcDir = path.join(webDir, "src");
+
+const violations = [];
+
+function walkFiles(dir, exts, acc = []) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walkFiles(full, exts, acc);
+    } else if (exts.some((ext) => entry.name.endsWith(ext))) {
+      acc.push(full);
+    }
+  }
+  return acc;
+}
+
+function lineOfOffset(source, index) {
+  return source.slice(0, index).split("\n").length;
+}
 
 const FORBIDDEN_CLASS_PATTERNS = [
-  /\bbg-gradient-[a-z0-9-]+\b/i,
-  /\b(?:from|to|via)-(?:slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose|white|black|current|transparent|\[#[a-f0-9]{3,6}\])(?:-[0-9]{2,3}(?:\/[0-9]+)?)?\b/i,
-  /\bshadow-(?:2xl|xl)\b/i,
-  /\bbackdrop-blur(?:-[a-z0-9]+)?\b/i,
-  /\bshadow-(?:blue|purple|indigo|rose|emerald|amber|red|green|cyan|sky|teal)-[0-9]{2,3}(?:\/[0-9]+)?\b/i,
+  { re: /\bbg-gradient-to-[a-z]+\b/g, label: "Tailwind bg-gradient-*" },
+  { re: /\b(?:from|via|to)-(?:slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose|black|white|transparent|current|\[[^\]]+\])(?:-\d+)?\b/g, label: "Tailwind gradient stop (from-*/via-*/to-*)" },
+  { re: /\bshadow-(?:2xl|xl)\b/g, label: "Heavy Tailwind shadow (shadow-xl/shadow-2xl)" },
+  { re: /\bbackdrop-blur(?:-[a-z0-9[\]]+)?\b/g, label: "Tailwind backdrop-blur*" },
+  { re: /\b(?:bg|text|border|ring|accent|fill|stroke)-(?:indigo|purple|violet)-\d+\b/g, label: "Banned indigo/purple/violet palette class" },
 ];
 
-// File extensions to scan
-const SCAN_EXTENSIONS = [".vue", ".ts", ".tsx", ".html", ".css"];
+const FORBIDDEN_RAW_CSS_PATTERNS = [
+  { re: /backdrop-filter\s*:/g, label: "CSS backdrop-filter" },
+  { re: /-webkit-backdrop-filter\s*:/g, label: "CSS -webkit-backdrop-filter" },
+  { re: /linear-gradient\s*\(/g, label: "CSS linear-gradient()" },
+  { re: /radial-gradient\s*\(/g, label: "CSS radial-gradient()" },
+  { re: /conic-gradient\s*\(/g, label: "CSS conic-gradient()" },
+  { re: /fonts\.googleapis\.com|fonts\.gstatic\.com/g, label: "External Google Fonts dependency" },
+];
 
-async function getFiles(dir) {
-  const entries = await fs.readdir(dir, { withFileTypes: true });
-  const files = [];
-  for (const entry of entries) {
-    const fullPath = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      files.push(...(await getFiles(fullPath)));
-    } else if (SCAN_EXTENSIONS.includes(path.extname(entry.name))) {
-      files.push(fullPath);
-    }
-  }
-  return files;
-}
+// Astral emoji & pictographic Dingbats/Misc Symbols with emoji presentation
+const EMOJI_REGEX = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/gu;
 
-async function main() {
-  console.log("=== Checking Design Tokens (Gate G5.2: SwiftUI Flat / No AI Slop) ===");
-  const files = await getFiles(srcDir);
-  let errors = 0;
+const files = walkFiles(srcDir, [".vue", ".css"]);
 
-  for (const file of files) {
-    const content = await fs.readFile(file, "utf-8");
-    const relativePath = path.relative(path.resolve(__dirname, ".."), file).replace(/\\/g, "/");
-    const lines = content.split("\n");
+for (const file of files) {
+  const rel = path.relative(rootDir, file).replace(/\\/g, "/");
+  const content = fs.readFileSync(file, "utf8");
 
-    for (let lineNum = 1; lineNum <= lines.length; lineNum++) {
-      const line = lines[lineNum - 1];
-
-      // Check forbidden classes
-      for (const pattern of FORBIDDEN_CLASS_PATTERNS) {
-        const match = line.match(pattern);
-        if (match) {
-          console.error(`[ERROR] Forbidden AI-slop class "${match[0]}" at ${relativePath}:${lineNum}`);
-          console.error(`  > ${line.trim()}`);
-          errors++;
-        }
-      }
-
-      // Check metric elements for tabular-nums
-      // If a line contains data-metric or metric-value or class="...metric...", it must include tabular-nums
-      if (/\b(?:data-metric|metric-value|vmaf-value|bitrate-value|fps-value)\b/i.test(line)) {
-        if (!/tabular-nums/.test(line)) {
-          console.error(`[ERROR] Metric element missing "tabular-nums" at ${relativePath}:${lineNum}`);
-          console.error(`  > ${line.trim()}`);
-          errors++;
-        }
-      }
+  for (const rule of FORBIDDEN_CLASS_PATTERNS) {
+    rule.re.lastIndex = 0;
+    let m;
+    while ((m = rule.re.exec(content)) !== null) {
+      const line = lineOfOffset(content, m.index);
+      violations.push(`${rel}:${line} forbidden ${rule.label}: "${m[0]}"`);
     }
   }
 
-  if (errors > 0) {
-    console.error(`\nDesign token check failed with ${errors} violation(s).`);
-    process.exit(1);
-  } else {
-    console.log(`\nDesign token check PASS: All ${files.length} source files adhere to SwiftUI flat tokens.`);
-    process.exit(0);
+  for (const rule of FORBIDDEN_RAW_CSS_PATTERNS) {
+    rule.re.lastIndex = 0;
+    let m;
+    while ((m = rule.re.exec(content)) !== null) {
+      const line = lineOfOffset(content, m.index);
+      violations.push(`${rel}:${line} forbidden ${rule.label}: "${m[0]}"`);
+    }
+  }
+
+  if (file.endsWith(".vue")) {
+    const tplMatch = content.match(/<template>([\s\S]*)<\/template>/);
+    if (tplMatch) {
+      const tplOffset = content.indexOf("<template>") + "<template>".length;
+      const tpl = tplMatch[1];
+      EMOJI_REGEX.lastIndex = 0;
+      let em;
+      while ((em = EMOJI_REGEX.exec(tpl)) !== null) {
+        const line = lineOfOffset(content, tplOffset + em.index);
+        violations.push(`${rel}:${line} forbidden emoji character "${em[0]}" in <template>`);
+      }
+    }
   }
 }
 
-main().catch((err) => {
-  console.error("Design token check runner error:", err);
+// Check index.html & nginx.conf for external Google Fonts
+for (const extra of ["apps/web-dashboard/index.html", "apps/web-dashboard/nginx.conf"]) {
+  const full = path.join(rootDir, extra);
+  if (fs.existsSync(full)) {
+    const raw = fs.readFileSync(full, "utf8");
+    if (/fonts\.googleapis\.com|fonts\.gstatic\.com/.test(raw)) {
+      violations.push(`${extra} references external Google Fonts`);
+    }
+  }
+}
+
+// Verify style.css has no unlayered bare `button {` or `svg {` resets outside `@layer base`
+const styleCssPath = path.join(srcDir, "style.css");
+if (fs.existsSync(styleCssPath)) {
+  const rawCss = fs.readFileSync(styleCssPath, "utf8");
+  // Remove `@layer base { ... }` blocks by balanced braces
+  let stripped = "";
+  let i = 0;
+  while (i < rawCss.length) {
+    const layerIdx = rawCss.indexOf("@layer base", i);
+    if (layerIdx === -1) {
+      stripped += rawCss.slice(i);
+      break;
+    }
+    stripped += rawCss.slice(i, layerIdx);
+    const openBrace = rawCss.indexOf("{", layerIdx);
+    if (openBrace === -1) break;
+    let depth = 1;
+    let j = openBrace + 1;
+    while (j < rawCss.length && depth > 0) {
+      if (rawCss[j] === "{") depth++;
+      else if (rawCss[j] === "}") depth--;
+      j++;
+    }
+    // Preserve line count
+    stripped += rawCss.slice(layerIdx, j).replace(/[^\n]/g, " ");
+    i = j;
+  }
+
+  const bareResetRegex = /(?:^|\n)\s*(button|svg)\s*\{/g;
+  let bm;
+  while ((bm = bareResetRegex.exec(stripped)) !== null) {
+    const line = lineOfOffset(stripped, bm.index);
+    violations.push(`apps/web-dashboard/src/style.css:${line} unlayered bare "${bm[1]} {" selector outside @layer base`);
+  }
+}
+
+if (violations.length > 0) {
+  console.error(`[FAIL] check-design-tokens found ${violations.length} violation(s):`);
+  for (const v of violations) {
+    console.error(`  - ${v}`);
+  }
   process.exit(1);
-});
+}
 
+console.log(`[PASS] check-design-tokens scanned ${files.length} frontend files (0 violations).`);

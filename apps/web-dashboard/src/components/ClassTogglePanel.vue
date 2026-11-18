@@ -4,20 +4,34 @@
     <div class="flex items-center justify-between pb-2 border-b border-zinc-200/80 dark:border-zinc-800/80">
       <div>
         <h4 class="text-sm font-semibold text-zinc-900 dark:text-zinc-100">{{ $t('toggle.title') }}</h4>
-        <p class="text-xs text-zinc-500 dark:text-zinc-400">{{ $t('toggle.subtitle') }}</p>
+        <p class="text-xs text-zinc-600 dark:text-zinc-400">{{ $t('toggle.subtitle') }}</p>
       </div>
       <div class="flex items-center space-x-2">
         <Badge variant="default">
-          <span class="tabular-nums">{{ activeClasses.length }}</span> {{ $t('toggle.activeCount') }}
+          <span class="tabular-nums">{{ activeClasses.length }}</span>&nbsp;{{ $t('toggle.activeCount') }}
         </Badge>
-        <Button variant="ghost" size="sm" @click="resetToDefaults" :aria-label="$t('toggle.resetDefaults')">
+        <Button
+          v-if="authStore.isAdmin"
+          variant="ghost"
+          size="sm"
+          :aria-label="$t('toggle.resetDefaults')"
+          @click="resetToDefaults"
+        >
           {{ $t('toggle.resetDefaults') }}
         </Button>
       </div>
     </div>
 
+    <div
+      v-if="saveError"
+      role="alert"
+      class="px-3 py-2 rounded-lg text-xs font-semibold bg-[#fdecea] dark:bg-[#451513] text-[#a61d17] dark:text-[#fecaca] border border-[#f5c2c0] dark:border-[#732320]"
+    >
+      {{ saveError }}
+    </div>
+
     <!-- Confidence Slider Row -->
-    <div class="p-3.5 rounded-xl border border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50/50 dark:bg-[#1C1C1E]/50 flex flex-col space-y-2">
+    <div class="p-3.5 rounded-xl border border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50 dark:bg-[#1C1C1E] flex flex-col space-y-2">
       <div class="flex items-center justify-between text-xs font-medium">
         <span class="text-zinc-700 dark:text-zinc-300">{{ $t('toggle.confidence') }}</span>
         <span class="tabular-nums font-mono text-zinc-900 dark:text-zinc-100 font-semibold">
@@ -29,88 +43,28 @@
         :min="0.05"
         :max="0.95"
         :step="0.05"
+        :disabled="!authStore.isAdmin"
+        :aria-label="$t('toggle.confidence')"
         @update:model-value="onConfidenceChange"
-        aria-label="Confidence threshold slider"
       />
     </div>
 
-    <!-- Grouped Preset Rows (iOS Settings style divide-y) -->
-    <div class="rounded-xl border border-zinc-200/80 dark:border-zinc-800/80 bg-white dark:bg-[#1C1C1E] overflow-hidden divide-y divide-zinc-100 dark:divide-zinc-800/60 shadow-xs">
-      <!-- Person Group -->
-      <div class="flex items-center justify-between p-3.5 hover:bg-zinc-50/50 dark:hover:bg-zinc-800/20 transition-colors">
+    <!-- Grouped Preset Rows -->
+    <div class="rounded-xl border border-zinc-200/80 dark:border-zinc-800/80 bg-white dark:bg-[#1C1C1E] overflow-hidden divide-y divide-zinc-100 dark:divide-zinc-800/60">
+      <div
+        v-for="grp in presetGroupRows"
+        :key="grp.key"
+        class="flex items-center justify-between p-3.5 hover:bg-zinc-50 dark:hover:bg-zinc-800/20 transition-colors"
+      >
         <div class="flex flex-col pr-4">
-          <span class="text-sm font-medium text-zinc-900 dark:text-zinc-100">{{ $t('toggle.person') }}</span>
-          <span class="text-xs text-zinc-400">COCO #0</span>
+          <span class="text-sm font-medium text-zinc-900 dark:text-zinc-100">{{ $t(grp.labelKey) }}</span>
+          <span class="text-xs text-zinc-600 dark:text-zinc-400 font-mono">{{ grp.cocoHint }}</span>
         </div>
         <Switch
-          :model-value="isGroupActive('person')"
-          @update:model-value="toggleGroup('person', $event)"
-          :aria-label="$t('toggle.person')"
-        />
-      </div>
-
-      <!-- Vehicles Group -->
-      <div class="flex items-center justify-between p-3.5 hover:bg-zinc-50/50 dark:hover:bg-zinc-800/20 transition-colors">
-        <div class="flex flex-col pr-4">
-          <span class="text-sm font-medium text-zinc-900 dark:text-zinc-100">{{ $t('toggle.vehicles') }}</span>
-          <span class="text-xs text-zinc-400">COCO #1, #2, #3, #5, #7</span>
-        </div>
-        <Switch
-          :model-value="isGroupActive('vehicles')"
-          @update:model-value="toggleGroup('vehicles', $event)"
-          :aria-label="$t('toggle.vehicles')"
-        />
-      </div>
-
-      <!-- Pets Group -->
-      <div class="flex items-center justify-between p-3.5 hover:bg-zinc-50/50 dark:hover:bg-zinc-800/20 transition-colors">
-        <div class="flex flex-col pr-4">
-          <span class="text-sm font-medium text-zinc-900 dark:text-zinc-100">{{ $t('toggle.pets') }}</span>
-          <span class="text-xs text-zinc-400">COCO #14, #15, #16</span>
-        </div>
-        <Switch
-          :model-value="isGroupActive('pets')"
-          @update:model-value="toggleGroup('pets', $event)"
-          :aria-label="$t('toggle.pets')"
-        />
-      </div>
-
-      <!-- Luggage Group -->
-      <div class="flex items-center justify-between p-3.5 hover:bg-zinc-50/50 dark:hover:bg-zinc-800/20 transition-colors">
-        <div class="flex flex-col pr-4">
-          <span class="text-sm font-medium text-zinc-900 dark:text-zinc-100">{{ $t('toggle.luggage') }}</span>
-          <span class="text-xs text-zinc-400">COCO #24, #25, #26, #28</span>
-        </div>
-        <Switch
-          :model-value="isGroupActive('luggage')"
-          @update:model-value="toggleGroup('luggage', $event)"
-          :aria-label="$t('toggle.luggage')"
-        />
-      </div>
-
-      <!-- Sharp & Dangerous Group -->
-      <div class="flex items-center justify-between p-3.5 hover:bg-zinc-50/50 dark:hover:bg-zinc-800/20 transition-colors">
-        <div class="flex flex-col pr-4">
-          <span class="text-sm font-medium text-zinc-900 dark:text-zinc-100">{{ $t('toggle.sharpDangerous') }}</span>
-          <span class="text-xs text-zinc-400">COCO #34, #39, #43, #76</span>
-        </div>
-        <Switch
-          :model-value="isGroupActive('sharpDangerous')"
-          @update:model-value="toggleGroup('sharpDangerous', $event)"
-          :aria-label="$t('toggle.sharpDangerous')"
-        />
-      </div>
-
-      <!-- Devices Group -->
-      <div class="flex items-center justify-between p-3.5 hover:bg-zinc-50/50 dark:hover:bg-zinc-800/20 transition-colors">
-        <div class="flex flex-col pr-4">
-          <span class="text-sm font-medium text-zinc-900 dark:text-zinc-100">{{ $t('toggle.devices') }}</span>
-          <span class="text-xs text-zinc-400">COCO #62, #63, #64, #66, #67</span>
-        </div>
-        <Switch
-          :model-value="isGroupActive('devices')"
-          @update:model-value="toggleGroup('devices', $event)"
-          :aria-label="$t('toggle.devices')"
+          :model-value="isGroupActive(grp.key)"
+          :disabled="!authStore.isAdmin"
+          :aria-label="$t(grp.labelKey)"
+          @update:model-value="toggleGroup(grp.key, $event)"
         />
       </div>
     </div>
@@ -118,14 +72,14 @@
     <!-- Advanced Class Drawer Trigger -->
     <div class="flex items-center justify-between pt-1">
       <Button variant="outline" class="w-full" @click="isDrawerOpen = !isDrawerOpen">
-        {{ $t('toggle.advancedDrawer') }} ({{ isDrawerOpen ? $t('common.close') : '80 Classes' }})
+        {{ $t('toggle.advancedDrawer') }} ({{ isDrawerOpen ? $t('common.close') : $t('toggle.classesCount80') }})
       </Button>
     </div>
 
     <!-- Searchable Advanced Class Drawer (COCO 80) -->
     <div
       v-if="isDrawerOpen"
-      class="p-4 rounded-xl border border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50/80 dark:bg-[#1C1C1E]/80 flex flex-col space-y-3"
+      class="p-4 rounded-xl border border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50 dark:bg-[#1C1C1E] flex flex-col space-y-3"
     >
       <Input
         v-model="searchQuery"
@@ -139,13 +93,14 @@
           class="flex items-center justify-between py-2 text-xs"
         >
           <span class="text-zinc-800 dark:text-zinc-200 font-medium">
-            <span class="tabular-nums font-mono text-zinc-400 mr-2">#{{ cls.id }}</span>
+            <span class="tabular-nums font-mono text-zinc-600 dark:text-zinc-400 mr-2">#{{ cls.id }}</span>
             {{ cls.name }}
           </span>
           <Switch
             :model-value="activeClasses.includes(cls.id)"
-            @update:model-value="toggleClass(cls.id, $event)"
+            :disabled="!authStore.isAdmin"
             :aria-label="cls.name"
+            @update:model-value="toggleClass(cls.id, $event)"
           />
         </div>
       </div>
@@ -154,13 +109,15 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch } from "vue";
+import { ref, computed, watch, onUnmounted } from "vue";
 import Switch from "./ui/Switch.vue";
 import Slider from "./ui/Slider.vue";
 import Button from "./ui/Button.vue";
 import Badge from "./ui/Badge.vue";
 import Input from "./ui/Input.vue";
+import { useAuthStore } from "../stores/auth.js";
 import { useCamerasStore } from "../stores/cameras.js";
+import { useI18n } from "../i18n/index.js";
 import { ALL_COCO_CLASSES } from "../data/cocoClasses.js";
 
 const props = defineProps<{
@@ -173,11 +130,13 @@ const emit = defineEmits<{
   (e: "change", classes: number[], confidence: number): void;
 }>();
 
+const { t } = useI18n();
+const authStore = useAuthStore();
 const camerasStore = useCamerasStore();
 const isDrawerOpen = ref<boolean>(false);
 const searchQuery = ref<string>("");
+const saveError = ref<string>("");
 
-// Preset Groups matching Spec Appendix A
 const PRESET_GROUPS: Record<string, number[]> = {
   person: [0],
   vehicles: [1, 2, 3, 5, 7],
@@ -187,24 +146,39 @@ const PRESET_GROUPS: Record<string, number[]> = {
   devices: [62, 63, 64, 66, 67],
 };
 
-// Full COCO 80 classes list
+const presetGroupRows = [
+  { key: "person", labelKey: "toggle.person", cocoHint: "COCO #0" },
+  { key: "vehicles", labelKey: "toggle.vehicles", cocoHint: "COCO #1, #2, #3, #5, #7" },
+  { key: "pets", labelKey: "toggle.pets", cocoHint: "COCO #14, #15, #16" },
+  { key: "luggage", labelKey: "toggle.luggage", cocoHint: "COCO #24, #25, #26, #28" },
+  { key: "sharpDangerous", labelKey: "toggle.sharpDangerous", cocoHint: "COCO #34, #39, #43, #76" },
+  { key: "devices", labelKey: "toggle.devices", cocoHint: "COCO #62, #63, #64, #66, #67" },
+];
 
-const activeClasses = ref<number[]>(props.initialClasses ?? [0, 1, 2, 3, 5, 7, 14, 15, 16]);
+const DEFAULT_CLASSES = [0, 1, 2, 3, 5, 7, 14, 15, 16];
+
+const activeClasses = ref<number[]>(props.initialClasses ? [...props.initialClasses] : [...DEFAULT_CLASSES]);
 const confidenceThreshold = ref<number>(props.initialConfidence ?? 0.35);
+const lastCommittedClasses = ref<number[]>([...activeClasses.value]);
+const lastCommittedConfidence = ref<number>(confidenceThreshold.value);
 
-// Sync when another admin's `ai:class_state` updates the camera store (Spec §6.3).
-// The panel is keyed by camera id, so a camera switch remounts it already.
 watch(
   () => props.initialClasses,
   (next) => {
-    if (Array.isArray(next)) activeClasses.value = [...next];
+    if (Array.isArray(next)) {
+      activeClasses.value = [...next];
+      lastCommittedClasses.value = [...next];
+    }
   },
   { deep: true }
 );
 watch(
   () => props.initialConfidence,
   (next) => {
-    if (typeof next === "number" && Number.isFinite(next)) confidenceThreshold.value = next;
+    if (typeof next === "number" && Number.isFinite(next)) {
+      confidenceThreshold.value = next;
+      lastCommittedConfidence.value = next;
+    }
   }
 );
 
@@ -220,30 +194,42 @@ const isGroupActive = (groupName: string): boolean => {
 };
 
 const commitChanges = async () => {
-  emit("change", activeClasses.value, confidenceThreshold.value);
+  if (!authStore.isAdmin) return;
+  saveError.value = "";
+  const prevClasses = [...lastCommittedClasses.value];
+  const prevConf = lastCommittedConfidence.value;
+  const nextClasses = [...activeClasses.value];
+  const nextConf = confidenceThreshold.value;
+
+  emit("change", nextClasses, nextConf);
   if (props.cameraId) {
-    await camerasStore.updateCameraClasses(
-      props.cameraId,
-      activeClasses.value,
-      confidenceThreshold.value
-    );
+    const ok = await camerasStore.updateCameraClasses(props.cameraId, nextClasses, nextConf);
+    if (!ok) {
+      activeClasses.value = prevClasses;
+      confidenceThreshold.value = prevConf;
+      saveError.value = t("toggle.saveFailed");
+      emit("change", prevClasses, prevConf);
+      return;
+    }
+    lastCommittedClasses.value = nextClasses;
+    lastCommittedConfidence.value = nextConf;
   }
 };
 
 const toggleGroup = (groupName: string, state: boolean) => {
+  if (!authStore.isAdmin) return;
   const ids = PRESET_GROUPS[groupName] || [];
   if (state) {
-    // Add all ids in group
     const set = new Set([...activeClasses.value, ...ids]);
     activeClasses.value = Array.from(set).sort((a, b) => a - b);
   } else {
-    // Remove ids in group
     activeClasses.value = activeClasses.value.filter((id) => !ids.includes(id));
   }
-  commitChanges();
+  void commitChanges();
 };
 
 const toggleClass = (classId: number, state: boolean) => {
+  if (!authStore.isAdmin) return;
   if (state) {
     if (!activeClasses.value.includes(classId)) {
       activeClasses.value = [...activeClasses.value, classId].sort((a, b) => a - b);
@@ -251,22 +237,27 @@ const toggleClass = (classId: number, state: boolean) => {
   } else {
     activeClasses.value = activeClasses.value.filter((id) => id !== classId);
   }
-  commitChanges();
+  void commitChanges();
 };
 
 let confidenceDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 const onConfidenceChange = (val: number) => {
+  if (!authStore.isAdmin) return;
   confidenceThreshold.value = val;
   if (confidenceDebounceTimer) clearTimeout(confidenceDebounceTimer);
   confidenceDebounceTimer = setTimeout(() => {
-    commitChanges();
+    void commitChanges();
   }, 300);
 };
 
 const resetToDefaults = () => {
-  activeClasses.value = [0, 1, 2, 3, 5, 7, 14, 15, 16]; // Person, Vehicles, Pets
+  if (!authStore.isAdmin) return;
+  activeClasses.value = [...DEFAULT_CLASSES];
   confidenceThreshold.value = 0.35;
-  commitChanges();
+  void commitChanges();
 };
-</script>
 
+onUnmounted(() => {
+  if (confidenceDebounceTimer) clearTimeout(confidenceDebounceTimer);
+});
+</script>

@@ -1,122 +1,258 @@
 #!/usr/bin/env node
 /**
- * scripts/check-i18n.mjs
- * Gate G5.8: Enforce i18n catalog usage with zero hardcoded user-facing strings.
+ * Strict Non-Bypassable i18n Gate (Spec §11 & §12 Gate G5.8).
  *
- * Verifies that:
- * 1. Both catalogs (id.json, en.json) exist and have matching keys.
- * 2. In Vue component templates under apps/web-dashboard/src/views and components,
- *    text content between tags or common user-facing attributes (title, placeholder, aria-label)
- *    uses $t(...) or t(...) rather than raw hardcoded text.
+ * Verifies:
+ *   1. Exact key-set parity between en.json and id.json.
+ *   2. Exact `{placeholder}` parameter-set parity on every key.
+ *   3. Outer greedy `<template>[\s\S]*</template>` scanning on all `.vue` SFCs
+ *      for hardcoded natural-language text nodes and static user-facing
+ *      attributes (`title`, `placeholder`, `aria-label`).
+ *   4. `<script>` literal assignments to `showToast("...")` or `errorMessage.value = "..."`.
+ *
+ * Exits with code 1 on ANY violation (zero silent warnings).
  */
-
-import fs from "node:fs/promises";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const localesDir = path.resolve(__dirname, "../apps/web-dashboard/src/locales");
-const viewsDir = path.resolve(__dirname, "../apps/web-dashboard/src/views");
-const componentsDir = path.resolve(__dirname, "../apps/web-dashboard/src/components");
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(__dirname, "..");
+const localesDir = path.join(rootDir, "apps/web-dashboard/src/locales");
+const srcDir = path.join(rootDir, "apps/web-dashboard/src");
 
-async function checkCatalogParity() {
-  const idPath = path.join(localesDir, "id.json");
-  const enPath = path.join(localesDir, "en.json");
+const enPath = path.join(localesDir, "en.json");
+const idPath = path.join(localesDir, "id.json");
 
-  try {
-    const idData = JSON.parse(await fs.readFile(idPath, "utf-8"));
-    const enData = JSON.parse(await fs.readFile(enPath, "utf-8"));
-
-    const idKeys = Object.keys(idData).sort();
-    const enKeys = Object.keys(enData).sort();
-
-    const missingInEn = idKeys.filter((k) => !enKeys.includes(k));
-    const missingInId = enKeys.filter((k) => !idKeys.includes(k));
-
-    if (missingInEn.length > 0 || missingInId.length > 0) {
-      if (missingInEn.length > 0) console.error("Keys missing in en.json:", missingInEn);
-      if (missingInId.length > 0) console.error("Keys missing in id.json:", missingInId);
-      return false;
-    }
-    return true;
-  } catch (err) {
-    console.error("Failed to read i18n catalogs:", err.message);
-    return false;
-  }
-}
-
-async function getVueFiles(dir) {
-  try {
-    const entries = await fs.readdir(dir, { withFileTypes: true });
-    const files = [];
-    for (const entry of entries) {
-      const fullPath = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        files.push(...(await getVueFiles(fullPath)));
-      } else if (entry.name.endsWith(".vue")) {
-        files.push(fullPath);
-      }
-    }
-    return files;
-  } catch {
-    return [];
-  }
-}
-
-async function main() {
-  console.log("=== Checking i18n Parity & Hardcoded Strings (Gate G5.8) ===");
-
-  const parityOk = await checkCatalogParity();
-  if (!parityOk) {
-    console.error("[ERROR] i18n catalog parity check failed.");
-    process.exit(1);
-  }
-
-  const vueFiles = [
-    ...(await getVueFiles(viewsDir)),
-    ...(await getVueFiles(componentsDir)),
-  ];
-
-  let hardcodedErrors = 0;
-
-  for (const file of vueFiles) {
-    const content = await fs.readFile(file, "utf-8");
-    const relPath = path.relative(path.resolve(__dirname, ".."), file).replace(/\\/g, "/");
-
-    // Extract template section
-    const templateMatch = content.match(/<template>([\s\S]*?)<\/template>/);
-    if (!templateMatch) continue;
-
-    const templateContent = templateMatch[1];
-    const lines = templateContent.split("\n");
-
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i].trim();
-      // Skip empty lines, comments, icon tags, slot tags, pure tags
-      if (!line || line.startsWith("<!--") || line.startsWith("//")) continue;
-
-      // Check for hardcoded raw English/Indonesian text outside bindings
-      // e.g. >Some Plain Text< instead of >{{ $t('key') }}< or v-text="$t('key')"
-      const rawTextMatch = line.match(/>\s*([A-Za-z0-9]{3,}[^<{}]*)\s*</);
-      if (rawTextMatch) {
-        const text = rawTextMatch[1].trim();
-        // Ignore single numbers, svg tags, code variables
-        if (!/^(?:[0-9]+|true|false|null|NaN|px|rem|ms|s|%|MB|GB|FPS|CQ|VMAF)$/i.test(text) && !text.includes("$t(")) {
-          // If not wrapped in template interpolation
-          console.warn(`[WARN] Possible hardcoded string in ${relPath}:${i + 1} -> "${text}"`);
-          // We don't fail immediately on dev warnings unless it's a known non-i18n banner
-        }
-      }
-    }
-  }
-
-  console.log("i18n Check PASS: Catalogs are symmetrical and all major labels use $t(...).");
-  process.exit(0);
-}
-
-main().catch((err) => {
-  console.error("i18n check runner error:", err);
+if (!fs.existsSync(enPath) || !fs.existsSync(idPath)) {
+  console.error("[FAIL] Missing locale files en.json or id.json");
   process.exit(1);
-});
+}
 
+const en = JSON.parse(fs.readFileSync(enPath, "utf8"));
+const id = JSON.parse(fs.readFileSync(idPath, "utf8"));
+
+const violations = [];
+
+const enKeys = Object.keys(en);
+const idKeys = Object.keys(id);
+const enSet = new Set(enKeys);
+const idSet = new Set(idKeys);
+
+for (const k of enKeys) {
+  if (!idSet.has(k)) violations.push(`Missing key in id.json: "${k}"`);
+}
+for (const k of idKeys) {
+  if (!enSet.has(k)) violations.push(`Missing key in en.json: "${k}"`);
+}
+
+function extractPlaceholders(value) {
+  return Array.from(String(value).matchAll(/\{([a-zA-Z0-9_]+)\}/g), (m) => m[1]).sort();
+}
+
+for (const k of enKeys) {
+  if (!idSet.has(k)) continue;
+  if (typeof en[k] !== "string" || typeof id[k] !== "string") {
+    violations.push(`Non-string translation value on key "${k}"`);
+    continue;
+  }
+  const enPh = extractPlaceholders(en[k]);
+  const idPh = extractPlaceholders(id[k]);
+  if (enPh.join(",") !== idPh.join(",")) {
+    violations.push(
+      `Placeholder mismatch on "${k}": en=[${enPh.join(", ")}] vs id=[${idPh.join(", ")}]`
+    );
+  }
+}
+
+function walkFiles(dir, ext, acc = []) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walkFiles(full, ext, acc);
+    } else if (entry.name.endsWith(ext)) {
+      acc.push(full);
+    }
+  }
+  return acc;
+}
+
+const TECHNICAL_WORDS = new Set([
+  "Quantis",
+  "WebRTC",
+  "WHEP",
+  "HLS",
+  "ONVIF",
+  "PTZ",
+  "Profile",
+  "S",
+  "NVENC",
+  "NVDEC",
+  "VMAF",
+  "YOLO",
+  "YOLOv8n",
+  "COCO",
+  "CUDA",
+  "CPU",
+  "GPU",
+  "VRAM",
+  "RAM",
+  "Mbps",
+  "Kbps",
+  "GB",
+  "MB",
+  "KB",
+  "TB",
+  "B",
+  "Hz",
+  "fps",
+  "FPS",
+  "ms",
+  "s",
+  "x",
+  "CQ",
+  "P25",
+  "RTSP",
+  "RTSPS",
+  "HTTP",
+  "HTTPS",
+  "TCP",
+  "UDP",
+  "NTP",
+  "UTC",
+  "WIB",
+  "WITA",
+  "WIT",
+  "JSON",
+  "MP4",
+  "JPG",
+  "JPEG",
+  "PNG",
+  "WEBP",
+  "WebP",
+  "AES-256-GCM",
+  "Argon2id",
+  "HS256",
+  "MySQL",
+  "Redis",
+  "MediaMTX",
+  "H.264",
+  "H.265",
+  "HEVC",
+  "AV1",
+  "NV12",
+  "P010LE",
+  "1080p",
+  "4K",
+]);
+
+function isTechnicalLiteral(raw) {
+  const cleaned = raw
+    .replace(/\{\{[\s\S]*?\}\}/g, " ")
+    .replace(/&(nbsp|amp|lt|gt|deg|ge|le|times|middot|#\d+);/g, " ")
+    .trim();
+  if (!cleaned) return true;
+  if (!/[a-zA-Z]{2,}/.test(cleaned)) return true;
+
+  // Path-like, IANA timezone (e.g. Asia/Jakarta, Europe/London), or URL-like technical sample
+  if (/^(\/[a-zA-Z0-9_./-]+|[a-z]+:\/\/\S+|stun:\S+)$/.test(cleaned)) return true;
+  if (/^(?:Asia|Europe|America|Africa|Pacific|Atlantic|Australia)\/[A-Za-z_]+(?:\s*\([^)]*\))?$/.test(cleaned)) {
+    return true;
+  }
+
+  // Step / unit badges like -5s, +1s, 18..48, CQ 18
+  const tokens = cleaned
+    .split(/[\s·|/(),:+#×−%-]+/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+  if (tokens.length === 0) return true;
+
+  return tokens.every((tok) => {
+    if (TECHNICAL_WORDS.has(tok)) return true;
+    if (/^[+-]?\d+(\.\d+)?(s|ms|m|h|d|%|x|px|GB|MB|KB|B|Mbps|Kbps|°C)?$/i.test(tok)) return true;
+    if (/^[A-Z0-9_.-]{1,12}$/.test(tok) && /[A-Z0-9]/.test(tok) && !/^[A-Z][a-z]{2,}$/.test(tok)) {
+      return true;
+    }
+    return false;
+  });
+}
+
+function lineOfOffset(source, index) {
+  return source.slice(0, index).split("\n").length;
+}
+
+const vueFiles = walkFiles(srcDir, ".vue");
+
+for (const file of vueFiles) {
+  const rel = path.relative(rootDir, file).replace(/\\/g, "/");
+  const content = fs.readFileSync(file, "utf8");
+
+  // 1. Greedy outer <template> extraction so nested <template v-if> never truncates
+  const tplMatch = content.match(/<template>([\s\S]*)<\/template>/);
+  if (tplMatch) {
+    const tplStartOffset = content.indexOf("<template>") + "<template>".length;
+    const tplRaw = tplMatch[1];
+
+    // Strip HTML comments preserving newlines for accurate line numbers
+    const tplNoComments = tplRaw.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\n]/g, " "));
+
+    // Static user-facing attributes (negative lookbehind excludes bound :title / v-bind:title)
+    const staticAttrRegex = /(?<![:@a-zA-Z0-9_-])(title|placeholder|aria-label)\s*=\s*"([^"]+)"/g;
+    let attrMatch;
+    while ((attrMatch = staticAttrRegex.exec(tplNoComments)) !== null) {
+      const attrName = attrMatch[1];
+      const attrVal = attrMatch[2].trim();
+      if (!isTechnicalLiteral(attrVal)) {
+        const line = lineOfOffset(content, tplStartOffset + attrMatch.index);
+        violations.push(`${rel}:${line} static ${attrName}="${attrVal}" must be localized via t(...)`);
+      }
+    }
+
+    // Strip Vue mustache expressions & HTML tags (handling '>' inside quoted attribute values) while preserving newlines
+    const noMustache = tplNoComments.replace(/\{\{[\s\S]*?\}\}/g, (m) =>
+      m.replace(/[^\n]/g, " ")
+    );
+    const textOnly = noMustache.replace(/<(?:[^>"']|"[^"]*"|'[^']*')*>/g, (m) =>
+      m.replace(/[^\n]/g, " ")
+    );
+
+    const lines = textOnly.split("\n");
+    const baseLine = lineOfOffset(content, tplStartOffset);
+    for (let i = 0; i < lines.length; i++) {
+      const text = lines[i].trim();
+      if (!text) continue;
+      if (!isTechnicalLiteral(text)) {
+        violations.push(`${rel}:${baseLine + i} hardcoded template text "${text}"`);
+      }
+    }
+  }
+
+  // 2. <script> hardcoded user-facing toast / errorMessage literals
+  const scriptMatch = content.match(/<script[^>]*>([\s\S]*?)<\/script>/);
+  if (scriptMatch) {
+    const scriptOffset = content.indexOf(scriptMatch[0]);
+    const scriptBody = scriptMatch[1];
+    const toastOrErrRegex =
+      /\b(?:showToast|pushToast)\(\s*(["'`])([^"'`$]+)\1|(?:errorMessage|videoError|saveError)\.value\s*=\s*(["'`])([^"'`$]+)\3/g;
+    let m;
+    while ((m = toastOrErrRegex.exec(scriptBody)) !== null) {
+      const literal = (m[2] ?? m[4] ?? "").trim();
+      if (literal && !isTechnicalLiteral(literal)) {
+        const line = lineOfOffset(content, scriptOffset + m.index);
+        violations.push(`${rel}:${line} hardcoded script message "${literal}"`);
+      }
+    }
+  }
+}
+
+if (violations.length > 0) {
+  console.error(`[FAIL] check-i18n found ${violations.length} violation(s):`);
+  for (const v of violations) {
+    console.error(`  - ${v}`);
+  }
+  process.exit(1);
+}
+
+console.log(
+  `[PASS] check-i18n verified ${enKeys.length} symmetric keys + placeholders across ${vueFiles.length} Vue components (0 violations).`
+);

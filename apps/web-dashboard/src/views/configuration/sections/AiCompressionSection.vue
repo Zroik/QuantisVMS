@@ -23,10 +23,10 @@
             class="q-select"
             @change="setPreferredEncoder(($event.target as HTMLSelectElement).value as EncoderId)"
           >
-            <option value="av1_nvenc">AV1 NVENC (GPU Hardware)</option>
-            <option value="hevc_nvenc">HEVC NVENC (GPU Hardware)</option>
-            <option value="libx265">x265 HEVC (CPU Software)</option>
-            <option value="libsvtav1">SVT-AV1 (CPU Software)</option>
+            <option value="av1_nvenc">{{ i18n.t("cfg.compression.encAv1Nvenc") }}</option>
+            <option value="hevc_nvenc">{{ i18n.t("cfg.compression.encHevcNvenc") }}</option>
+            <option value="libx265">{{ i18n.t("cfg.compression.encX265") }}</option>
+            <option value="libsvtav1">{{ i18n.t("cfg.compression.encSvtAv1") }}</option>
           </select>
         </div>
 
@@ -51,8 +51,8 @@
         <div class="q-field">
           <label for="comp-vmaf-backend">{{ i18n.t("cfg.compression.vmafBackend") }}</label>
           <select id="comp-vmaf-backend" v-model="draft.compression.vmafBackend" class="q-select">
-            <option value="cuda">CUDA (libvmaf_cuda + CPU fallback)</option>
-            <option value="cpu">CPU (libvmaf)</option>
+            <option value="cuda">{{ i18n.t("cfg.compression.backendCuda") }}</option>
+            <option value="cpu">{{ i18n.t("cfg.compression.backendCpu") }}</option>
           </select>
         </div>
 

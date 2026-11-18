@@ -4,7 +4,7 @@
     <aside class="side">
       <div class="dock">
         <!-- Brand Lockup -->
-        <router-link :to="{ name: 'live' }" class="brand" title="Quantis">
+        <router-link :to="{ name: 'live' }" class="brand" :title="i18n.t('nav.homeAria')">
           <img src="/quantis-symbol.png" alt="Quantis" class="mark" />
           <div class="brand-info">
             <b>Quantis</b>
@@ -46,6 +46,16 @@
           </router-link>
 
           <router-link
+            :to="{ name: 'vmaf-telemetry' }"
+            :title="i18n.t('nav.vmafTelemetry')"
+          >
+            <svg viewBox="0 0 24 24">
+              <path d="M3 17l6-6 4 4 8-8M15 7h6v6" />
+            </svg>
+            <span>{{ i18n.t('nav.vmafTelemetry') }}</span>
+          </router-link>
+
+          <router-link
             v-if="authStore.isAdmin"
             :to="{ name: 'configuration' }"
             :title="i18n.t('nav.configuration')"
@@ -64,6 +74,7 @@
             type="button"
             @click="toggleLang"
             :title="i18n.t('nav.lang')"
+            :aria-label="i18n.t('nav.lang')"
           >
             {{ i18n.locale.value.toUpperCase() }}
           </button>
@@ -413,10 +424,12 @@ onUnmounted(() => {
     height: auto;
     pointer-events: auto;
     flex-direction: row;
+    flex-wrap: wrap;
+    justify-content: center;
     gap: 4px;
     padding: 6px;
-    border-radius: 999px;
-    max-width: calc(100vw - 24px);
+    border-radius: 28px;
+    max-width: calc(100vw - 16px);
     overflow: visible;
   }
   .brand, .nav i, .tb.out span {
@@ -441,6 +454,8 @@ onUnmounted(() => {
   .nav button,
   .nav a {
     width: 44px;
+    min-width: 44px;
+    min-height: 44px;
     padding: 0;
     justify-content: center;
     border-radius: 999px;
@@ -452,11 +467,16 @@ onUnmounted(() => {
     border-left: 1px solid rgba(255, 255, 255, 0.16);
     margin-left: 2px;
   }
+  .tb {
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0 10px;
+  }
   .tb.out {
     margin: 0;
   }
   .main-content {
-    padding-bottom: calc(90px + env(safe-area-inset-bottom, 0px));
+    padding-bottom: calc(124px + env(safe-area-inset-bottom, 0px));
   }
 }
 </style>

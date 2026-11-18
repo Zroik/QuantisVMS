@@ -2,6 +2,7 @@ import { defineStore } from "pinia";
 import { ref } from "vue";
 import { useAuthStore } from "./auth.js";
 import { apiFetch } from "../services/api.js";
+import { t } from "../i18n/index.js";
 
 export interface ProbeStep {
   recording_id: number;
@@ -73,7 +74,11 @@ export interface HardwareStats {
   wslRamPercent?: number;
   wslRamUsedBytes?: number;
   wslRamTotalBytes?: number;
+  osPlatform?: string;
+  runtimePlatform?: string;
+  mountPath?: string;
   gpuName: string;
+  gpuStatus?: "online" | "offline";
   gpuUtil: number;
   vramUsedMb: number;
   vramTotalMb: number;
@@ -85,6 +90,7 @@ export interface HardwareStats {
   diskTotalBytes: number;
   diskFreeBytes: number;
   diskPercent: number;
+  storageUnavailable?: boolean;
   diskBreakdown: DiskBreakdown;
   network: NetworkTelemetry;
 }
@@ -124,7 +130,11 @@ export const useTelemetryStore = defineStore("telemetry", () => {
     wslRamPercent: 0,
     wslRamUsedBytes: 0,
     wslRamTotalBytes: 0,
+    osPlatform: "Host OS",
+    runtimePlatform: "Container Runtime",
+    mountPath: "/data",
     gpuName: "—",
+    gpuStatus: "offline",
     gpuUtil: 0,
     vramUsedMb: 0,
     vramTotalMb: 0,
@@ -150,7 +160,7 @@ export const useTelemetryStore = defineStore("telemetry", () => {
     },
   });
 
-  // 60-second real-time historical ring buffers (30 samples @ 2s interval)
+  // 60-second real-time historical ring buffers (grows organically from [initialVal] up to 30 samples)
   const historyCpu = ref<number[]>([]);
   const historyGpu = ref<number[]>([]);
   const historyVram = ref<number[]>([]);
@@ -169,12 +179,11 @@ export const useTelemetryStore = defineStore("telemetry", () => {
       probeSteps.value.pop();
     }
 
-    // Also push to historicalProbes so table updates live
     historicalProbes.value.unshift({
       id: Date.now(),
       recording_id: step.recording_id,
       camera_id: 0,
-      camera_name: `Rekaman #${step.recording_id}`,
+      camera_name: `#${step.recording_id}`,
       iteration_num: step.iteration,
       tested_cq: step.cq,
       sample_vmaf_mean: step.vmaf_mean,
@@ -188,6 +197,42 @@ export const useTelemetryStore = defineStore("telemetry", () => {
     }
   };
 
+  function applyLiveHwStats(data: any): void {
+    if (!data) return;
+    if (data.queue) queueStatus.value = data.queue;
+    if (data.savings) savingsSummary.value = data.savings;
+    const hw = data.hardware ?? data;
+    if (hw && typeof hw === "object" && "cpuPercent" in hw) {
+      hwStats.value = {
+        ...hwStats.value,
+        ...hw,
+      };
+
+      const cpuVal =
+        typeof hw.cpuPercent === "number" && !isNaN(hw.cpuPercent) ? hw.cpuPercent : 0;
+      const gpuVal = typeof hw.gpuUtil === "number" && !isNaN(hw.gpuUtil) ? hw.gpuUtil : 0;
+      const vramMb =
+        typeof hw.vramUsedMb === "number" && !isNaN(hw.vramUsedMb) ? hw.vramUsedMb : 0;
+      const vramGb = Number((vramMb / 1024).toFixed(2));
+      const netIn =
+        typeof hw.network?.totalIngestMbps === "number" && !isNaN(hw.network.totalIngestMbps)
+          ? hw.network.totalIngestMbps
+          : 0;
+
+      historyCpu.value.push(Number(cpuVal.toFixed(1)));
+      if (historyCpu.value.length > 30) historyCpu.value.shift();
+
+      historyGpu.value.push(Number(gpuVal.toFixed(1)));
+      if (historyGpu.value.length > 30) historyGpu.value.shift();
+
+      historyVram.value.push(vramGb);
+      if (historyVram.value.length > 30) historyVram.value.shift();
+
+      historyNet.value.push(Number(netIn.toFixed(2)));
+      if (historyNet.value.length > 30) historyNet.value.shift();
+    }
+  }
+
   const fetchVmafProbes = async (cameraId?: number) => {
     if (!authStore.token) return;
     try {
@@ -199,13 +244,13 @@ export const useTelemetryStore = defineStore("telemetry", () => {
         if (data.curve) curvePoints.value = data.curve;
         if (data.queue) queueStatus.value = data.queue;
       }
-    } catch (err) {
-      console.error("[TelemetryStore] Error fetching VMAF probes:", err);
+    } catch {
+      // Ignore transient network errors
     }
   };
 
   const triggerManualProbe = async (cameraId?: number): Promise<{ ok: boolean; message: string }> => {
-    if (!authStore.token) return { ok: false, message: "Belum terautentikasi" };
+    if (!authStore.token) return { ok: false, message: t("vmaf.probeFailed") };
     isTriggeringProbe.value = true;
     try {
       const res = await apiFetch("/api/stats/trigger-probe", {
@@ -213,19 +258,17 @@ export const useTelemetryStore = defineStore("telemetry", () => {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ cameraId }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
-        // Refetch after 1 second
         setTimeout(() => {
-          fetchVmafProbes(cameraId);
-          fetchStats();
+          void fetchVmafProbes(cameraId);
+          void fetchStats();
         }, 1000);
-        return { ok: true, message: data.message || "Proses probe berhasil dipicu!" };
-      } else {
-        return { ok: false, message: data.error || "Gagal memicu probe." };
+        return { ok: true, message: data.message || t("vmaf.probeTriggered") };
       }
+      return { ok: false, message: data.error || t("vmaf.probeFailed") };
     } catch (err: any) {
-      return { ok: false, message: err.message || "Gagal menghubungi server." };
+      return { ok: false, message: err?.message || t("vmaf.probeFailed") };
     } finally {
       isTriggeringProbe.value = false;
     }
@@ -237,40 +280,7 @@ export const useTelemetryStore = defineStore("telemetry", () => {
       const res = await apiFetch("/api/stats");
       if (res.ok) {
         const data = await res.json();
-        if (data.queue) queueStatus.value = data.queue;
-        if (data.savings) savingsSummary.value = data.savings;
-        if (data.hardware) {
-          hwStats.value = {
-            ...hwStats.value,
-            ...data.hardware,
-          };
-
-          // Append to history buffers with genuine telemetry
-          const cpuVal = typeof data.hardware.cpuPercent === "number" && !isNaN(data.hardware.cpuPercent) ? data.hardware.cpuPercent : 0;
-          const gpuVal = typeof data.hardware.gpuUtil === "number" && !isNaN(data.hardware.gpuUtil) ? data.hardware.gpuUtil : 0;
-          const vramMb = typeof data.hardware.vramUsedMb === "number" && !isNaN(data.hardware.vramUsedMb) ? data.hardware.vramUsedMb : 0;
-          const vramGb = Number((vramMb / 1024).toFixed(2));
-          const netIn = typeof data.hardware.network?.totalIngestMbps === "number" && !isNaN(data.hardware.network.totalIngestMbps) ? data.hardware.network.totalIngestMbps : 0;
-
-          if (historyCpu.value.length === 0) {
-            historyCpu.value = Array(30).fill(Number(cpuVal.toFixed(1)));
-            historyGpu.value = Array(30).fill(Number(gpuVal.toFixed(1)));
-            historyVram.value = Array(30).fill(vramGb);
-            historyNet.value = Array(30).fill(Number(netIn.toFixed(2)));
-          } else {
-            historyCpu.value.push(Number(cpuVal.toFixed(1)));
-            if (historyCpu.value.length > 30) historyCpu.value.shift();
-
-            historyGpu.value.push(Number(gpuVal.toFixed(1)));
-            if (historyGpu.value.length > 30) historyGpu.value.shift();
-
-            historyVram.value.push(vramGb);
-            if (historyVram.value.length > 30) historyVram.value.shift();
-
-            historyNet.value.push(Number(netIn.toFixed(2)));
-            if (historyNet.value.length > 30) historyNet.value.shift();
-          }
-        }
+        applyLiveHwStats(data);
       }
     } catch {
       // Ignore poll errors
@@ -290,6 +300,7 @@ export const useTelemetryStore = defineStore("telemetry", () => {
     historyVram,
     historyNet,
     addProbeStep,
+    applyLiveHwStats,
     fetchVmafProbes,
     triggerManualProbe,
     fetchStats,

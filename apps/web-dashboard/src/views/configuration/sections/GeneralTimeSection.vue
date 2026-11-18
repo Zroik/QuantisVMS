@@ -28,7 +28,7 @@
             <option value="Asia/Jakarta">Asia/Jakarta (WIB, UTC+7)</option>
             <option value="Asia/Makassar">Asia/Makassar (WITA, UTC+8)</option>
             <option value="Asia/Jayapura">Asia/Jayapura (WIT, UTC+9)</option>
-            <option value="UTC">UTC (Coordinated Universal Time)</option>
+            <option value="UTC">{{ i18n.t("cfg.general.tzUtc") }}</option>
             <option value="Asia/Singapore">Asia/Singapore (UTC+8)</option>
             <option value="Europe/London">Europe/London</option>
             <option value="America/New_York">America/New_York</option>

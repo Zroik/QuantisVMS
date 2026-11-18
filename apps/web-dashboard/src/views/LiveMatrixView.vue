@@ -31,7 +31,7 @@
             :aria-pressed="gridCols === cols"
             class="mono"
           >
-            {{ t('matrix.colCount', { count: cols }) }}
+            {{ cols === 1 ? t('matrix.colSingle') : t('matrix.colPlural', { count: cols }) }}
           </button>
         </div>
       </div>
@@ -394,10 +394,17 @@ onUnmounted(() => {
   display: flex;
   align-items: baseline;
   gap: 8px;
-  min-height: 36px;
+  min-height: 40px;
   overflow: hidden;
   text-align: left;
   flex: 1;
+}
+
+@media (pointer: coarse) {
+  .cam-select-btn,
+  .ptz-pill-btn {
+    min-height: 44px;
+  }
 }
 
 .cam-name {

@@ -99,8 +99,8 @@
         <div class="q-field">
           <label for="stream-transport">{{ i18n.t("cfg.streaming.defaultTransport") }}</label>
           <select id="stream-transport" v-model="draft.camera_streaming.defaultTransport" class="q-select">
-            <option value="tcp">TCP (Interleaved RTSP)</option>
-            <option value="udp">UDP (Low-Latency LAN)</option>
+            <option value="tcp">{{ i18n.t("cfg.streaming.transportTcp") }}</option>
+            <option value="udp">{{ i18n.t("cfg.streaming.transportUdp") }}</option>
           </select>
         </div>
 

@@ -65,10 +65,10 @@
               <label for="cam-encoder">{{ i18n.t("cfg.cameras.encoderOverrideLabel") }}</label>
               <select id="cam-encoder" v-model="form.preferred_encoder" class="q-select">
                 <option value="">{{ i18n.t("cfg.cameras.followGlobal") }}</option>
-                <option value="av1_nvenc">AV1 NVENC (GPU)</option>
-                <option value="hevc_nvenc">HEVC NVENC (GPU)</option>
-                <option value="libx265">x265 HEVC (CPU)</option>
-                <option value="libsvtav1">SVT-AV1 (CPU)</option>
+                <option value="av1_nvenc">{{ i18n.t("cfg.compression.encAv1Nvenc") }}</option>
+                <option value="hevc_nvenc">{{ i18n.t("cfg.compression.encHevcNvenc") }}</option>
+                <option value="libx265">{{ i18n.t("cfg.compression.encX265") }}</option>
+                <option value="libsvtav1">{{ i18n.t("cfg.compression.encSvtAv1") }}</option>
               </select>
             </div>
           </div>
