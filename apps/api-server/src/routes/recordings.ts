@@ -9,6 +9,8 @@ import { authenticateToken, authenticateMediaToken, requireRole } from "../auth/
 import { issueRecordingTicket } from "../auth/media-ticket.js";
 import { getTranscodeQueue } from "../transcode/queue-singleton.js";
 import { enqueueRecording } from "../transcode/enqueue.js";
+import { getRegisteredSafeStorageDirs } from "../config/storage-dirs.js";
+import { systemConfigStore } from "../config/store.js";
 
 export const recordingsRouter = Router();
 
@@ -25,10 +27,22 @@ const DATA_DIR_LEXICAL = path.resolve(process.env.DATA_DIR || "data");
 
 let resolvedAllowedDirsPromise: Promise<string[]> | null = null;
 
+systemConfigStore.subscribe((_cfg, updatedSections) => {
+  if (updatedSections.includes("storage")) {
+    clearPathSafetyCache();
+  }
+});
+
 async function getAllowedStorageDirsAsync(): Promise<string[]> {
   if (!resolvedAllowedDirsPromise) {
+    const candidates = [
+      RAW_DIR_LEXICAL,
+      COMPRESSED_DIR_LEXICAL,
+      DATA_DIR_LEXICAL,
+      ...getRegisteredSafeStorageDirs(),
+    ];
     resolvedAllowedDirsPromise = Promise.all(
-      [RAW_DIR_LEXICAL, COMPRESSED_DIR_LEXICAL, DATA_DIR_LEXICAL].map(async (dir) => {
+      candidates.map(async (dir) => {
         try {
           return await fsp.realpath(dir);
         } catch {
@@ -38,7 +52,15 @@ async function getAllowedStorageDirsAsync(): Promise<string[]> {
     );
   }
   const realDirs = await resolvedAllowedDirsPromise;
-  return Array.from(new Set([...realDirs, RAW_DIR_LEXICAL, COMPRESSED_DIR_LEXICAL, DATA_DIR_LEXICAL]));
+  return Array.from(
+    new Set([
+      ...realDirs,
+      RAW_DIR_LEXICAL,
+      COMPRESSED_DIR_LEXICAL,
+      DATA_DIR_LEXICAL,
+      ...getRegisteredSafeStorageDirs(),
+    ])
+  );
 }
 
 interface PathCacheEntry {

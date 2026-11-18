@@ -1,13 +1,13 @@
 import { createRouter, createWebHistory, type RouteRecordRaw } from "vue-router";
 import AppLayout from "../components/AppLayout.vue";
-// Views are lazy-loaded so a first visit to /login does not download the whole
-// dashboard bundle (configuration, timeline, hardware, hls.js).
+import { apiClient } from "../services/apiClient.js";
+import { useAuthStore } from "../stores/auth.js";
+
 const LoginView = () => import("../views/LoginView.vue");
 const LiveMatrixView = () => import("../views/LiveMatrixView.vue");
 const TimelineView = () => import("../views/TimelineView.vue");
 const HardwareMonitorView = () => import("../views/HardwareMonitorView.vue");
-const ConfigurationView = () => import("../views/ConfigurationView.vue");
-import { useAuthStore } from "../stores/auth.js";
+const ConfigurationShell = () => import("../views/configuration/ConfigurationShell.vue");
 
 export const routes: RouteRecordRaw[] = [
   {
@@ -59,7 +59,8 @@ export const routes: RouteRecordRaw[] = [
       {
         path: "configuration",
         name: "configuration",
-        component: ConfigurationView,
+        component: ConfigurationShell,
+        meta: { requiresAuth: true, requiresAdmin: true },
       },
       {
         path: "settings",
@@ -78,6 +79,12 @@ export const router = createRouter({
   routes,
 });
 
+apiClient.setOnSessionExpired(() => {
+  if (router.currentRoute.value.name !== "login") {
+    void router.replace({ name: "login" });
+  }
+});
+
 router.beforeEach(async (to, _from, next) => {
   const authStore = useAuthStore();
   if (!authStore.token) {
@@ -94,6 +101,9 @@ router.beforeEach(async (to, _from, next) => {
         authStore.clearAuth();
         return next({ name: "login" });
       }
+    }
+    if (to.meta.requiresAdmin && !authStore.isAdmin) {
+      return next({ name: "live" });
     }
     return next();
   }

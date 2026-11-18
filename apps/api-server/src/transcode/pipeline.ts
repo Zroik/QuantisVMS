@@ -334,7 +334,9 @@ export async function processRecordingTranscode(
     throw new Error("PROBE_SAMPLE_SEC cannot exceed ACTIVITY_WINDOW_SEC");
   }
 
-  const jobTmpDir = path.join(tmpDir, `rec_${recordingId}`);
+  let effectiveTmpDir = tmpDir;
+  let effectiveCompressedDir = compressedDir;
+  let jobTmpDir = path.join(effectiveTmpDir, `rec_${recordingId}`);
   let partialFinalPath: string | null = null;
 
   try {
@@ -365,23 +367,45 @@ export async function processRecordingTranscode(
 
     try {
       const [cfgRows] = await pool.query<any[]>(
-        "SELECT config_value FROM system_config WHERE config_key = 'compression' LIMIT 1"
+        "SELECT config_key, config_value FROM system_config WHERE config_key IN ('compression', 'storage')"
       );
-      if (cfgRows.length > 0 && cfgRows[0].config_value) {
+      for (const cfgRow of cfgRows) {
+        if (!cfgRow.config_value) continue;
         const val =
-          typeof cfgRows[0].config_value === "string"
-            ? JSON.parse(cfgRows[0].config_value)
-            : cfgRows[0].config_value;
-        if (val?.preferredEncoder) configuredEncoder = String(val.preferredEncoder);
-        if (val?.encoderPreset) configuredPreset = String(val.encoderPreset);
-        if (val?.targetVmafMean != null && Number(val.targetVmafMean) > 0) {
-          sysTargetVmafMean = Number(val.targetVmafMean);
-        }
-        if (val?.targetVmafP25 != null && Number(val.targetVmafP25) > 0) {
-          sysTargetVmafP25 = Number(val.targetVmafP25);
-        }
-        if (val?.pixelFormat === "nv12" || val?.pixelFormat === "yuv420p") {
-          finalPixelFormat = "nv12";
+          typeof cfgRow.config_value === "string"
+            ? JSON.parse(cfgRow.config_value)
+            : cfgRow.config_value;
+        if (cfgRow.config_key === "compression") {
+          if (val?.preferredEncoder) configuredEncoder = String(val.preferredEncoder);
+          if (val?.encoderPreset) configuredPreset = String(val.encoderPreset);
+          if (val?.targetVmafMean != null && Number(val.targetVmafMean) > 0) {
+            sysTargetVmafMean = Number(val.targetVmafMean);
+          }
+          if (val?.targetVmafP25 != null && Number(val.targetVmafP25) > 0) {
+            sysTargetVmafP25 = Number(val.targetVmafP25);
+          }
+          if (val?.pixelFormat === "nv12" || val?.pixelFormat === "yuv420p") {
+            finalPixelFormat = "nv12";
+          } else if (val?.pixelFormat === "p010le") {
+            finalPixelFormat = "p010le";
+          }
+        } else if (cfgRow.config_key === "storage") {
+          const { resolveContainedSubdir } = await import("../config/storage-dirs.js");
+          if (!options.compressedDir && val?.compressedDir) {
+            const sub = await resolveContainedSubdir(String(val.compressedDir), undefined, {
+              createIfMissing: true,
+            }).catch(() => null);
+            if (sub) effectiveCompressedDir = sub.canonicalPath;
+          }
+          if (!options.tmpDir && val?.tmpDir) {
+            const sub = await resolveContainedSubdir(String(val.tmpDir), undefined, {
+              createIfMissing: true,
+            }).catch(() => null);
+            if (sub) {
+              effectiveTmpDir = sub.canonicalPath;
+              jobTmpDir = path.join(effectiveTmpDir, `rec_${recordingId}`);
+            }
+          }
         }
       }
     } catch {
@@ -727,7 +751,7 @@ export async function processRecordingTranscode(
       .join("\n");
     await fsp.writeFile(concatListPath, concatLines, "utf-8");
 
-    const camOutDir = path.join(compressedDir, `cam${cameraId}`);
+    const camOutDir = path.join(effectiveCompressedDir, `cam${cameraId}`);
     await fsp.mkdir(camOutDir, { recursive: true });
 
     const rawBasename = path.basename(rawPath);

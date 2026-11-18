@@ -7,7 +7,7 @@ vi.mock("./views/LoginView.vue", () => ({ default: { name: "LoginView" } }));
 vi.mock("./views/LiveMatrixView.vue", () => ({ default: { name: "LiveMatrixView" } }));
 vi.mock("./views/TimelineView.vue", () => ({ default: { name: "TimelineView" } }));
 vi.mock("./views/HardwareMonitorView.vue", () => ({ default: { name: "HardwareMonitorView" } }));
-vi.mock("./views/ConfigurationView.vue", () => ({ default: { name: "ConfigurationView" } }));
+vi.mock("./views/configuration/ConfigurationShell.vue", () => ({ default: { name: "ConfigurationShell" } }));
 
 const { routes } = await import("./router/index.js");
 
@@ -16,11 +16,12 @@ const children = layoutRoute?.children ?? [];
 const child = (path: string) => children.find((route) => route.path === path);
 
 describe("Dashboard routing (clean restructure)", () => {
-  it("registers the renamed primary views", () => {
+  it("registers the renamed primary views and enforces requiresAdmin on configuration", () => {
     expect(child("live")?.name).toBe("live");
     expect(child("playback")?.name).toBe("playback");
     expect(child("monitor")?.name).toBe("monitor");
     expect(child("configuration")?.name).toBe("configuration");
+    expect(child("configuration")?.meta?.requiresAdmin).toBe(true);
   });
 
   it("redirects every legacy path to its new location", () => {

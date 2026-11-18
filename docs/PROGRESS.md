@@ -302,6 +302,12 @@ A comprehensive audit was executed across the entire Quantis codebase, including
 - `uv run --python 3.12 --with pytest,ruff,cryptography,redis pytest services/media-engine/rtsp-proxy/test_digest_auth.py -q`: `7 passed in 0.20s`.
 - `uv run --python 3.12 --with ruff ruff check services/media-engine/rtsp-proxy`: `All checks passed!`.
 
+### Gate G-P3 — Configuration Overhaul: `SystemConfigStore`, `StorageDirectoryManager`, Honest Controls & Modular `ConfigurationShell`
+- `pnpm --filter @vms/api-server typecheck && pnpm --filter @vms/api-server exec vitest run src/config/config.test.ts src/routes/recordings.test.ts src/audit-remediation.test.ts`: `tsc --noEmit` clean; `Test Files 3 passed (3), Tests 18 passed (18)` (covering admin-only `GET /api/config`, viewer-safe `GET /api/config/ui-public`, `.strict()` + post-merge `.superRefine()` invariants, `/data` `realpath` traversal/symlink rejection, RFC 4330 SNTP packet parsing, and `10/min` DNS-pinned `test-camera-ping` SSRF guard).
+- `pnpm --filter @vms/web-dashboard typecheck && pnpm --filter @vms/web-dashboard test`: `vue-tsc --noEmit` clean; `Test Files 9 passed (9), Tests 39 passed (39)`.
+- `pnpm --filter @vms/web-dashboard build`: `vite v8.3.5 built in 1.26s` (`ConfigurationShell` modularized from 2,989-LOC monolith into 6 domain sections + 3 accessible modals).
+
+
 
 
 

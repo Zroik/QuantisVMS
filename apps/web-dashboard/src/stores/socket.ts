@@ -126,7 +126,11 @@ export const useSocketStore = defineStore("socket", () => {
       if (refreshed && authStore.token) {
         socket.value?.connect();
       } else {
+        authStore.clearAuth();
         disconnect();
+        if (typeof window !== "undefined" && window.location.pathname !== "/login") {
+          window.location.replace("/login");
+        }
       }
     });
 

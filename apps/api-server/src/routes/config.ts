@@ -1,613 +1,431 @@
 import { Router, type Request, type Response } from "express";
+import net from "node:net";
 import { z } from "zod";
-import { getDbPool } from "../db/connection.js";
-import { getRedisClient } from "../redis/client.js";
 import { authenticateToken, requireRole } from "../auth/middleware.js";
-import { setSecurityTokenLifetimes } from "../auth/service.js";
-import { isBlockedOutboundHost } from "../security/outbound.js";
+import { assertSafeOutboundUrl, type DnsResolver } from "../security/outbound-guard.js";
+import {
+  DEFAULT_CONFIG,
+  FactoryResetPayloadSchema,
+  PutConfigSectionsSchema,
+} from "../config/schemas.js";
+import { ConfigValidationError, systemConfigStore } from "../config/store.js";
+import {
+  StorageContainmentError,
+  getStorageBreakdown,
+  listStorageSubdirectories,
+  resolveContainedSubdir,
+} from "../config/storage-dirs.js";
+import { probeSntpOffset } from "../config/ntp-probe.js";
 
 export const configRouter = Router();
 
 configRouter.use(authenticateToken);
 
-const DEFAULT_CONFIG = {
-  general: {
-    instanceName: "Quantis Forensic Node 01",
-    location: "Main Facility - Server Rack A",
-    timezone: "Asia/Jakarta",
-    ntpServer: "id.pool.ntp.org",
-    language: "id",
-    theme: "dark",
-  },
-  camera_streaming: {
-    defaultTransport: "tcp",
-    stunServer: "stun:stun.l.google.com:19302",
-    internalRtspPort: 8554,
-    whepPort: 8889,
-    hlsPort: 8888,
-  },
-  ai_engine: {
-    model: "yolov8n",
-    engineVersion: "YOLOv8n (PyTorch FP32)",
-    inferenceFps: 10,
-    confidenceThreshold: 0.35,
-    weights: {
-      person: 3,
-      vehicle: 2,
-      pet: 1,
-      other: 1,
-    },
-  },
-  recording: {
-    segmentDurationMin: 60, // default 1 jam
-    durationPreset: "60", // "10", "30", "60", "120", or "custom"
-    clockAligned: true,
-    autoConsolidateHourly: true,
-    snapshotFormat: "jpeg",
-    snapshotQuality: 90,
-  },
-  compression: {
-    preferredEncoder: "av1_nvenc",
-    encoderPreset: "p5",
-    targetVmafMean: 85.0,
-    targetVmafP25: 81.0,
-    vmafBackend: "cuda",
-    compressionDelayHours: 24,
-  },
-  storage: {
-    rawDir: "/data/raw",
-    compressedDir: "/data/compressed",
-    snapshotsDir: "/data/snapshots",
-    tmpDir: "/data/tmp",
-    highWatermarkPct: 85,
-    criticalWatermarkPct: 95,
-    retentionGraceHours: 24,
-  },
-  network: {
-    httpPort: 8080,
-    apiPort: 3000,
-    rtspPort: 8554,
-    whepPort: 8889,
-    hlsPort: 8888,
-    rtspConnectTimeoutMs: 5000,
-    rtspReadTimeoutMs: 10000,
-    allowedCors: ["http://localhost:8080", "http://127.0.0.1:8080"],
-  },
-  performance: {
-    transcodeWorkers: 1,
-    gpuVramCapMb: 6144,
-    schedulerTickSec: 5,
-  },
-  security: {
-    jwtAccessExpiryMin: 15,
-    jwtRefreshExpiryDays: 7,
-    encryptionAlgo: "AES-256-GCM",
-    auditTrailEnabled: true,
-  },
-};
-
-// Forensic audit log store for config actions ([PH6-02] in-memory + persistent MySQL)
-interface ConfigAuditLog {
-  id: number;
-  timestamp: string;
-  user: string;
-  action: string;
-  target: string;
-  ip: string;
-  status: string;
+let outboundDnsResolverOverride: DnsResolver | undefined;
+export function setConfigOutboundDnsResolver(resolver?: DnsResolver): void {
+  outboundDnsResolverOverride = resolver;
 }
 
-let nextAuditId = 1;
-const forensicAuditLogs: ConfigAuditLog[] = [];
+const pingRateWindowMs = 60_000;
+const pingMaxPerMinute = 10;
+const pingCounters = new Map<string, { count: number; resetAt: number }>();
 
-let auditTableEnsured = false;
-async function ensureAuditTable(): Promise<void> {
-  if (auditTableEnsured) return;
-  try {
-    const pool = getDbPool();
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS system_audit_logs (
-        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-        timestamp DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
-        user VARCHAR(100) NOT NULL,
-        action VARCHAR(100) NOT NULL,
-        target VARCHAR(255) NOT NULL,
-        ip VARCHAR(45) NOT NULL,
-        status VARCHAR(20) NOT NULL,
-        INDEX idx_audit_timestamp (timestamp)
-      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-    `);
-    auditTableEnsured = true;
-  } catch (err: any) {
-    console.warn(`[AuditLog] Failed to ensure system_audit_logs table: ${err.message}`);
-  }
+export function resetPingRateLimiter(): void {
+  pingCounters.clear();
 }
 
-async function recordAuditLog(log: Omit<ConfigAuditLog, "id">): Promise<void> {
-  forensicAuditLogs.unshift({
-    id: nextAuditId++,
-    ...log,
-  });
-  if (forensicAuditLogs.length > 50) {
-    forensicAuditLogs.length = 50;
-  }
-
-  try {
-    await ensureAuditTable();
-    const pool = getDbPool();
-    await pool.query(
-      `INSERT INTO system_audit_logs (user, action, target, ip, status) VALUES (?, ?, ?, ?, ?)`,
-      [log.user, log.action, log.target, log.ip, log.status]
-    );
-  } catch (err: any) {
-    console.warn(`[AuditLog] Failed to insert audit log to DB: ${err.message}`);
-  }
-}
-
-// Zod validation schemas for all system config sections
-const GeneralConfigSchema = z.object({
-  instanceName: z.string().min(1).max(100).optional(),
-  location: z.string().max(200).optional(),
-  timezone: z.string().min(1).max(50).optional(),
-  ntpServer: z.string().min(1).max(100).optional(),
-  language: z.enum(["id", "en"]).optional(),
-  theme: z.enum(["dark", "light", "system"]).optional(),
-}).passthrough();
-
-const CameraStreamingConfigSchema = z.object({
-  defaultTransport: z.enum(["tcp", "udp"]).optional(),
-  stunServer: z.string().max(200).optional(),
-  internalRtspPort: z.number().int().positive().max(65535).optional(),
-  whepPort: z.number().int().positive().max(65535).optional(),
-  hlsPort: z.number().int().positive().max(65535).optional(),
-}).passthrough();
-
-const AiEngineConfigSchema = z.object({
-  model: z.string().min(1).max(50).optional(),
-  engineVersion: z.string().max(100).optional(),
-  inferenceFps: z.number().int().min(1).max(60).optional(),
-  confidenceThreshold: z.number().min(0.01).max(1.0).optional(),
-  weights: z.object({
-    person: z.number().min(0).max(10).optional(),
-    vehicle: z.number().min(0).max(10).optional(),
-    pet: z.number().min(0).max(10).optional(),
-    other: z.number().min(0).max(10).optional(),
-  }).passthrough().optional(),
-}).passthrough();
-
-const RecordingConfigSchema = z.object({
-  segmentDurationMin: z.number().int().positive().max(1440).optional(),
-  durationPreset: z.union([z.string(), z.number()]).transform(String).optional(),
-  clockAligned: z.boolean().optional(),
-  autoConsolidateHourly: z.boolean().optional(),
-  snapshotFormat: z.enum(["jpeg", "png", "webp"]).optional(),
-  snapshotQuality: z.number().int().min(10).max(100).optional(),
-  snapshotOverlay: z.boolean().optional(),
-}).passthrough();
-
-const CompressionConfigSchema = z.object({
-  preferredEncoder: z.enum(["hevc_nvenc", "av1_nvenc", "libx265", "libsvtav1"]).optional(),
-  encoderPreset: z.string().max(30).optional(),
-  targetVmafMean: z.number().min(50).max(100).optional(),
-  targetVmafP25: z.number().min(40).max(100).optional(),
-  vmafBackend: z.string().max(30).optional(),
-  compressionDelayHours: z.number().min(0).max(720).optional(),
-  pixelFormat: z.string().max(50).optional(),
-}).passthrough();
-
-const StorageConfigSchema = z.object({
-  rawDir: z.string().min(1).max(255).optional(),
-  compressedDir: z.string().min(1).max(255).optional(),
-  snapshotsDir: z.string().min(1).max(255).optional(),
-  tmpDir: z.string().min(1).max(255).optional(),
-  highWatermarkPct: z.number().min(10).max(99).optional(),
-  criticalWatermarkPct: z.number().min(10).max(99).optional(),
-  retentionGraceHours: z.number().min(0).max(720).optional(),
-}).passthrough();
-
-const NetworkConfigSchema = z.object({
-  httpPort: z.number().int().positive().max(65535).optional(),
-  apiPort: z.number().int().positive().max(65535).optional(),
-  rtspPort: z.number().int().positive().max(65535).optional(),
-  whepPort: z.number().int().positive().max(65535).optional(),
-  hlsPort: z.number().int().positive().max(65535).optional(),
-  rtspConnectTimeoutMs: z.number().int().positive().optional(),
-  rtspReadTimeoutMs: z.number().int().positive().optional(),
-  allowedCors: z.array(z.string()).optional(),
-}).passthrough();
-
-const PerformanceConfigSchema = z.object({
-  transcodeWorkers: z.number().int().min(1).max(16).optional(),
-  gpuVramCapMb: z.number().int().min(1024).max(65536).optional(),
-  schedulerTickSec: z.number().int().min(1).max(60).optional(),
-}).passthrough();
-
-const SecurityConfigSchema = z.object({
-  jwtAccessExpiryMin: z.number().int().min(5).max(1440).optional(),
-  jwtRefreshExpiryDays: z.number().int().min(1).max(365).optional(),
-  encryptionAlgo: z.string().max(50).optional(),
-  auditTrailEnabled: z.boolean().optional(),
-}).passthrough();
-
-const sectionValidators: Record<string, z.ZodSchema> = {
-  general: GeneralConfigSchema,
-  camera_streaming: CameraStreamingConfigSchema,
-  ai_engine: AiEngineConfigSchema,
-  recording: RecordingConfigSchema,
-  compression: CompressionConfigSchema,
-  storage: StorageConfigSchema,
-  network: NetworkConfigSchema,
-  performance: PerformanceConfigSchema,
-  security: SecurityConfigSchema,
-};
-
-// GET /api/config
-configRouter.get("/", async (_req: Request, res: Response) => {
-  try {
-    const pool = getDbPool();
-    const [rows] = await pool.query<any[]>("SELECT config_key, config_value FROM system_config");
-    
-    const configMap: Record<string, any> = { ...DEFAULT_CONFIG };
-    for (const row of rows) {
-      if (row.config_key && row.config_value) {
-        try {
-          const parsed = typeof row.config_value === "string" ? JSON.parse(row.config_value) : row.config_value;
-          configMap[row.config_key] = { ...(configMap[row.config_key] || {}), ...parsed };
-        } catch {
-          // ignore corrupted value
-        }
-      }
+function checkPingRateLimit(clientKey: string): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  if (pingCounters.size > 512) {
+    for (const [k, v] of pingCounters) {
+      if (now >= v.resetAt) pingCounters.delete(k);
     }
+  }
+  const existing = pingCounters.get(clientKey);
+  if (!existing || now >= existing.resetAt) {
+    pingCounters.set(clientKey, { count: 1, resetAt: now + pingRateWindowMs });
+    return { allowed: true, retryAfterSec: 0 };
+  }
+  if (existing.count >= pingMaxPerMinute) {
+    return {
+      allowed: false,
+      retryAfterSec: Math.max(1, Math.ceil((existing.resetAt - now) / 1000)),
+    };
+  }
+  existing.count += 1;
+  return { allowed: true, retryAfterSec: 0 };
+}
 
+function getActor(req: Request): { username: string; ip: string } {
+  return {
+    username: req.user?.username || "admin",
+    ip: String(req.ip || req.socket?.remoteAddress || "127.0.0.1"),
+  };
+}
+
+// GET /api/config/ui-public — Sanitized display preferences for all authenticated roles (viewer & admin)
+configRouter.get("/ui-public", async (_req: Request, res: Response): Promise<void> => {
+  try {
+    const uiPublic = await systemConfigStore.getPublicUiConfig();
+    res.json({ success: true, uiPublic });
+  } catch {
     res.json({
       success: true,
-      config: configMap,
+      uiPublic: {
+        timezone: DEFAULT_CONFIG.general.timezone,
+        language: DEFAULT_CONFIG.general.language,
+        theme: DEFAULT_CONFIG.general.theme,
+        instanceName: DEFAULT_CONFIG.general.instanceName,
+        stunServer: DEFAULT_CONFIG.camera_streaming.stunServer,
+        snapshotFormat: DEFAULT_CONFIG.recording.snapshotFormat,
+        snapshotQuality: DEFAULT_CONFIG.recording.snapshotQuality,
+        snapshotOverlay: DEFAULT_CONFIG.recording.snapshotOverlay,
+        highWatermarkPct: DEFAULT_CONFIG.storage.highWatermarkPct,
+        criticalWatermarkPct: DEFAULT_CONFIG.storage.criticalWatermarkPct,
+      },
     });
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message, config: DEFAULT_CONFIG });
   }
 });
 
-// PUT /api/config
-configRouter.put("/", requireRole("admin"), async (req: Request, res: Response) => {
+// GET /api/config — Admin-only full configuration
+configRouter.get("/", requireRole("admin"), async (_req: Request, res: Response): Promise<void> => {
   try {
-    const pool = getDbPool();
-    const updates = req.body;
+    const config = await systemConfigStore.getFullConfig();
+    res.json({ success: true, config });
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      error: "Failed to load system configuration",
+      config: DEFAULT_CONFIG,
+    });
+  }
+});
 
-    if (!updates || typeof updates !== "object") {
-      res.status(400).json({ success: false, error: "Invalid configuration payload" });
-      return;
-    }
+// PUT /api/config — Strict schema validation, transactional deep-merge, audit trail & pub/sub
+configRouter.put("/", requireRole("admin"), async (req: Request, res: Response): Promise<void> => {
+  if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+    res.status(400).json({ success: false, error: "Invalid configuration payload" });
+    return;
+  }
 
-    const keys = Object.keys(updates);
-    if (keys.length === 0) {
-      res.status(400).json({ success: false, error: "Configuration payload cannot be empty" });
-      return;
-    }
+  if (Object.keys(req.body).length === 0) {
+    res.status(400).json({ success: false, error: "Configuration payload cannot be empty" });
+    return;
+  }
 
-    // Handle Factory Reset ONLY if explicitly requested with { reset: true }
-    if (updates.reset === true) {
-      await ensureAuditTable();
-      const user = (req as any).user?.username || "admin";
-      const ip = String(req.ip || req.socket.remoteAddress || "127.0.0.1");
-      const nowIso = new Date().toISOString();
+  const actor = getActor(req);
 
-      const conn = await pool.getConnection();
-      try {
-        await conn.beginTransaction();
-        await conn.query("DELETE FROM system_config");
-        await conn.query(
-          `INSERT INTO system_audit_logs (user, action, target, ip, status) VALUES (?, ?, ?, ?, ?)`,
-          [user, "CONFIG_FACTORY_RESET", "Semua konfigurasi dikembalikan ke pengaturan pabrik", ip, "SUCCESS"]
-        );
-        await conn.commit();
-      } catch (txErr) {
-        await conn.rollback();
-        throw txErr;
-      } finally {
-        conn.release();
-      }
-
-      forensicAuditLogs.unshift({
-        id: nextAuditId++,
-        timestamp: nowIso,
-        user,
-        action: "CONFIG_FACTORY_RESET",
-        target: "Semua konfigurasi dikembalikan ke pengaturan pabrik",
-        ip,
-        status: "SUCCESS",
+  if ("reset" in req.body) {
+    const resetParse = FactoryResetPayloadSchema.safeParse(req.body);
+    if (!resetParse.success) {
+      res.status(400).json({
+        success: false,
+        error: "Validation failed",
+        details: resetParse.error.issues,
       });
-      if (forensicAuditLogs.length > 50) forensicAuditLogs.length = 50;
-
-      setSecurityTokenLifetimes(null);
-
-      try {
-        const redis = getRedisClient();
-        await redis.publish("system:config_changed", JSON.stringify({ reset: true, config: DEFAULT_CONFIG }));
-      } catch (redisErr: any) {
-        console.warn("[Config] Redis publish failed on factory reset:", redisErr?.message);
-      }
-
+      return;
+    }
+    try {
+      const config = await systemConfigStore.resetToFactory(actor);
       res.json({
         success: true,
-        message: "Konfigurasi sistem berhasil di-reset ke pengaturan pabrik.",
-        config: DEFAULT_CONFIG,
+        message: "System configuration restored to factory defaults.",
+        config,
       });
-      return;
+    } catch {
+      res.status(500).json({ success: false, error: "Failed to reset system configuration" });
     }
-
-    const validSections = [
-      "general",
-      "camera_streaming",
-      "ai_engine",
-      "recording",
-      "compression",
-      "storage",
-      "network",
-      "performance",
-      "security",
-    ];
-
-    const validatedUpdates: Record<string, any> = {};
-    const updatedSectionNames: string[] = [];
-
-    for (const section of validSections) {
-      if (updates[section] && typeof updates[section] === "object") {
-        const validator = sectionValidators[section];
-        if (validator) {
-          const parseResult = validator.safeParse(updates[section]);
-          if (!parseResult.success) {
-            const firstErr = parseResult.error.issues[0];
-            res.status(400).json({
-              success: false,
-              error: `Validasi gagal pada [${section}.${firstErr.path.join(".")}]: ${firstErr.message}`,
-            });
-            return;
-          }
-          validatedUpdates[section] = parseResult.data;
-        } else {
-          validatedUpdates[section] = updates[section];
-        }
-        updatedSectionNames.push(section);
-      }
-    }
-
-    const user = (req as any).user?.username || "admin";
-    const ip = String(req.ip || req.socket.remoteAddress || "127.0.0.1");
-    const nowIso = new Date().toISOString();
-
-    if (updatedSectionNames.length > 0) {
-      await ensureAuditTable();
-      const conn = await pool.getConnection();
-      try {
-        await conn.beginTransaction();
-        for (const section of updatedSectionNames) {
-          const valJson = JSON.stringify(validatedUpdates[section]);
-          await conn.query(
-            `INSERT INTO system_config (config_key, config_value) VALUES (?, ?)
-             ON DUPLICATE KEY UPDATE config_value = VALUES(config_value), updated_at = NOW(3)`,
-            [section, valJson]
-          );
-        }
-        await conn.query(
-          `INSERT INTO system_audit_logs (user, action, target, ip, status) VALUES (?, ?, ?, ?, ?)`,
-          [user, "CONFIG_UPDATE", `Bagian diperbarui: ${updatedSectionNames.join(", ")}`, ip, "SUCCESS"]
-        );
-        await conn.commit();
-      } catch (txErr) {
-        await conn.rollback();
-        throw txErr;
-      } finally {
-        conn.release();
-      }
-
-      forensicAuditLogs.unshift({
-        id: nextAuditId++,
-        timestamp: nowIso,
-        user,
-        action: "CONFIG_UPDATE",
-        target: `Bagian diperbarui: ${updatedSectionNames.join(", ")}`,
-        ip,
-        status: "SUCCESS",
-      });
-      if (forensicAuditLogs.length > 50) forensicAuditLogs.length = 50;
-
-      if (validatedUpdates.security) {
-        setSecurityTokenLifetimes({
-          jwtAccessExpiryMin: validatedUpdates.security.jwtAccessExpiryMin,
-          jwtRefreshExpiryDays: validatedUpdates.security.jwtRefreshExpiryDays,
-        });
-      }
-    }
-
-    // Publish to redis so services can react dynamically
-    try {
-      const redis = getRedisClient();
-      await redis.publish("system:config_changed", JSON.stringify(validatedUpdates));
-    } catch (redisErr: any) {
-      console.warn("[Config] Redis publish failed on config update:", redisErr?.message);
-    }
-
-    // Return merged config
-    const [rows] = await pool.query<any[]>("SELECT config_key, config_value FROM system_config");
-    const configMap: Record<string, any> = { ...DEFAULT_CONFIG };
-    for (const row of rows) {
-      if (row.config_key && row.config_value) {
-        try {
-          const parsed = typeof row.config_value === "string" ? JSON.parse(row.config_value) : row.config_value;
-          configMap[row.config_key] = { ...(configMap[row.config_key] || {}), ...parsed };
-        } catch {}
-      }
-    }
-
-    res.json({
-      success: true,
-      message: "Konfigurasi sistem berhasil disimpan.",
-      config: configMap,
-    });
-  } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    return;
   }
-});
 
-// GET /api/config/audit-logs & /api/config/audit ([PH6-02 / SEC-04] requireRole("admin") + MySQL persistence)
-async function handleGetAuditLogs(_req: Request, res: Response): Promise<void> {
+  const sectionParse = PutConfigSectionsSchema.safeParse(req.body);
+  if (!sectionParse.success) {
+    const first = sectionParse.error.issues[0];
+    const pathLabel = first?.path?.length ? first.path.join(".") : "payload";
+    res.status(400).json({
+      success: false,
+      error: `Validation failed at [${pathLabel}]: ${first?.message || "Unknown or invalid field"}`,
+      details: sectionParse.error.issues,
+    });
+    return;
+  }
+
   try {
-    const pool = getDbPool();
-    await ensureAuditTable();
-    const [rows] = await pool.query<any[]>(
-      `SELECT id, DATE_FORMAT(timestamp, '%Y-%m-%dT%H:%i:%s.000Z') AS timestamp, user, action, target, ip, status
-       FROM system_audit_logs
-       ORDER BY id DESC
-       LIMIT 50`
+    const { config, updatedSections } = await systemConfigStore.updateSections(
+      sectionParse.data,
+      actor
     );
     res.json({
       success: true,
-      source: "db",
-      degraded: false,
-      logs: Array.isArray(rows) ? rows : [],
+      message: "System configuration saved.",
+      updatedSections,
+      config,
     });
-    return;
-  } catch (err: any) {
-    console.warn(`[AuditLog] Database audit log query failed; returning degraded memory fallback: ${err.message}`);
-    res.json({
-      success: true,
-      source: "memory",
-      degraded: true,
-      warning: "Database audit log unavailable",
-      logs: forensicAuditLogs,
-    });
+  } catch (err) {
+    if (err instanceof ConfigValidationError) {
+      res.status(400).json({
+        success: false,
+        error: err.message,
+        details: err.details,
+      });
+      return;
+    }
+    res.status(500).json({ success: false, error: "Failed to save system configuration" });
   }
+});
+
+async function handleGetAuditLogs(_req: Request, res: Response): Promise<void> {
+  const result = await systemConfigStore.getAuditLogs(50);
+  res.json({
+    success: true,
+    source: result.source,
+    degraded: result.degraded,
+    ...(result.degraded ? { warning: "Database audit log unavailable" } : {}),
+    logs: result.logs,
+  });
 }
 
 configRouter.get("/audit-logs", requireRole("admin"), handleGetAuditLogs);
 configRouter.get("/audit", requireRole("admin"), handleGetAuditLogs);
 
-// POST /api/config/sync-ntp
-configRouter.post("/sync-ntp", requireRole("admin"), async (req: Request, res: Response) => {
-  const { server = "id.pool.ntp.org" } = req.body;
-  const startTime = Date.now();
+// GET /api/config/storage/browse — Canonical /data subfolder listing & cached disk breakdown
+configRouter.get(
+  "/storage/browse",
+  requireRole("admin"),
+  async (_req: Request, res: Response): Promise<void> => {
+    try {
+      const storageCfg = await systemConfigStore.getSection("storage");
+      const roles = {
+        rawDir: storageCfg.rawDir,
+        compressedDir: storageCfg.compressedDir,
+        tmpDir: storageCfg.tmpDir,
+      };
+      const [directories, breakdown] = await Promise.all([
+        listStorageSubdirectories(roles),
+        getStorageBreakdown(roles),
+      ]);
+      res.json({
+        success: true,
+        rootPath: "/data",
+        hostMountHint: process.env.VMS_DATA_MOUNT || "./data:/data",
+        directories,
+        breakdown,
+      });
+    } catch {
+      res.status(500).json({ success: false, error: "Failed to inspect storage root" });
+    }
+  }
+);
 
-  if (isBlockedOutboundHost(String(server))) {
-    res.status(400).json({ success: false, error: "NTP server target is not allowed" });
+const validateStorageSchema = z
+  .object({
+    path: z.string().min(1).max(255),
+    createIfMissing: z.boolean().optional().default(false),
+  })
+  .strict();
+
+// POST /api/config/storage/validate — Verify /data containment & optional subfolder creation
+configRouter.post(
+  "/storage/validate",
+  requireRole("admin"),
+  async (req: Request, res: Response): Promise<void> => {
+    const parsed = validateStorageSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        error: "Validation failed",
+        details: parsed.error.issues,
+      });
+      return;
+    }
+
+    try {
+      const resolved = await resolveContainedSubdir(parsed.data.path, undefined, {
+        createIfMissing: parsed.data.createIfMissing,
+      });
+      res.json({
+        success: true,
+        valid: true,
+        posixPath: resolved.posixPath,
+        relativeName: resolved.relativeName,
+      });
+    } catch (err) {
+      if (err instanceof StorageContainmentError) {
+        res.status(400).json({
+          success: false,
+          valid: false,
+          error: err.message,
+        });
+        return;
+      }
+      res.status(400).json({
+        success: false,
+        valid: false,
+        error: "Storage directory is not accessible or writable",
+      });
+    }
+  }
+);
+
+const testNtpSchema = z
+  .object({
+    server: z.string().min(1).max(100).optional().default("id.pool.ntp.org"),
+  })
+  .strict();
+
+async function handleTestNtp(req: Request, res: Response): Promise<void> {
+  const parsed = testNtpSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    res.status(400).json({
+      success: false,
+      error: "Invalid NTP server parameter",
+      details: parsed.error.issues,
+    });
+    return;
+  }
+
+  const server = parsed.data.server.trim();
+  try {
+    await assertSafeOutboundUrl(`http://${server}`, {
+      allowedProtocols: ["http:"],
+      resolver: outboundDnsResolverOverride,
+    });
+  } catch (guardErr: any) {
+    res.status(400).json({
+      success: false,
+      reachable: false,
+      server,
+      error: `Blocked NTP server target: ${guardErr.message}`,
+    });
     return;
   }
 
   try {
-    const dgram = await import("node:dgram");
-    const socket = dgram.createSocket("udp4");
-    const packet = Buffer.alloc(48);
-    // LI = 0, VN = 3, Mode = 3 (client) -> 0x1B
-    packet[0] = 0x1b;
-
-    await new Promise<{ latencyMs: number }>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        try { socket.close(); } catch {}
-        reject(new Error("SNTP query timeout (3000ms)"));
-      }, 3000);
-
-      socket.on("message", () => {
-        clearTimeout(timer);
-        try { socket.close(); } catch {}
-        resolve({ latencyMs: Date.now() - startTime });
-      });
-
-      socket.on("error", (err) => {
-        clearTimeout(timer);
-        try { socket.close(); } catch {}
-        reject(err);
-      });
-
-      socket.send(packet, 0, packet.length, 123, server, (err) => {
-        if (err) {
-          clearTimeout(timer);
-          try { socket.close(); } catch {}
-          reject(err);
-        }
-      });
+    const probe = await probeSntpOffset(server, {
+      timeoutMs: 3500,
+      resolver: outboundDnsResolverOverride,
     });
-
-    const latency = Date.now() - startTime;
     res.json({
       success: true,
-      server,
-      latencyMs: latency,
-      message: `NTP tersinkronisasi ke ${server} (SNTP respons diterima, latensi ${latency} ms)`,
+      ...probe,
+      server: probe.host,
+      latencyMs: probe.rttMs,
     });
   } catch (err: any) {
     res.status(502).json({
       success: false,
+      reachable: false,
       server,
-      error: `Gagal menyinkronkan ke server NTP ${server}: ${err.message}`,
+      error: `SNTP probe to ${server} failed: ${err?.message || "Unreachable"}`,
     });
   }
-});
+}
 
-// POST /api/config/test-camera-ping
-configRouter.post("/test-camera-ping", requireRole("admin"), async (req: Request, res: Response) => {
-  const { host, port = 554 } = req.body;
-  if (!host || typeof host !== "string" || host.trim().length === 0) {
-    res.status(400).json({ success: false, error: "Host/IP kamera wajib diisi" });
-    return;
-  }
-  if (isBlockedOutboundHost(host)) {
-    res.status(400).json({ success: false, error: "Target host is not allowed" });
-    return;
-  }
-  const cleanPort = Number(port);
-  if (isNaN(cleanPort) || cleanPort < 1 || cleanPort > 65535) {
-    res.status(400).json({ success: false, error: "Port tidak valid (1-65535)" });
-    return;
-  }
+configRouter.post("/test-ntp", requireRole("admin"), handleTestNtp);
+configRouter.post("/sync-ntp", requireRole("admin"), handleTestNtp);
 
-  // Fast tcp connection probe
-  const net = await import("node:net");
-  const startTime = Date.now();
-  const socket = new net.Socket();
-  socket.setTimeout(2500);
+const testPingSchema = z
+  .object({
+    host: z.string().min(1).max(255),
+    port: z.coerce.number().int().min(1).max(65535).optional().default(554),
+  })
+  .strict();
 
-  let responded = false;
-  socket.connect(cleanPort, host.trim(), () => {
-    if (responded) return;
-    responded = true;
-    const latency = Date.now() - startTime;
-    socket.destroy();
-    res.json({
-      success: true,
-      host: host.trim(),
-      port: cleanPort,
-      reachable: true,
-      latencyMs: latency,
-      message: `Berhasil tersambung ke ${host.trim()}:${cleanPort} (${latency} ms)`,
+// POST /api/config/test-camera-ping — Rate-limited (10/min) + DNS-pinned SSRF guard
+configRouter.post(
+  "/test-camera-ping",
+  requireRole("admin"),
+  async (req: Request, res: Response): Promise<void> => {
+    const actor = getActor(req);
+    const rl = checkPingRateLimit(`${actor.ip}:${req.user?.userId || 0}`);
+    if (!rl.allowed) {
+      res.setHeader("Retry-After", String(rl.retryAfterSec));
+      res.status(429).json({
+        success: false,
+        error: "Too many host connectivity probes; please wait before retrying",
+      });
+      return;
+    }
+
+    const parsed = testPingSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        error: "Invalid host or port parameter",
+        details: parsed.error.issues,
+      });
+      return;
+    }
+
+    const cleanHost = parsed.data.host.trim();
+    const cleanPort = parsed.data.port;
+
+    let pinnedIp: string;
+    try {
+      const targetUrl = cleanHost.includes(":") && !cleanHost.startsWith("[")
+        ? `http://[${cleanHost}]:${cleanPort}`
+        : `http://${cleanHost}:${cleanPort}`;
+      const safe = await assertSafeOutboundUrl(targetUrl, {
+        allowedProtocols: ["http:"],
+        resolver: outboundDnsResolverOverride,
+      });
+      pinnedIp = safe.resolvedIps[0]!;
+    } catch (guardErr: any) {
+      res.status(400).json({
+        success: false,
+        error: `Outbound target rejected: ${guardErr.message}`,
+      });
+      return;
+    }
+
+    const startTime = Date.now();
+    const socket = new net.Socket();
+    socket.setTimeout(2500);
+
+    let responded = false;
+    socket.connect(cleanPort, pinnedIp, () => {
+      if (responded) return;
+      responded = true;
+      const latency = Date.now() - startTime;
+      socket.destroy();
+      res.json({
+        success: true,
+        host: cleanHost,
+        resolvedIp: pinnedIp,
+        port: cleanPort,
+        reachable: true,
+        latencyMs: latency,
+      });
     });
-  });
 
-  socket.on("error", (err) => {
-    if (responded) return;
-    responded = true;
-    socket.destroy();
-    res.json({
-      success: false,
-      host: host.trim(),
-      port: cleanPort,
-      reachable: false,
-      latencyMs: Date.now() - startTime,
-      message: `Gagal tersambung ke ${host.trim()}:${cleanPort}: ${err.message}`,
+    socket.on("error", (err) => {
+      if (responded) return;
+      responded = true;
+      socket.destroy();
+      res.json({
+        success: false,
+        host: cleanHost,
+        resolvedIp: pinnedIp,
+        port: cleanPort,
+        reachable: false,
+        latencyMs: Date.now() - startTime,
+        error: err.message,
+      });
     });
-  });
 
-  socket.on("timeout", () => {
-    if (responded) return;
-    responded = true;
-    socket.destroy();
-    res.json({
-      success: false,
-      host: host.trim(),
-      port: cleanPort,
-      reachable: false,
-      latencyMs: Date.now() - startTime,
-      message: `Batas waktu (timeout) terlampaui saat menghubungi ${host.trim()}:${cleanPort}`,
+    socket.on("timeout", () => {
+      if (responded) return;
+      responded = true;
+      socket.destroy();
+      res.json({
+        success: false,
+        host: cleanHost,
+        resolvedIp: pinnedIp,
+        port: cleanPort,
+        reachable: false,
+        latencyMs: Date.now() - startTime,
+        error: "Connection timed out",
+      });
     });
-  });
-});
-
+  }
+);

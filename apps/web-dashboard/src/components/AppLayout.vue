@@ -46,6 +46,7 @@
           </router-link>
 
           <router-link
+            v-if="authStore.isAdmin"
             :to="{ name: 'configuration' }"
             :title="i18n.t('nav.configuration')"
           >
@@ -116,6 +117,7 @@ import { useAuthStore } from "../stores/auth.js";
 import { useThemeStore } from "../stores/theme.js";
 import { useSocketStore } from "../stores/socket.js";
 import { useCamerasStore } from "../stores/cameras.js";
+import { useSystemConfig } from "../modules/config/useSystemConfig.js";
 import { useI18n, type SupportedLocale } from "../i18n/index.js";
 
 const router = useRouter();
@@ -123,6 +125,7 @@ const authStore = useAuthStore();
 const themeStore = useThemeStore();
 const socketStore = useSocketStore();
 const camerasStore = useCamerasStore();
+const { loadPublicUiConfig } = useSystemConfig();
 const i18n = useI18n();
 
 const activeCameraCount = computed(() => {
@@ -137,11 +140,12 @@ const toggleLang = () => {
 const handleLogout = async () => {
   await authStore.logout();
   socketStore.disconnect();
-  router.push({ name: "login" });
+  void router.replace({ name: "login" });
 };
 
 onMounted(() => {
   socketStore.connect();
+  void loadPublicUiConfig();
   camerasStore.fetchCameras().catch(() => {});
 });
 
@@ -415,7 +419,7 @@ onUnmounted(() => {
     max-width: calc(100vw - 24px);
     overflow: visible;
   }
-  .brand, .nav i, .tb.out span, .tb.id {
+  .brand, .nav i, .tb.out span {
     display: none;
   }
   .nav span {
