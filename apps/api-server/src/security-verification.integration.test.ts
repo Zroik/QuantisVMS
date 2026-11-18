@@ -655,4 +655,125 @@ describe("Phase 5 Mandatory Security Verification Suite (P5.1 & Spec §10)", () 
     ).rejects.toThrow();
     expect(getJwtSecret().length).toBeGreaterThanOrEqual(32);
   });
+
+  it("Domain 8: rotates admin password with audit log, applies live network.allowedCors, and preserves custom split-slice names", async () => {
+    const nextPass1 = "R0tatedSecVerify!PassOne9";
+    const nextPass2 = userPass;
+
+    // 1a. Reject extra unknown property on /api/auth/update-password
+    const badExtra = await rawHttpRequest(baseUrl, "POST", "/api/auth/update-password", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: { currentPassword: userPass, password: nextPass1, isAdmin: true },
+    });
+    expect(badExtra.status).toBe(400);
+
+    // 1b. Accept { currentPassword, newPassword } and issue fresh token + audit log
+    const rot1 = await rawHttpRequest(baseUrl, "POST", "/api/auth/update-password", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: { currentPassword: userPass, newPassword: nextPass1 },
+    });
+    expect(rot1.status).toBe(200);
+    expect(typeof rot1.json?.accessToken).toBe("string");
+    adminToken = rot1.json.accessToken;
+
+    // 1c. Accept { currentPassword, password } back to original password
+    const rot2 = await rawHttpRequest(baseUrl, "POST", "/api/auth/update-password", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: { currentPassword: nextPass1, password: nextPass2 },
+    });
+    expect(rot2.status).toBe(200);
+    adminToken = rot2.json.accessToken;
+
+    const auditRes = await rawHttpRequest(baseUrl, "GET", "/api/config/audit-logs", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    expect(auditRes.status).toBe(200);
+    expect(
+      (auditRes.json?.logs || []).some((entry: any) => entry.action === "AUTH_PASSWORD_CHANGED")
+    ).toBe(true);
+
+    // 2. Dynamic network.allowedCors enforcement
+    const customOrigin = "https://ops-console.lan.local:8443";
+    const preCors = await rawHttpRequest(baseUrl, "GET", "/healthz", {
+      headers: { Origin: customOrigin },
+    });
+    expect(preCors.headers["access-control-allow-origin"]).toBeUndefined();
+
+    const saveCors = await rawHttpRequest(baseUrl, "PUT", "/api/config", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: {
+        network: {
+          allowedCors: ["http://localhost:8080", "http://127.0.0.1:8080", customOrigin],
+        },
+      },
+    });
+    expect(saveCors.status).toBe(200);
+
+    const postCors = await rawHttpRequest(baseUrl, "GET", "/healthz", {
+      headers: { Origin: customOrigin },
+    });
+    expect(postCors.headers["access-control-allow-origin"]).toBe(customOrigin);
+
+    // Restore default allowedCors
+    await rawHttpRequest(baseUrl, "PUT", "/api/config", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: {
+        network: {
+          allowedCors: ["http://localhost:8080", "http://127.0.0.1:8080"],
+        },
+      },
+    });
+
+    // 3. Split camera custom child slice name preservation across parent updates
+    const createSplitRes = await rawHttpRequest(baseUrl, "POST", "/api/cameras", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: {
+        name: "Dual Gate Cam",
+        rtsp_url: "rtsp://192.168.55.20:554/stream1",
+        enabled: false,
+        split_count: 2,
+      },
+    });
+    expect(createSplitRes.status).toBe(201);
+    const parentCamId = Number(createSplitRes.json.id);
+
+    try {
+      const listRes = await rawHttpRequest(baseUrl, "GET", "/api/cameras", {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      const childSlice = (listRes.json as any[]).find(
+        (c) => Number(c.parent_camera_id) === parentCamId && Number(c.slice_index) === 1
+      );
+      expect(childSlice).toBeDefined();
+
+      const renameSlice = await rawHttpRequest(
+        baseUrl,
+        "PATCH",
+        `/api/cameras/${childSlice.id}`,
+        {
+          headers: { Authorization: `Bearer ${adminToken}` },
+          body: { name: "Parking Driveway Custom" },
+        }
+      );
+      expect(renameSlice.status).toBe(200);
+
+      // Update parent camera property without changing split_count
+      const patchParent = await rawHttpRequest(baseUrl, "PATCH", `/api/cameras/${parentCamId}`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+        body: { target_vmaf: 88 },
+      });
+      expect(patchParent.status).toBe(200);
+
+      const afterList = await rawHttpRequest(baseUrl, "GET", "/api/cameras", {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      const updatedChild = (afterList.json as any[]).find((c) => Number(c.id) === Number(childSlice.id));
+      expect(updatedChild?.name).toBe("Parking Driveway Custom");
+      expect(Number(updatedChild?.target_vmaf)).toBe(88);
+    } finally {
+      await rawHttpRequest(baseUrl, "DELETE", `/api/cameras/${parentCamId}?purgeMedia=true`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+    }
+  });
 });

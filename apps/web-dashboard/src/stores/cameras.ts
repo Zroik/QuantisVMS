@@ -1,6 +1,9 @@
 import { defineStore } from "pinia";
 import { ref } from "vue";
-import { apiFetch } from "../services/api.js";
+import { apiClient } from "../services/apiClient.js";
+import { onAuthCleared } from "./auth.js";
+
+const apiFetch = (input: RequestInfo | URL, init?: RequestInit) => apiClient.rawFetch(input, init);
 
 export interface Camera {
   id: number;
@@ -41,6 +44,13 @@ export const useCamerasStore = defineStore("cameras", () => {
   const activeCameraId = ref<number | null>(null);
   const isLoading = ref<boolean>(false);
   const error = ref<string | null>(null);
+
+  onAuthCleared(() => {
+    cameras.value = [];
+    activeCameraId.value = null;
+    isLoading.value = false;
+    error.value = null;
+  });
 
   const fetchCameras = async () => {
     isLoading.value = true;

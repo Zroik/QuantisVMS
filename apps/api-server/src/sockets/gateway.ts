@@ -1,6 +1,7 @@
 import { Server as SocketIOServer, Socket } from "socket.io";
 import type { Server as HttpServer } from "node:http";
 import { verifyAccessTokenWithClaims, type UserPayload } from "../auth/service.js";
+import { getAllowedOrigins } from "../auth/middleware.js";
 import { getUserSessionGen } from "../auth/media-ticket.js";
 import { getRedisClient, getRedisSubClient } from "../redis/client.js";
 import { resolveActiveClassIds } from "../yolo/classes.js";
@@ -28,10 +29,13 @@ export function getActiveSocketServer(): SocketIOServer | null {
 export function setupSocketGateway(httpServer: HttpServer): SocketIOServer {
   const io = new SocketIOServer(httpServer, {
     cors: {
-      origin: (process.env.WEB_ORIGIN || "http://localhost:8080")
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
+      origin(origin, callback) {
+        if (!origin || getAllowedOrigins().has(origin)) {
+          callback(null, true);
+          return;
+        }
+        callback(null, false);
+      },
       credentials: true,
     },
   });

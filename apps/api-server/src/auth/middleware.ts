@@ -29,12 +29,39 @@ export function resolveClientIp(req: Request): string {
   return ip;
 }
 
+let configuredCorsOrigins: string[] = [];
+
+export function setConfiguredAllowedOrigins(origins?: string[] | null): void {
+  if (!origins || !Array.isArray(origins)) {
+    configuredCorsOrigins = [];
+    return;
+  }
+  const sanitized: string[] = [];
+  for (const item of origins) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || trimmed === "*") continue;
+    try {
+      const parsed = new URL(trimmed);
+      if ((parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.origin === trimmed) {
+        sanitized.push(parsed.origin);
+      }
+    } catch {
+      // Ignore malformed origin strings
+    }
+  }
+  configuredCorsOrigins = sanitized;
+}
+
 export function getAllowedOrigins(): Set<string> {
   const raw = process.env.WEB_ORIGIN || "http://localhost:8080,http://127.0.0.1:8080";
   const set = new Set<string>();
   for (const part of raw.split(",")) {
     const trimmed = part.trim();
-    if (trimmed) set.add(trimmed);
+    if (trimmed && trimmed !== "*") set.add(trimmed);
+  }
+  for (const origin of configuredCorsOrigins) {
+    set.add(origin);
   }
   set.add("http://localhost:8080");
   set.add("http://127.0.0.1:8080");

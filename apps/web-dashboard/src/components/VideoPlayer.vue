@@ -399,7 +399,11 @@ const startWhep = async (path: string) => {
     const ticket = await ensureFreshTicket(gen, abort.signal);
     if (gen !== streamGen) return;
 
-    const configuredStun = configStore.config?.camera_streaming?.stunServer?.trim() || "";
+    const rawStun =
+      configStore.uiPublic?.stunServer !== undefined
+        ? configStore.uiPublic.stunServer
+        : (configStore.config?.camera_streaming?.stunServer ?? "");
+    const configuredStun = String(rawStun).trim();
     const iceServers: RTCIceServer[] = configuredStun ? [{ urls: configuredStun }] : [];
 
     pc = new RTCPeerConnection({ iceServers });

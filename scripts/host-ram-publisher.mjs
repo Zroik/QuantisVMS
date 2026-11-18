@@ -127,7 +127,7 @@ function runHostDiscovery() {
       sock.on("message", (msg, rinfo) => {
         try {
           const xml = msg.toString();
-          const xaddrMatch = xml.match(/<[^:]*:XAddrs>([^<]+)<\/[^:]*:XAddrs>/i);
+          const xaddrMatch = xml.match(/<(?:[A-Za-z0-9_-]+:)?XAddrs\b[^>]*>([^<]+)<\/(?:[A-Za-z0-9_-]+:)?XAddrs>/i);
           if (!xaddrMatch) return;
 
           let rawXAddr = xaddrMatch[1].trim().split(/\s+/)[0];
@@ -143,10 +143,10 @@ function runHostDiscovery() {
           const ip = parsedUrl.hostname || rinfo.address;
           const port = parsedUrl.port ? parseInt(parsedUrl.port, 10) : 80;
 
-          const addrMatch = xml.match(/<[^:]*:Address>([^<]+)<\/[^:]*:Address>/i);
+          const addrMatch = xml.match(/<(?:[A-Za-z0-9_-]+:)?Address\b[^>]*>([^<]+)<\/(?:[A-Za-z0-9_-]+:)?Address>/i);
           const id = addrMatch ? addrMatch[1].trim() : `onvif-${ip}-${port}`;
 
-          const scopesMatch = xml.match(/<[^:]*:Scopes>([^<]+)<\/[^:]*:Scopes>/i);
+          const scopesMatch = xml.match(/<(?:[A-Za-z0-9_-]+:)?Scopes\b[^>]*>([^<]+)<\/(?:[A-Za-z0-9_-]+:)?Scopes>/i);
           const scopes = scopesMatch ? scopesMatch[1].trim().split(/\s+/) : [];
 
           let name = "ONVIF Camera";

@@ -19,6 +19,7 @@ import {
   resolveClientIp,
 } from "./middleware.js";
 import { disconnectUserSockets } from "../sockets/gateway.js";
+import { systemConfigStore } from "../config/store.js";
 
 export const authRouter = Router();
 
@@ -31,10 +32,27 @@ const loginSchema = z
 
 const updatePasswordSchema = z
   .object({
-    password: z.string().min(8, "Password must be at least 8 characters").max(128),
-    currentPassword: z.string().min(1, "Current password is required"),
+    password: z.string().min(8, "Password must be at least 8 characters").max(128).optional(),
+    newPassword: z.string().min(8, "Password must be at least 8 characters").max(128).optional(),
+    currentPassword: z.string().min(1, "Current password is required").max(128),
   })
-  .strict();
+  .strict()
+  .superRefine((val, ctx) => {
+    const candidate = val.password ?? val.newPassword;
+    if (!candidate) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["password"],
+        message: "New password is required",
+      });
+    } else if (val.password && val.newPassword && val.password !== val.newPassword) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["newPassword"],
+        message: "Conflicting password fields provided",
+      });
+    }
+  });
 
 function isSecureCookieEnabled(): boolean {
   return process.env.NODE_ENV === "production" && process.env.COOKIE_SECURE !== "false";
@@ -244,7 +262,8 @@ authRouter.post(
       return;
     }
 
-    const { password: newPassword, currentPassword } = parseResult.data;
+    const newPassword = (parseResult.data.password ?? parseResult.data.newPassword)!;
+    const { currentPassword } = parseResult.data;
     const user = req.user!;
     const userId = user.userId;
     const pool = getDbPool();
@@ -289,6 +308,16 @@ authRouter.post(
 
     const rotated = await generateTokens(user);
     setRefreshCookie(res, rotated.refreshToken, rotated.refreshExpiresSec);
+
+    await systemConfigStore
+      .recordAuditLog({
+        user: user.username,
+        action: "AUTH_PASSWORD_CHANGED",
+        target: "Admin password updated and active sessions rotated",
+        ip: resolveClientIp(req),
+        status: "SUCCESS",
+      })
+      .catch(() => {});
 
     res.json({
       ok: true,

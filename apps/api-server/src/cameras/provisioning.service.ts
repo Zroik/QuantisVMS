@@ -155,11 +155,16 @@ function extractResolvedIdsFromJson(raw: any): number[] {
   return [...DEFAULT_ACTIVE_CLASS_IDS];
 }
 
+function hasDefaultSensorSuffix(name: string): boolean {
+  return /\s*\(Sensor\s+\d+[^)]*\)$/i.test(name);
+}
+
 async function syncCameraSlicesInTx(
   conn: PoolConnection,
   parentId: number,
   splitCount: number,
-  baseName?: string
+  baseName?: string,
+  previousSplitCount?: number
 ): Promise<{ upsertedChildIds: number[]; removedChildIds: number[] }> {
   const [parentRows] = await conn.query<any[]>(
     "SELECT * FROM cameras WHERE id = ? FOR UPDATE",
@@ -177,14 +182,18 @@ async function syncCameraSlicesInTx(
   }
 
   const count = Math.max(1, Math.min(4, Math.floor(splitCount)));
+  const prevCount = Math.max(1, Math.floor(previousSplitCount ?? Number(parent.split_count || 1)));
+  const splitLayoutChanged = prevCount !== count;
   const cleanName = stripSensorSuffix(baseName || parent.name);
   const upsertedChildIds: number[] = [];
   const removedChildIds: number[] = [];
 
   if (count <= 1) {
+    const nextParentName =
+      baseName !== undefined || splitLayoutChanged ? cleanName : String(parent.name);
     await conn.query(
       "UPDATE cameras SET split_count = 1, slice_index = 0, name = ? WHERE id = ?",
-      [cleanName, parentId]
+      [nextParentName, parentId]
     );
     const [children] = await conn.query<any[]>(
       "SELECT id FROM cameras WHERE parent_camera_id = ?",
@@ -200,9 +209,11 @@ async function syncCameraSlicesInTx(
   }
 
   const slice0Name = `${cleanName} (Sensor 1${count === 2 ? " - Top" : ""})`;
+  const nextSlice0Name =
+    baseName !== undefined || splitLayoutChanged ? slice0Name : String(parent.name);
   await conn.query(
     "UPDATE cameras SET split_count = ?, slice_index = 0, name = ? WHERE id = ?",
-    [count, slice0Name, parentId]
+    [count, nextSlice0Name, parentId]
   );
 
   const parentClassesStr =
@@ -218,15 +229,22 @@ async function syncCameraSlicesInTx(
 
   for (let i = 1; i < count; i++) {
     const sliceLabel = count === 2 && i === 1 ? "Sensor 2 - Bottom" : `Sensor ${i + 1}`;
-    const childName = `${cleanName} (${sliceLabel})`;
+    const defaultChildName = `${cleanName} (${sliceLabel})`;
 
     const [existingChild] = await conn.query<any[]>(
-      "SELECT id FROM cameras WHERE parent_camera_id = ? AND slice_index = ? FOR UPDATE",
+      "SELECT id, name FROM cameras WHERE parent_camera_id = ? AND slice_index = ? FOR UPDATE",
       [parentId, i]
     );
 
     if (existingChild.length > 0) {
       const childId = Number(existingChild[0].id);
+      const currentChildName = String(existingChild[0].name || defaultChildName);
+      // Preserve custom operator-assigned slice names unless split topology changed or slice still had auto-label during parent rename
+      const nextChildName = splitLayoutChanged
+        ? defaultChildName
+        : baseName !== undefined && hasDefaultSensorSuffix(currentChildName)
+          ? defaultChildName
+          : currentChildName;
       await conn.query(
         `UPDATE cameras SET
           name = ?, rtsp_url_enc = ?, rtsp_host = ?, enabled = ?, archived_at = ?,
@@ -235,7 +253,7 @@ async function syncCameraSlicesInTx(
           split_count = ?, slice_index = ?
          WHERE id = ?`,
         [
-          childName,
+          nextChildName,
           parent.rtsp_url_enc,
           parent.rtsp_host,
           parent.enabled,
@@ -263,7 +281,7 @@ async function syncCameraSlicesInTx(
           preferred_encoder, smart_ai_sampling, split_count, slice_index, parent_camera_id
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
-          childName,
+          defaultChildName,
           parent.rtsp_url_enc,
           parent.rtsp_host,
           parent.enabled,
@@ -559,10 +577,17 @@ export class CameraProvisioningService {
       }
 
       if (!existingRow.parent_camera_id) {
+        const previousSplit = Number(existingRow.split_count || 1);
         const targetSplit =
-          data.split_count !== undefined ? data.split_count : Number(existingRow.split_count || 1);
-        if (targetSplit > 1 || data.split_count !== undefined || Number(existingRow.split_count || 1) > 1) {
-          sliceChanges = await syncCameraSlicesInTx(conn, id, targetSplit, data.name);
+          data.split_count !== undefined ? data.split_count : previousSplit;
+        if (targetSplit > 1 || data.split_count !== undefined || previousSplit > 1) {
+          sliceChanges = await syncCameraSlicesInTx(
+            conn,
+            id,
+            targetSplit,
+            data.name,
+            previousSplit
+          );
         }
         if (invalidateStaticCq) {
           await conn.query(
@@ -938,10 +963,20 @@ export class CameraProvisioningService {
       }
     }
 
-    const storageRoots = [
+    const storageRootSet = new Set<string>([
       process.env.RAW_DIR || "data/raw",
       process.env.COMPRESSED_DIR || "data/compressed",
-    ];
+    ]);
+    try {
+      const { systemConfigStore } = await import("../config/store.js");
+      const { resolveContainedSubdir } = await import("../config/storage-dirs.js");
+      const storageCfg = await systemConfigStore.getSection("storage");
+      for (const configuredSubdir of [storageCfg.rawDir, storageCfg.compressedDir]) {
+        const sub = await resolveContainedSubdir(configuredSubdir).catch(() => null);
+        if (sub) storageRootSet.add(sub.canonicalPath);
+      }
+    } catch {}
+    const storageRoots = Array.from(storageRootSet);
     for (const baseRoot of storageRoots) {
       try {
         const realBase = await fsp.realpath(path.resolve(baseRoot));

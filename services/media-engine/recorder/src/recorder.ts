@@ -12,6 +12,7 @@ export interface RecorderOptions {
   segmentSec?: number;
   clockAligned?: boolean;
   rtspTransport?: "tcp" | "udp";
+  rtspTimeoutMs?: number;
 }
 
 function safePublish(redis: Redis | null | undefined, channel: string, payload: string): void {
@@ -85,6 +86,27 @@ export class RecorderService {
     }
   }
 
+  public setRtspTimeoutMs(timeoutMs: number): void {
+    const clamped = Math.max(2000, Math.min(60_000, Math.round(timeoutMs)));
+    this.options.rtspTimeoutMs = clamped;
+    for (const supervisor of this.supervisors.values()) {
+      supervisor.config.rtspTimeoutMs = clamped;
+    }
+  }
+
+  public async setRawDir(newRawDir: string): Promise<void> {
+    const resolvedNext = path.resolve(newRawDir);
+    const resolvedCurr = path.resolve(this.options.rawDir || process.env.RAW_DIR || "data/raw");
+    if (resolvedNext === resolvedCurr) return;
+    this.options.rawDir = resolvedNext;
+    const activeEntries = [...this.supervisors.entries()].map(
+      ([camId, sup]) => [camId, sup.config.rtspUrl] as const
+    );
+    for (const [camId, rtspUrl] of activeEntries) {
+      await this.registerCamera(camId, rtspUrl);
+    }
+  }
+
   public async registerCamera(cameraId: number, rtspUrl: string): Promise<FFmpegSupervisor> {
     return this.withCameraLock(cameraId, async () => {
       const existing = this.supervisors.get(cameraId);
@@ -103,6 +125,7 @@ export class RecorderService {
         segmentSec: this.options.segmentSec || Number(process.env.SEGMENT_SEC) || 3600,
         clockAligned: this.options.clockAligned,
         rtspTransport: this.options.rtspTransport || "tcp",
+        rtspTimeoutMs: this.options.rtspTimeoutMs,
         redis: this.options.redis,
         onNewSegment: async (filePath, startedAt) => {
           await this.handleNewSegment(cameraId, filePath, startedAt);

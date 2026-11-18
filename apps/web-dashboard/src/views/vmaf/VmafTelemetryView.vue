@@ -248,7 +248,11 @@ async function handleTriggerProbe() {
 }
 
 onMounted(async () => {
-  await Promise.all([camerasStore.fetchCameras(), configStore.fetchConfig().catch(() => {}), refreshData()]);
+  await Promise.all([
+    camerasStore.fetchCameras(),
+    authStore.isAdmin ? configStore.fetchConfig().catch(() => {}) : Promise.resolve(),
+    refreshData(),
+  ]);
 });
 </script>
 

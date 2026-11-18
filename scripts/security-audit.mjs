@@ -395,6 +395,23 @@ async function runAudit() {
       shell: false,
     });
 
+    if ((composeRun.error || composeRun.status !== 0) && process.platform === "win32") {
+      composeRun = spawnSync(
+        "wsl.exe",
+        ["docker", "compose", "config", "--format", "json"],
+        {
+          cwd: rootDir,
+          env: {
+            ...composeEnv,
+            WSLENV: "MYSQL_ROOT_PASSWORD:MYSQL_PASSWORD:REDIS_PASSWORD:JWT_SECRET:CREDENTIAL_KEY:MEDIAMTX_AUTH_SECRET",
+          },
+          encoding: "utf8",
+          shell: false,
+          timeout: 20_000,
+        }
+      );
+    }
+
     if (composeRun.error || composeRun.status !== 0) {
       const uvCmd = process.platform === "win32" ? "uv.exe" : "uv";
       composeRun = spawnSync(
@@ -535,7 +552,7 @@ async function runAudit() {
     );
 
     const uvCmd = process.platform === "win32" ? "uv.exe" : "uv";
-    const pipAudit = spawnSync(
+    const pipAuditAi = spawnSync(
       uvCmd,
       ["run", "--python", "3.12", "--directory", "services/ai-vision-worker", "--with", "pip-audit", "pip-audit"],
       {
@@ -545,25 +562,46 @@ async function runAudit() {
         timeout: 60_000,
       }
     );
-    const pipOut = `${pipAudit.stdout || ""}\n${pipAudit.stderr || ""}`;
+    const pipAuditProxy = spawnSync(
+      uvCmd,
+      [
+        "run",
+        "--python",
+        "3.12",
+        "--with",
+        "pip-audit",
+        "pip-audit",
+        "-r",
+        "services/media-engine/rtsp-proxy/requirements.txt",
+      ],
+      {
+        cwd: rootDir,
+        encoding: "utf8",
+        shell: false,
+        timeout: 60_000,
+      }
+    );
+    const pipOut = `${pipAuditAi.stdout || ""}\n${pipAuditAi.stderr || ""}\n${pipAuditProxy.stdout || ""}\n${pipAuditProxy.stderr || ""}`;
     const pipOffline = /ConnectionError|NameResolutionError|Temporary failure|Failed to download|offline/i.test(
       pipOut
     );
+    const pipOk = pipAuditAi.status === 0 && pipAuditProxy.status === 0;
 
-    if (pnpmAudit.status === 0 && pipAudit.status === 0) {
+    if (pnpmAudit.status === 0 && pipOk) {
       results["Sec.9"] = {
         status: "PASS",
-        evidence: "pnpm audit (--prod --audit-level=high) exited 0; uv pip-audit exited 0",
+        evidence:
+          "pnpm audit (--prod --audit-level=high) exited 0; uv pip-audit (ai-vision-worker + rtsp-proxy) exited 0",
       };
-    } else if ((pnpmAudit.status !== 0 && pnpmOffline) || (pipAudit.status !== 0 && pipOffline)) {
+    } else if ((pnpmAudit.status !== 0 && pnpmOffline) || (!pipOk && pipOffline)) {
       results["Sec.9"] = {
         status: "UNVERIFIED-HW",
-        evidence: `Advisory registry unreachable offline (pnpmExit=${pnpmAudit.status}, pipExit=${pipAudit.status})`,
+        evidence: `Advisory registry unreachable offline (pnpmExit=${pnpmAudit.status}, pipAiExit=${pipAuditAi.status}, pipProxyExit=${pipAuditProxy.status})`,
       };
     } else {
       results["Sec.9"] = {
         status: "FAIL",
-        evidence: `Dependency vulnerabilities detected (pnpmExit=${pnpmAudit.status}, pipExit=${pipAudit.status}): ${pnpmOut.slice(0, 240)} ${pipOut.slice(0, 240)}`.trim(),
+        evidence: `Dependency vulnerabilities detected (pnpmExit=${pnpmAudit.status}, pipAiExit=${pipAuditAi.status}, pipProxyExit=${pipAuditProxy.status}): ${pnpmOut.slice(0, 240)} ${pipOut.slice(0, 240)}`.trim(),
       };
     }
   } catch (err) {

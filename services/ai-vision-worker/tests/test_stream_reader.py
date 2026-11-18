@@ -114,3 +114,15 @@ def test_stream_reader_fps_sampling():
 
     # Frame at t=0.10 -> sampled
     assert reader.should_sample_frame(timestamp=0.10) is True
+
+
+def test_mask_rtsp_text_redacts_embedded_pyav_exceptions():
+    """Exception messages from PyAV/FFmpeg containing embedded RTSP URLs must redact credentials."""
+    raw_err = (
+        "[Errno 1094995529] Server returned 400 Bad Request: "
+        "'rtsp://internal_reader:73d3a325fa9d7b084e32b16b9aa2caa4@mediamtx:8554/cam139'"
+    )
+    redacted = stream_reader.mask_rtsp_text(raw_err)
+    assert "73d3a325fa9d7b084e32b16b9aa2caa4" not in redacted
+    assert "internal_reader" not in redacted
+    assert "rtsp://***:***@mediamtx:8554/cam139" in redacted

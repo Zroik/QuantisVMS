@@ -9,15 +9,20 @@ vi.mock("../stores/cameras.js", () => ({
 }));
 
 vi.mock("../stores/auth.js", () => ({
-  useAuthStore: () => ({ token: null }),
+  useAuthStore: () => ({ token: null, isAdmin: false }),
+  onAuthCleared: () => () => {},
 }));
 
 vi.mock("../stores/config.js", () => ({
   useConfigStore: () => ({ config: null, fetchConfig }),
 }));
 
-vi.mock("../services/api.js", () => ({
-  apiFetch: vi.fn().mockResolvedValue({ ok: false, json: async () => ({}) }),
+const rawFetchMock = vi.fn().mockResolvedValue({ ok: false, json: async () => ({}) });
+vi.mock("../services/apiClient.js", () => ({
+  apiClient: {
+    rawFetch: rawFetchMock,
+    request: vi.fn().mockResolvedValue({}),
+  },
 }));
 
 const TimelineView = (await import("./TimelineView.vue")).default;
@@ -67,8 +72,7 @@ describe("Playback zero-camera state", () => {
 
     expect(fetchCameras).toHaveBeenCalled();
     // The selector falls back to id 0, so no /api/recordings request is issued.
-    const { apiFetch } = await import("../services/api.js");
-    expect(vi.mocked(apiFetch)).not.toHaveBeenCalled();
+    expect(rawFetchMock).not.toHaveBeenCalled();
 
     wrapper.unmount();
   });

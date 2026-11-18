@@ -1,8 +1,10 @@
 import { defineStore } from "pinia";
 import { ref } from "vue";
-import { useAuthStore } from "./auth.js";
-import { apiFetch } from "../services/api.js";
+import { useAuthStore, onAuthCleared } from "./auth.js";
+import { apiClient } from "../services/apiClient.js";
 import { t } from "../i18n/index.js";
+
+const apiFetch = (input: RequestInfo | URL, init?: RequestInit) => apiClient.rawFetch(input, init);
 
 export interface ProbeStep {
   recording_id: number;
@@ -169,6 +171,18 @@ export const useTelemetryStore = defineStore("telemetry", () => {
   const historicalProbes = ref<HistoricalProbeLog[]>([]);
   const curvePoints = ref<VmafCurvePoint[]>([]);
   const isTriggeringProbe = ref<boolean>(false);
+
+  onAuthCleared(() => {
+    probeSteps.value = [];
+    historicalProbes.value = [];
+    curvePoints.value = [];
+    historyCpu.value = [];
+    historyGpu.value = [];
+    historyVram.value = [];
+    historyNet.value = [];
+    queueStatus.value = { queued: 0, probing: 0, encoding: 0, verifying: 0 };
+    savingsSummary.value = { totalRawBytes: 0, totalCompressedBytes: 0, savingsPct: 0 };
+  });
 
   const addProbeStep = (step: ProbeStep) => {
     probeSteps.value.unshift({

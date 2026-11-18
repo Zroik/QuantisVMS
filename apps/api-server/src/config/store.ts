@@ -3,6 +3,7 @@ import type { Redis } from "ioredis";
 import { getDbPool } from "../db/connection.js";
 import { getRedisClient } from "../redis/client.js";
 import { setSecurityTokenLifetimes } from "../auth/service.js";
+import { setConfiguredAllowedOrigins } from "../auth/middleware.js";
 import {
   CONFIG_SECTION_KEYS,
   FULL_SECTION_VALIDATORS,
@@ -410,6 +411,16 @@ export class SystemConfigStore {
     return this.hydrateFromRaw(raw);
   }
 
+  async syncRuntimeSettings(): Promise<FullSystemConfig> {
+    const full = await this.getFullConfig();
+    setSecurityTokenLifetimes({
+      jwtAccessExpiryMin: full.security.jwtAccessExpiryMin,
+      jwtRefreshExpiryDays: full.security.jwtRefreshExpiryDays,
+    });
+    setConfiguredAllowedOrigins(full.network.allowedCors);
+    return full;
+  }
+
   async getSection<K extends SystemConfigSectionKey>(key: K): Promise<FullSystemConfig[K]> {
     const full = await this.getFullConfig();
     return full[key];
@@ -509,6 +520,7 @@ export class SystemConfigStore {
       jwtAccessExpiryMin: mergedConfig.security.jwtAccessExpiryMin,
       jwtRefreshExpiryDays: mergedConfig.security.jwtRefreshExpiryDays,
     });
+    setConfiguredAllowedOrigins(mergedConfig.network.allowedCors);
 
     const changedPayload: Record<string, unknown> = {
       updatedSections: touchedKeys,
@@ -532,6 +544,7 @@ export class SystemConfigStore {
   async resetToFactory(actor: AuditActor): Promise<FullSystemConfig> {
     await this.persistence.transactionalReset(actor);
     setSecurityTokenLifetimes(null);
+    setConfiguredAllowedOrigins(null);
     invalidateStorageBreakdownCache();
     const defaults = cloneDefaultConfig();
 

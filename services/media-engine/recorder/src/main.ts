@@ -1,8 +1,47 @@
 import mysql from "mysql2/promise";
 import { Redis } from "ioredis";
+import fsp from "node:fs/promises";
 import path from "node:path";
 import dotenv from "dotenv";
 import { RecorderService } from "./recorder.js";
+
+export async function resolveContainedRawDir(
+  configuredPath: string,
+  storageRootInput?: string
+): Promise<string | null> {
+  if (!configuredPath || typeof configuredPath !== "string" || configuredPath.includes("\0")) {
+    return null;
+  }
+  const storageRoot = path.resolve(
+    storageRootInput ||
+      process.env.DATA_DIR ||
+      (process.env.RAW_DIR ? path.dirname(process.env.RAW_DIR) : "/data")
+  );
+  const normalized = configuredPath.trim().replace(/\\/g, "/");
+  let rel = normalized;
+  if (rel.startsWith("/data/")) rel = rel.slice(6);
+  else if (rel.startsWith("data/")) rel = rel.slice(5);
+  else if (rel.startsWith("/")) rel = rel.slice(1);
+  rel = rel.replace(/\/+$/g, "");
+  if (!rel || !/^[A-Za-z0-9_-]{1,64}$/.test(rel)) {
+    return null;
+  }
+
+  await fsp.mkdir(storageRoot, { recursive: true });
+  const realRoot = await fsp.realpath(storageRoot);
+  const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
+  const candidate = path.resolve(realRoot, rel);
+  await fsp.mkdir(candidate, { recursive: true });
+  const lstat = await fsp.lstat(candidate);
+  if (lstat.isSymbolicLink() || !lstat.isDirectory()) {
+    return null;
+  }
+  const realSub = await fsp.realpath(candidate);
+  if (!realSub.startsWith(rootPrefix)) {
+    return null;
+  }
+  return realSub;
+}
 
 dotenv.config({ path: path.resolve(process.cwd(), ".env"), quiet: true });
 dotenv.config({ path: path.resolve(process.cwd(), "../../.env"), quiet: true });
@@ -66,14 +105,15 @@ async function startRecorder() {
   });
   subRedis.on("error", (err) => console.error("[Recorder] Redis subscriber error:", err.message));
 
-  const rawDir = process.env.RAW_DIR || "data/raw";
+  let rawDir = process.env.RAW_DIR || "data/raw";
   let segmentSec = Number(process.env.SEGMENT_SEC) || 3600;
   let clockAligned: boolean | undefined;
   let rtspTransport: "tcp" | "udp" = "tcp";
+  let rtspTimeoutMs: number | undefined;
 
   try {
     const [cfgRows] = await pool.query<any[]>(
-      "SELECT config_key, config_value FROM system_config WHERE config_key IN ('recording', 'camera_streaming')"
+      "SELECT config_key, config_value FROM system_config WHERE config_key IN ('recording', 'camera_streaming', 'storage', 'network')"
     );
     for (const row of cfgRows) {
       if (!row.config_value) continue;
@@ -91,6 +131,14 @@ async function startRecorder() {
         (val?.defaultTransport === "udp" || val?.defaultTransport === "tcp")
       ) {
         rtspTransport = val.defaultTransport;
+      } else if (row.config_key === "storage" && typeof val?.rawDir === "string") {
+        const contained = await resolveContainedRawDir(val.rawDir).catch(() => null);
+        if (contained) rawDir = contained;
+      } else if (row.config_key === "network" && val?.rtspReadTimeoutMs != null) {
+        const parsedMs = Number(val.rtspReadTimeoutMs);
+        if (Number.isFinite(parsedMs) && parsedMs >= 2000 && parsedMs <= 60_000) {
+          rtspTimeoutMs = Math.round(parsedMs);
+        }
       }
     }
   } catch {
@@ -104,6 +152,7 @@ async function startRecorder() {
     segmentSec,
     clockAligned,
     rtspTransport,
+    rtspTimeoutMs,
   });
 
   await recorder.start();
@@ -179,6 +228,19 @@ async function startRecorder() {
         if (nextTransport === "tcp" || nextTransport === "udp") {
           recorder.setRtspTransport(nextTransport);
         }
+        if (cfg?.network?.rtspReadTimeoutMs != null) {
+          const parsedMs = Number(cfg.network.rtspReadTimeoutMs);
+          if (Number.isFinite(parsedMs) && parsedMs >= 2000 && parsedMs <= 60_000) {
+            recorder.setRtspTimeoutMs(parsedMs);
+          }
+        }
+        if (typeof cfg?.storage?.rawDir === "string") {
+          const contained = await resolveContainedRawDir(cfg.storage.rawDir).catch(() => null);
+          if (contained) {
+            await recorder.setRawDir(contained);
+            console.log(`[Recorder] Dynamic update: raw recording directory set to ${contained}`);
+          }
+        }
       } catch (err: any) {
         console.error("[Recorder] Error handling system:config_changed event:", err.message);
       }
@@ -210,7 +272,12 @@ async function startRecorder() {
   console.log("[Recorder] Service is active and monitoring streams.");
 }
 
-startRecorder().catch((err) => {
-  console.error("[Recorder] Fatal error during startup:", err);
-  process.exit(1);
-});
+if (
+  process.argv[1] &&
+  (process.argv[1].endsWith("main.ts") || process.argv[1].endsWith("main.js"))
+) {
+  startRecorder().catch((err) => {
+    console.error("[Recorder] Fatal error during startup:", err);
+    process.exit(1);
+  });
+}

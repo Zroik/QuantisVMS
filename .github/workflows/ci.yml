@@ -104,10 +104,10 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-      - name: Install FFmpeg & Configure Redis Auth
+      - name: Install FFmpeg, MySQL Client & Configure Redis Auth
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg redis-tools
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg redis-tools default-mysql-client
           redis-cli -h 127.0.0.1 -p 6379 CONFIG SET requirepass ci-redis-password
           mysql -h 127.0.0.1 -P 3306 -uroot -pci-root-password -e "GRANT ALL PRIVILEGES ON *.* TO 'vms_user'@'%' WITH GRANT OPTION; FLUSH PRIVILEGES;"
       - run: pnpm install --frozen-lockfile

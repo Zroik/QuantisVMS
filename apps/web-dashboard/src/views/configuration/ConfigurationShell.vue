@@ -100,8 +100,8 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from "vue";
-import { onBeforeRouteLeave } from "vue-router";
+import { onMounted, onUnmounted, ref, watch } from "vue";
+import { onBeforeRouteLeave, useRoute } from "vue-router";
 import ConfirmDialog from "../../components/ui/ConfirmDialog.vue";
 import { useI18n } from "../../i18n/index.js";
 import {
@@ -134,7 +134,30 @@ const {
   revert,
 } = useSystemConfig();
 
+const VALID_TABS: readonly TabId[] = [
+  "general",
+  "cameras",
+  "recording",
+  "ai_compression",
+  "storage",
+  "security",
+];
+
+const route = useRoute();
 const activeTab = ref<TabId>("general");
+
+function applyRouteTab(tabParam: unknown): void {
+  const candidate = String(tabParam || "").trim() as TabId;
+  if (VALID_TABS.includes(candidate)) {
+    activeTab.value = candidate;
+  }
+}
+
+applyRouteTab(route?.query?.tab);
+watch(
+  () => route?.query?.tab,
+  (nextTab) => applyRouteTab(nextTab)
+);
 const bannerMsg = ref("");
 const isCameraModalOpen = ref(false);
 const editingCamera = ref<any | null>(null);
@@ -211,6 +234,10 @@ function handleGlobalKeydown(e: KeyboardEvent): void {
   }
   if (isDiscoveryOpen.value) {
     isDiscoveryOpen.value = false;
+    return;
+  }
+  if ((camerasSectionRef.value as any)?.isModalOpen?.()) {
+    (camerasSectionRef.value as any).closeModal();
     return;
   }
   if (storageSectionRef.value?.isModalOpen?.()) {

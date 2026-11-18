@@ -249,7 +249,14 @@ async function runPing(): Promise<void> {
   }
 }
 
-defineExpose({ reload: loadCameras });
+defineExpose({
+  reload: loadCameras,
+  isModalOpen: () => Boolean(archiveTarget.value || purgeTarget.value),
+  closeModal: () => {
+    archiveTarget.value = null;
+    purgeTarget.value = null;
+  },
+});
 onMounted(() => void loadCameras());
 </script>
 

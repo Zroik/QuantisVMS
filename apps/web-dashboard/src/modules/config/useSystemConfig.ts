@@ -1,5 +1,6 @@
 import { computed, ref } from "vue";
 import { apiClient } from "../../services/apiClient.js";
+import { onAuthCleared } from "../../stores/auth.js";
 import { coercePresetForEncoder, type EncoderId } from "./encoderPresets.js";
 
 export interface SystemConfig {
@@ -261,6 +262,15 @@ const isLoaded = ref(false);
 const isLoading = ref(false);
 const isSaving = ref(false);
 const lastError = ref<string | null>(null);
+
+onAuthCleared(() => {
+  savedState.value = createDefaultSystemConfig();
+  draftState.value = createDefaultSystemConfig();
+  isLoaded.value = false;
+  isLoading.value = false;
+  isSaving.value = false;
+  lastError.value = null;
+});
 
 function syncUiPublicFromConfig(cfg: SystemConfig): void {
   uiPublicState.value = {

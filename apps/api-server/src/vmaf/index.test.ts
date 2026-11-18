@@ -126,8 +126,8 @@ describe("VMAF Command Arguments (Spec §2 E7)", () => {
       height: 2160,
     });
     const cpuFilter = cpu4k[cpu4k.indexOf("-filter_complex") + 1]!;
-    expect(cpuFilter).toContain("[0:v]scale=1920:1080:flags=bicubic[dist]");
-    expect(cpuFilter).toContain("[1:v]scale=1920:1080:flags=bicubic[ref]");
+    expect(cpuFilter).toContain("[0:v]format=yuv420p,scale=1920:1080:flags=bicubic[dist]");
+    expect(cpuFilter).toContain("[1:v]format=yuv420p,scale=1920:1080:flags=bicubic[ref]");
   });
 });
 

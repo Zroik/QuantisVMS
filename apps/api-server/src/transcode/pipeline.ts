@@ -3,7 +3,8 @@ import path from "node:path";
 import type { Pool } from "mysql2/promise";
 import type { Redis } from "ioredis";
 import { searchCq, type VmafScore } from "../cq-search/index.js";
-import { runVmafWithFallback, defaultProcessExecutor } from "../vmaf/index.js";
+import { runVmafWithFallback, defaultProcessExecutor } from "../vmaf/runner.js";
+import { normalizeLegacyPixelFormat } from "../config/schemas.js";
 import { selectProbeWindow, type ActivityWindow } from "./window-selection.js";
 import { transitionRecordingStatus } from "../db/transitions.js";
 
@@ -338,6 +339,37 @@ export async function processRecordingTranscode(
   let effectiveCompressedDir = compressedDir;
   let jobTmpDir = path.join(effectiveTmpDir, `rec_${recordingId}`);
   let partialFinalPath: string | null = null;
+  let cameraId = 0;
+
+  const emitProgress = async (
+    phase: string,
+    percent: number,
+    extra: Record<string, unknown> = {}
+  ): Promise<void> => {
+    const done = phase === "COMPLETED" || phase === "SKIPPED" || phase === "FAILED";
+    const payload = {
+      recording_id: recordingId,
+      camera_id: cameraId,
+      stage: phase,
+      phase,
+      percent: Math.max(0, Math.min(100, Math.round(percent))),
+      done,
+      ...extra,
+    };
+    const statusPayload = {
+      recording_id: recordingId,
+      camera_id: cameraId,
+      status: phase,
+    };
+    if (redis) {
+      await redis.publish("vmaf:progress", JSON.stringify(payload)).catch(() => {});
+      await redis.publish("recording:status", JSON.stringify(statusPayload)).catch(() => {});
+    }
+    if (io) {
+      io.to("system").emit("vmaf:progress", payload);
+      io.to("system").emit("recording:status", statusPayload);
+    }
+  };
 
   try {
     // 1. Fetch recording and camera metadata
@@ -355,7 +387,7 @@ export async function processRecordingTranscode(
     }
 
     const rec = recRows[0];
-    const cameraId = Number(rec.camera_id);
+    cameraId = Number(rec.camera_id);
     const rawPath = path.resolve(rec.raw_path);
     const smartAiSampling = Boolean(rec.smart_ai_sampling);
 
@@ -364,6 +396,7 @@ export async function processRecordingTranscode(
     let sysTargetVmafMean = 85.0;
     let sysTargetVmafP25 = 81.0;
     let finalPixelFormat: "nv12" | "p010le" = "p010le";
+    let configuredVmafBackend: "cuda" | "cpu" = "cuda";
 
     try {
       const [cfgRows] = await pool.query<any[]>(
@@ -384,10 +417,11 @@ export async function processRecordingTranscode(
           if (val?.targetVmafP25 != null && Number(val.targetVmafP25) > 0) {
             sysTargetVmafP25 = Number(val.targetVmafP25);
           }
-          if (val?.pixelFormat === "nv12" || val?.pixelFormat === "yuv420p") {
-            finalPixelFormat = "nv12";
-          } else if (val?.pixelFormat === "p010le") {
-            finalPixelFormat = "p010le";
+          if (val?.pixelFormat != null) {
+            finalPixelFormat = normalizeLegacyPixelFormat(val.pixelFormat);
+          }
+          if (val?.vmafBackend === "cpu" || val?.vmafBackend === "cuda") {
+            configuredVmafBackend = val.vmafBackend;
           }
         } else if (cfgRow.config_key === "storage") {
           const { resolveContainedSubdir } = await import("../config/storage-dirs.js");
@@ -611,6 +645,7 @@ export async function processRecordingTranscode(
             const vmafRes = await runVmafWithFallback(distSamplePath, refSamplePath, {
               ffmpegBin: "ffmpeg",
               sampleDurationSec: probeSampleSec,
+              cudaEnabled: configuredVmafBackend !== "cpu",
               referenceFrames: refProbe.frames > 0 ? refProbe.frames : undefined,
               dimensions: { width: refProbe.width, height: refProbe.height },
               tempDir: chunkTmpDir,
@@ -640,6 +675,10 @@ export async function processRecordingTranscode(
               ]
             );
 
+            const probePercent = Math.max(
+              2,
+              Math.min(44, Math.round(((k + Math.min(iteration, 6) / 7) / chunkCount) * 45))
+            );
             const probeStepPayload = {
               recording_id: recordingId,
               camera_id: cameraId,
@@ -651,6 +690,10 @@ export async function processRecordingTranscode(
               vmaf_p25: vmafRes.p25,
               backend: vmafRes.backend,
               duration_ms: durationMs,
+              stage: "PROBING",
+              phase: "PROBING",
+              percent: probePercent,
+              done: false,
             };
 
             if (redis) {
@@ -721,8 +764,10 @@ export async function processRecordingTranscode(
 
     // 4. Encoding Phase
     await transitionRecordingStatus(pool, recordingId, "ENCODING");
+    await emitProgress("ENCODING", 45);
 
-    for (const chunk of chunkResults) {
+    for (let encIdx = 0; encIdx < chunkResults.length; encIdx++) {
+      const chunk = chunkResults[encIdx]!;
       const chunkEncArgs = buildEncoderArgs({
         encoder,
         preset: encoderPreset,
@@ -741,6 +786,11 @@ export async function processRecordingTranscode(
       await pool.query(
         "UPDATE recording_chunks SET status = 'ENCODED' WHERE recording_id = ? AND chunk_index = ?",
         [recordingId, chunk.chunkIndex]
+      );
+      await emitProgress(
+        "ENCODING",
+        45 + Math.round(((encIdx + 1) / Math.max(1, chunkResults.length)) * 33),
+        { chunk_index: chunk.chunkIndex, cq: chunk.optimalCq }
       );
     }
 
@@ -790,6 +840,7 @@ export async function processRecordingTranscode(
     await transitionRecordingStatus(pool, recordingId, "VERIFYING", {
       compressed_path: partialFinalPath,
     });
+    await emitProgress("VERIFYING", 82);
 
     const compProbe = await probeMedia(partialFinalPath, executor);
     if (!Number.isFinite(compProbe.duration) || compProbe.duration <= 0) {
@@ -824,6 +875,7 @@ export async function processRecordingTranscode(
         compressed_path: null as any,
         failure_reason: `No space gain: compressed (${compressedSizeBytes}) >= raw (${rawSizeBytes})`,
       });
+      await emitProgress("SKIPPED", 100);
 
       return {
         recordingId,
@@ -920,6 +972,7 @@ export async function processRecordingTranscode(
         const vmaf = await runVmafWithFallback(distPath, refPath, {
           ffmpegBin: "ffmpeg",
           sampleDurationSec: verifySampleSec,
+          cudaEnabled: configuredVmafBackend !== "cpu",
           referenceFrames: verifyRefProbe.frames > 0 ? verifyRefProbe.frames : undefined,
           dimensions: { width: verifyRefProbe.width, height: verifyRefProbe.height },
           tempDir: jobTmpDir,
@@ -935,6 +988,11 @@ export async function processRecordingTranscode(
           p25: vmaf.p25,
           gateMet,
         });
+        await emitProgress(
+          "VERIFYING",
+          85 + Math.round((recheckResults.length / Math.max(1, chunkResults.length)) * 13),
+          { chunk_index: chunk.chunkIndex, vmaf_mean: vmaf.mean, vmaf_p25: vmaf.p25, backend: vmaf.backend }
+        );
         if (!gateMet) failingChunks.push(chunk);
       }
 
@@ -1002,6 +1060,7 @@ export async function processRecordingTranscode(
         compressed_path: null as any,
         failure_reason: `No space gain after verification: compressed (${compressedSizeBytes}) >= raw (${rawSizeBytes})`,
       });
+      await emitProgress("SKIPPED", 100);
       return {
         recordingId,
         status: "SKIPPED",
@@ -1079,6 +1138,12 @@ export async function processRecordingTranscode(
       quality_gate_met: finalQualityGateMet ? 1 : 0,
       verified_at: verifiedAt,
     });
+    await emitProgress("COMPLETED", 100, {
+      vmaf_mean: avgVmafMean,
+      vmaf_p25: minVmafP25,
+      cq: minOptimalCq,
+      backend: lastBackend,
+    });
 
     if (!finalQualityGateMet) {
       if (redis) {
@@ -1134,6 +1199,7 @@ export async function processRecordingTranscode(
           await transitionRecordingStatus(pool, recordingId, "FAILED", {
             failure_reason: err?.message || "transcode failed",
           });
+          await emitProgress("FAILED", 0);
         }
       } catch (transitionErr: any) {
         console.error(

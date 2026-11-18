@@ -43,6 +43,18 @@ def mask_rtsp_url(url: str) -> str:
     return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
 
 
+def mask_rtsp_text(text: str) -> str:
+    """Mask any RTSP/RTSPS URLs embedded inside exception/log strings (e.g. PyAV FFmpegError)."""
+    if not text:
+        return ""
+    return re.sub(
+        r"rtsps?://[^\s'\"\r\n]+",
+        lambda m: mask_rtsp_url(m.group(0)),
+        text,
+        flags=re.IGNORECASE,
+    )
+
+
 def calculate_reconnect_backoff(attempt: int, base_sec: float = 1.0, max_sec: float = 30.0) -> float:
     """Calculate exponential backoff capped at max_sec (Gate G2.5: reconnect <= 30s)."""
     return min(max_sec, base_sec * (2.0 ** attempt))
@@ -178,7 +190,11 @@ class CameraStreamReader:
                         if ref is not None:
                             ref.close()  # type: ignore[attr-defined]
                     except (FFmpegError, OSError) as exc:
-                        logger.debug("Watchdog close error for camera %d: %s", self.camera_id, exc)
+                        logger.debug(
+                            "Watchdog close error for camera %d: %s",
+                            self.camera_id,
+                            mask_rtsp_text(str(exc)),
+                        )
 
             try:
                 # Open container with TCP transport. The timeout is in
@@ -235,7 +251,7 @@ class CameraStreamReader:
                     # reopens the stream immediately with no backoff.
                     disconnect_reason = "stream ended (clean EOF)"
             except (FFmpegError, ValueError, OSError, TimeoutError, RuntimeError) as exc:
-                disconnect_reason = str(exc)
+                disconnect_reason = mask_rtsp_text(str(exc))
             finally:
                 done.set()
                 self.is_connected = False
@@ -243,7 +259,11 @@ class CameraStreamReader:
                     try:
                         container.close()
                     except (FFmpegError, OSError) as exc:
-                        logger.debug("Error closing container for camera %d: %s", self.camera_id, exc)
+                        logger.debug(
+                            "Error closing container for camera %d: %s",
+                            self.camera_id,
+                            mask_rtsp_text(str(exc)),
+                        )
                 container_holder["ref"] = None
                 if watchdog is not None:
                     watchdog.join(timeout=1.5)

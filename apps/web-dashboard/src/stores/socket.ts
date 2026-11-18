@@ -87,6 +87,10 @@ export const useSocketStore = defineStore("socket", () => {
 
   onAuthCleared(() => {
     disconnect();
+    activeRooms.value.clear();
+    systemAlerts.value = [];
+    recordingStatusUpdates.value = {};
+    vmafProgress.value = {};
   });
 
   const connect = () => {
@@ -172,12 +176,25 @@ export const useSocketStore = defineStore("socket", () => {
 
     socket.value.on("recording:status", (payload: any) => {
       const id = Number(payload?.recording_id);
-      if (id) recordingStatusUpdates.value[id] = String(payload.status || "");
+      const status = String(payload?.status || "");
+      if (id) {
+        recordingStatusUpdates.value[id] = status;
+        const upper = status.toUpperCase();
+        if (upper === "COMPLETED" || upper === "SKIPPED" || upper === "FAILED") {
+          delete vmafProgress.value[id];
+        }
+      }
     });
 
     socket.value.on("vmaf:progress", (payload: any) => {
       const id = Number(payload?.recording_id);
-      if (id) vmafProgress.value[id] = payload;
+      if (!id) return;
+      const phase = String(payload?.phase || payload?.stage || "").toUpperCase();
+      if (payload?.done || phase === "COMPLETED" || phase === "SKIPPED" || phase === "FAILED") {
+        delete vmafProgress.value[id];
+      } else {
+        vmafProgress.value[id] = payload;
+      }
     });
 
     socket.value.on("hw:stats", (payload: any) => {

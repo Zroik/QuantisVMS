@@ -238,7 +238,7 @@
       :description="t('onvifCtrl.rebootConfirmDesc')"
       :confirm-label="t('onvifCtrl.rebootBtn')"
       :cancel-label="t('common.cancel')"
-      variant="destructive"
+      destructive
       @confirm="executeReboot"
       @cancel="showRebootDialog = false"
     />
@@ -253,8 +253,10 @@ import Button from "./ui/Button.vue";
 import Slider from "./ui/Slider.vue";
 import Switch from "./ui/Switch.vue";
 import ConfirmDialog from "./ui/ConfirmDialog.vue";
-import { apiFetch } from "../services/api.js";
+import { apiClient } from "../services/apiClient.js";
 import { useI18n } from "../i18n/index.js";
+
+const apiFetch = (input: RequestInfo | URL, init?: RequestInit) => apiClient.rawFetch(input, init);
 
 const props = defineProps<{
   cameraId: number;

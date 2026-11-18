@@ -130,6 +130,42 @@ describe("Pinia Dashboard Stores", () => {
       expect(telemetryStore.probeSteps[0].vmaf_mean).toBe(84.5);
       expect(telemetryStore.probeSteps[0].received_at).toBeDefined();
     });
+
+    it("clears cameras, telemetry, socket progress, and config draft state on clearAuth()", async () => {
+      const { useCamerasStore } = await import("./stores/cameras.js");
+      const { useSocketStore } = await import("./stores/socket.js");
+      const { useSystemConfig } = await import("./modules/config/useSystemConfig.js");
+
+      const authStore = useAuthStore();
+      const camerasStore = useCamerasStore();
+      const telemetryStore = useTelemetryStore();
+      const socketStore = useSocketStore();
+      const sysCfg = useSystemConfig();
+
+      authStore.setTokens("session-token");
+      camerasStore.cameras = [{ id: 9, name: "Vault Cam" } as any];
+      telemetryStore.addProbeStep({
+        recording_id: 99,
+        chunk_index: 0,
+        iteration: 1,
+        cq: 28,
+        vmaf_mean: 88,
+        vmaf_p25: 84,
+        backend: "cuda",
+        duration_ms: 50,
+      });
+      socketStore.vmafProgress[99] = { recording_id: 99, percent: 42 };
+      sysCfg.isLoaded.value = true;
+      sysCfg.lastError.value = "Admin role required";
+
+      authStore.clearAuth();
+
+      expect(camerasStore.cameras).toEqual([]);
+      expect(telemetryStore.probeSteps).toEqual([]);
+      expect(socketStore.vmafProgress).toEqual({});
+      expect(sysCfg.isLoaded.value).toBe(false);
+      expect(sysCfg.lastError.value).toBeNull();
+    });
   });
 });
 

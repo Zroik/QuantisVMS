@@ -151,7 +151,7 @@ async function changePassword(): Promise<void> {
   try {
     const res = await apiClient.request<{ accessToken?: string }>("/api/auth/update-password", {
       method: "POST",
-      body: { currentPassword: curPass.value, newPassword: newPass.value },
+      body: { currentPassword: curPass.value, password: newPass.value },
     });
     if (res?.accessToken) {
       authStore.setTokens(res.accessToken);

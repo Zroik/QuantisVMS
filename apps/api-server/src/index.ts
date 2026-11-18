@@ -64,6 +64,8 @@ export async function startServer(port: number = Number(process.env.PORT) || 300
         console.log(`[API Server] Applied migrations: ${applied.join(", ")}`);
       }
       await applyServiceTableGrants(pool).catch(() => {});
+      const { systemConfigStore } = await import("./config/store.js");
+      await systemConfigStore.syncRuntimeSettings().catch(() => {});
 
       const [userRows] = await pool.query<any[]>("SELECT id FROM users LIMIT 1");
       if (userRows.length === 0) {

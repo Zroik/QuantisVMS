@@ -5,12 +5,24 @@ import path from "node:path";
 import { EventEmitter } from "node:events";
 import type { Redis } from "ioredis";
 
+export function maskRtspCredentialsInText(text: string): string {
+  if (!text) return "";
+  return text.replace(
+    /(rtsps?:\/\/)([^\s'"/]+)(?=[^\s'"]*)/gi,
+    (_full, scheme: string, authority: string) => {
+      const atIdx = authority.lastIndexOf("@");
+      if (atIdx === -1) return `${scheme}${authority}`;
+      return `${scheme}***:***@${authority.slice(atIdx + 1)}`;
+    }
+  );
+}
+
 export function sanitizeExitDiagnostics(
   code: number | null,
   signal: NodeJS.Signals | null,
   stderrTail: string
 ): string {
-  const lines = stderrTail.split(/\r?\n/).filter(Boolean).slice(-20);
+  const lines = maskRtspCredentialsInText(stderrTail).split(/\r?\n/).filter(Boolean).slice(-20);
   return `code=${code ?? "null"} signal=${signal ?? "null"}${lines.length ? ` stderr=${lines.join(" | ")}` : ""}`;
 }
 
@@ -28,6 +40,7 @@ export interface SupervisorConfig {
   segmentSec?: number;
   clockAligned?: boolean;
   rtspTransport?: "tcp" | "udp";
+  rtspTimeoutMs?: number;
   redis?: Redis | null;
   onNewSegment?: (filePath: string, startedAt: Date) => Promise<void>;
   onFinalizeSegment?: (filePath: string) => Promise<void>;
@@ -297,6 +310,10 @@ export class FFmpegSupervisor extends EventEmitter {
     const transport = this.config.rtspTransport === "udp" ? "udp" : "tcp";
     const clockAligned =
       this.config.clockAligned !== undefined ? this.config.clockAligned : segmentSec >= 60;
+    const timeoutUs = Math.max(
+      1_000_000,
+      Math.round((this.config.rtspTimeoutMs ?? 10_000) * 1000)
+    );
     const args = [
       "-hide_banner",
       "-loglevel",
@@ -304,7 +321,7 @@ export class FFmpegSupervisor extends EventEmitter {
       "-rtsp_transport",
       transport,
       "-timeout",
-      "10000000",
+      String(timeoutUs),
       "-i",
       this.config.rtspUrl,
       "-map",

@@ -33,6 +33,8 @@ REDIS_PASSWORD = os.getenv("REDIS_PASSWORD", "")
 CREDENTIAL_KEY_RAW = os.getenv("CREDENTIAL_KEY", "")
 REDIS_ENC_PREFIX = "enc:v1:"
 MAX_RTSP_HEADER_BYTES = 16384
+MAX_RTSP_BODY_BYTES = 524288
+CONNECT_TIMEOUT_SEC = float(os.getenv("RTSP_PROXY_CONNECT_TIMEOUT_SEC", "5.0"))
 IDLE_TIMEOUT_SEC = float(os.getenv("RTSP_PROXY_IDLE_TIMEOUT_SEC", "300"))
 MAX_CONNECTIONS = int(os.getenv("RTSP_PROXY_MAX_CONNECTIONS", "50"))
 
@@ -222,15 +224,27 @@ def _listen_camera_changes() -> None:
                 decode_responses=True,
             )
             pubsub = sub_client.pubsub(ignore_subscribe_messages=True)
-            pubsub.subscribe("camera:changed")
+            pubsub.subscribe("camera:changed", "system:config_changed")
             for msg in pubsub.listen():
                 if not msg or msg.get("type") != "message":
                     continue
                 try:
+                    channel = msg.get("channel")
                     payload = json.loads(msg.get("data") or "{}")
-                    cid = payload.get("camera_id")
-                    if cid is not None:
-                        evict_url_cache(str(cid))
+                    if channel == "camera:changed":
+                        cid = payload.get("camera_id")
+                        if cid is not None:
+                            evict_url_cache(str(cid))
+                    elif channel == "system:config_changed":
+                        net_cfg = payload.get("network") or (payload.get("config") or {}).get("network")
+                        if isinstance(net_cfg, dict):
+                            global CONNECT_TIMEOUT_SEC, IDLE_TIMEOUT_SEC
+                            conn_ms = net_cfg.get("rtspConnectTimeoutMs")
+                            if isinstance(conn_ms, (int, float)) and 1000 <= conn_ms <= 30000:
+                                CONNECT_TIMEOUT_SEC = float(conn_ms) / 1000.0
+                            read_ms = net_cfg.get("rtspReadTimeoutMs")
+                            if isinstance(read_ms, (int, float)) and 2000 <= read_ms <= 60000:
+                                IDLE_TIMEOUT_SEC = max(5.0, float(read_ms) / 1000.0)
                 except (json.JSONDecodeError, TypeError, AttributeError):
                     continue
         except OSError:
@@ -485,12 +499,23 @@ def drain_framed_stream(buf: bytearray, on_rtsp_msg, on_rtp_frame) -> bytearray:
             header_end = buf.find(b"\r\n\r\n")
             if header_end == -1:
                 if len(buf) > MAX_RTSP_HEADER_BYTES:
-                    chunk = bytes(buf)
                     buf.clear()
-                    on_rtp_frame(chunk)
+                    raise ValueError(
+                        f"RTSP header exceeded maximum {MAX_RTSP_HEADER_BYTES} bytes"
+                    )
                 break
+            if header_end + 4 > MAX_RTSP_HEADER_BYTES:
+                buf.clear()
+                raise ValueError(
+                    f"RTSP header exceeded maximum {MAX_RTSP_HEADER_BYTES} bytes"
+                )
             headers_bytes = bytes(buf[: header_end + 4])
             body_len = parse_content_length(headers_bytes)
+            if body_len > MAX_RTSP_BODY_BYTES:
+                buf.clear()
+                raise ValueError(
+                    f"RTSP Content-Length {body_len} exceeded maximum {MAX_RTSP_BODY_BYTES} bytes"
+                )
             total_msg_len = header_end + 4 + body_len
             if len(buf) < total_msg_len:
                 break
@@ -793,7 +818,7 @@ def handle_client(client: socket.socket, addr, release_slot=None) -> None:
 
                     try:
                         cam_socket = connect_upstream_socket(
-                            target_scheme, target_host, target_port, timeout=5.0
+                            target_scheme, target_host, target_port, timeout=CONNECT_TIMEOUT_SEC
                         )
                         cam_socket.settimeout(IDLE_TIMEOUT_SEC)
                         client.settimeout(max(IDLE_TIMEOUT_SEC, 1800.0))

@@ -534,7 +534,9 @@ import { useCamerasStore } from "../stores/cameras.js";
 import { useAuthStore } from "../stores/auth.js";
 import { useConfigStore } from "../stores/config.js";
 import { useI18n } from "../i18n/index.js";
-import { apiFetch } from "../services/api.js";
+import { apiClient } from "../services/apiClient.js";
+
+const apiFetch = (input: RequestInfo | URL, init?: RequestInit) => apiClient.rawFetch(input, init);
 import {
   isRecordingPlayable,
   findNextPlayableIndex,
@@ -1215,7 +1217,9 @@ const onGlobalKeydown = (e: KeyboardEvent) => {
 
 onMounted(() => {
   window.addEventListener("keydown", onGlobalKeydown);
-  configStore.fetchConfig().catch(() => {});
+  if (authStore.isAdmin) {
+    configStore.fetchConfig().catch(() => {});
+  }
   camerasStore.fetchCameras().then(() => {
     if (camerasStore.cameras.length > 0) {
       selectedCamId.value = camerasStore.cameras[0]!.id;

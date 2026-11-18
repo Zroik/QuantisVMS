@@ -4,7 +4,7 @@ import fsp from "node:fs/promises";
 import { getDbPool, closeDbPool } from "../db/connection.js";
 import { getRedisClient, getRedisSubClient, closeRedisClients } from "../redis/client.js";
 import { processRecordingTranscode } from "./pipeline.js";
-import { runVmafWithFallback } from "../vmaf/index.js";
+import { runVmafWithFallback } from "../vmaf/runner.js";
 
 describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)(
   "Gates G4.4 - G4.11: Transcode Pipeline, Probing & Verification",

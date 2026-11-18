@@ -1,9 +1,13 @@
 import { describe, it, expect } from "vitest";
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import {
   FFmpegSupervisor,
   parseTimestampFromFilename,
   sanitizeExitDiagnostics,
 } from "./supervisor.js";
+import { resolveContainedRawDir } from "./main.js";
 
 describe("Supervisor diagnostics", () => {
   it("includes exit code, signal and the stderr tail", () => {
@@ -63,5 +67,38 @@ describe("Supervisor diagnostics", () => {
 
     await sup.stop();
     expect(order).toEqual(["promoted:seg_active.mp4", "finalize:seg_active.mp4"]);
+  });
+
+  it("masks RTSP credentials in FFmpeg stderr diagnostics and honors rtspTimeoutMs", () => {
+    const diag = sanitizeExitDiagnostics(
+      1,
+      null,
+      "[rtsp] Server returned 400 Bad Request: 'rtsp://internal_reader:supersecret73d3@mediamtx:8554/cam139'\n"
+    );
+    expect(diag).not.toContain("supersecret73d3");
+    expect(diag).toContain("rtsp://***:***@mediamtx:8554/cam139");
+
+    const sup = new FFmpegSupervisor({
+      cameraId: 2,
+      rtspUrl: "rtsp://127.0.0.1:8554/cam2",
+      outputDir: "data/raw/cam2",
+      rtspTimeoutMs: 15_000,
+    });
+    const args = sup.buildFfmpegArgs("out.mp4");
+    expect(args[args.indexOf("-timeout") + 1]).toBe("15000000");
+  });
+
+  it("enforces /data sandbox containment for dynamic storage.rawDir updates", async () => {
+    const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "quantis-rec-sandbox-"));
+    try {
+      const validDir = await resolveContainedRawDir("/data/raw_tier2", tmpRoot);
+      expect(validDir).toBeTruthy();
+      expect(validDir?.endsWith(`${path.sep}raw_tier2`)).toBe(true);
+
+      const traversal = await resolveContainedRawDir("/data/../escape", tmpRoot);
+      expect(traversal).toBeNull();
+    } finally {
+      await fsp.rm(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

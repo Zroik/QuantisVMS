@@ -86,6 +86,27 @@ export function createTranscodeWorker(
         await transitionRecordingStatus(pool, recordingId, targetStatus, {
           failure_reason: err.message,
         });
+        await connection
+          .publish(
+            "vmaf:progress",
+            JSON.stringify({
+              recording_id: recordingId,
+              stage: targetStatus,
+              phase: targetStatus,
+              percent: 0,
+              done: isTerminal,
+            })
+          )
+          .catch(() => {});
+        await connection
+          .publish(
+            "recording:status",
+            JSON.stringify({
+              recording_id: recordingId,
+              status: targetStatus,
+            })
+          )
+          .catch(() => {});
       } catch (transitionErr: any) {
         console.error(
           `[Transcode Worker] Could not mark #${recordingId} ${targetStatus}: ${transitionErr.message}`

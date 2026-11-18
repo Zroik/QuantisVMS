@@ -154,8 +154,8 @@ export function buildVmafArgs(
   const vmafThreads = process.env.VMAF_THREADS ? Number(process.env.VMAF_THREADS) : 16;
   const vmafSubsample = getVmafSubsample();
   const filterGraph = needsDownscale
-    ? `[0:v]scale=1920:1080:flags=bicubic[dist];[1:v]scale=1920:1080:flags=bicubic[ref];[dist][ref]libvmaf=log_path='${escapedLog}':log_fmt=json:n_threads=${vmafThreads}:n_subsample=${vmafSubsample}`
-    : `[0:v][1:v]libvmaf=log_path='${escapedLog}':log_fmt=json:n_threads=${vmafThreads}:n_subsample=${vmafSubsample}`;
+    ? `[0:v]format=yuv420p,scale=1920:1080:flags=bicubic[dist];[1:v]format=yuv420p,scale=1920:1080:flags=bicubic[ref];[dist][ref]libvmaf=log_path='${escapedLog}':log_fmt=json:n_threads=${vmafThreads}:n_subsample=${vmafSubsample}`
+    : `[0:v]format=yuv420p[dist];[1:v]format=yuv420p[ref];[dist][ref]libvmaf=log_path='${escapedLog}':log_fmt=json:n_threads=${vmafThreads}:n_subsample=${vmafSubsample}`;
 
   return [
     "-hide_banner",

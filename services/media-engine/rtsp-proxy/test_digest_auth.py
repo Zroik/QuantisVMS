@@ -7,7 +7,10 @@ import sys
 sys.path.insert(0, os.path.dirname(__file__))
 
 from proxy import (
+    MAX_RTSP_BODY_BYTES,
+    MAX_RTSP_HEADER_BYTES,
     build_digest_authorization,
+    drain_framed_stream,
     evict_url_cache,
     extract_content_base,
     extract_digest_challenge,
@@ -137,3 +140,30 @@ def test_parse_rtsps_and_special_passwords():
     assert "secret" not in masked
     assert "rtsp://***:***@192.168.1.50:554/live" in masked
     evict_url_cache("1")
+
+
+def test_drain_framed_stream_rejects_oversized_headers_and_bodies():
+    rtp_forwarded = []
+    rtsp_forwarded = []
+
+    # 1. Unterminated RTSP header > MAX_RTSP_HEADER_BYTES must raise ValueError, never smuggle via on_rtp_frame
+    huge_header_buf = bytearray(b"DESCRIBE rtsp://cam/1 RTSP/1.0\r\nX-Pad: " + (b"A" * MAX_RTSP_HEADER_BYTES))
+    try:
+        drain_framed_stream(huge_header_buf, rtsp_forwarded.append, rtp_forwarded.append)
+        raise AssertionError("Expected ValueError for oversized RTSP header")
+    except ValueError as exc:
+        assert "RTSP header exceeded" in str(exc)
+    assert rtp_forwarded == []
+    assert rtsp_forwarded == []
+
+    # 2. Content-Length > MAX_RTSP_BODY_BYTES (512 KiB) must raise ValueError immediately
+    huge_body_hdr = bytearray(
+        f"ANNOUNCE rtsp://cam/1 RTSP/1.0\r\nCSeq: 2\r\nContent-Length: {MAX_RTSP_BODY_BYTES + 1024}\r\n\r\n".encode()
+    )
+    try:
+        drain_framed_stream(huge_body_hdr, rtsp_forwarded.append, rtp_forwarded.append)
+        raise AssertionError("Expected ValueError for oversized RTSP Content-Length")
+    except ValueError as exc:
+        assert "Content-Length" in str(exc)
+    assert rtp_forwarded == []
+    assert rtsp_forwarded == []

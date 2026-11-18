@@ -4,12 +4,13 @@
 .env.*
 !.env.example
 
-wsl/
-**/wsl/**
-data/
-**/data/**
+/wsl/
+/data/
 node_modules/
 **/node_modules/**
+**/dist/**
+**/playwright-report/**
+**/test-results/**
 services/ai-vision-worker/.venv/
 **/venv/**
 **/.venv/**
@@ -17,5 +18,5 @@ services/ai-vision-worker/.venv/
 **/.git/**
 .agents/
 .gemini/
-tests/
+/tests/
 *.mp4
