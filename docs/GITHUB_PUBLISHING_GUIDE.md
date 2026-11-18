@@ -14,7 +14,7 @@ Sebelum melakukan `git push`, pastikan memahami batasan platform GitHub (berlaku
 | **Batas Maksimal 1 File** | **100 MB** (*Hard Block*) | ✅ **LULUS**: File video besar (`1minuteroad.mp4`, `hik1.mp4`) & disk WSL (`ext4.vhdx`) telah di-exclude oleh `.gitignore`. |
 | **Batas Rekomendasi Repositori** | **< 1 GB** (Maksimal 5 GB) | ✅ **LULUS**: Total ukuran seluruh source code & aset yang akan di-push hanya **~78 MB**. |
 | **Kebersihan Kredensial** | **Tanpa Rahasia di Git** | ✅ **LULUS**: Tidak ada kredensial nyata di dalam repositori. Kredensial kamera hanya hidup di `.env` (di-`.gitignore`) dan di database dalam bentuk terenkripsi. Jalankan `pnpm secret-scan` sebelum push. |
-| **Model AI YOLO** | **Wajib disertakan untuk build** | ✅ **LULUS**: File `services/ai-vision-worker/yolov8n.pt` (6,5 MB) telah diberi pengecualian di `.gitignore` (`!yolov8n.pt`). |
+| **Model AI YOLO** | **Bebas biner di Git** | ✅ **LULUS**: Bobot `yolov8n.pt` tidak lagi dilacak di Git; diprovisi otomatis dengan verifikasi SHA-256 ke `./data/models/yolov8n.pt` melalui `node scripts/fetch-yolo-model.mjs`. |
 | **Komponen Inti & Migrasi** | **Lengkap & Terverifikasi** | ✅ **LULUS**: Service `rtsp-proxy`, migrasi DB `002`-`004`, dan UI dashboard baru telah terdaftar. |
 
 ---
@@ -26,7 +26,7 @@ Pastikan poin-poin berikut telah terpenuhi di lingkungan lokal Anda:
 - [x] **Kredensial Aman**: Password asli CCTV telah diganti dengan placeholder generik (`SecretPassword123@`, `192.168.1.100`).
 - [x] **File `.env` Asli Diabaikan**: File `.env` lokal Anda aman diabaikan oleh `.gitignore`. Hanya file template `.env.example` yang akan terunggah.
 - [x] **Build Monorepo Berhasil**: `pnpm build` menghasilkan kode terkompilasi tanpa error TypeScript.
-- [x] **Model YOLO Siap**: `services/ai-vision-worker/yolov8n.pt` ikut ter-commit agar pengguna baru tidak mengalami error saat `docker compose build`.
+- [x] **Model YOLO Siap**: Skrip `scripts/fetch-yolo-model.mjs` mengunduh dan memverifikasi SHA-256 `yolov8n.pt` ke `./data/models/yolov8n.pt` tanpa membebani repositori Git.
 - [x] **WSL Virtual Disk Terisolasi**: Folder `wsl/` dan file `ext4.vhdx` (32,9 GB) tidak akan pernah tersentuh oleh Git.
 
 ---
@@ -101,7 +101,7 @@ Dashboard langsung siap dibuka di browser pada:
 > **Jawaban:** File `.vhdx` adalah seluruh virtual hard disk sistem operasi (32,9 GB). Mengupload VHDX tidak praktis, melanggar batas ukuran GitHub, dan tidak dapat dipakai di komputer lain dengan arsitektur hardware berbeda. Dengan Docker, pengguna lain cukup menjalankan `docker compose up -d`, dan Docker akan otomatis mengunduh base image resmi serta membangun container yang identik dalam hitungan menit.
 
 ### Q: Apakah FFmpeg CUDA dan YOLO akan berfungsi di komputer lain?
-> **Jawaban:** Ya! Dockerfile worker menarik base image publik `ghcr.io/feldjaeger/ffmpeg-vmaf-cuda:latest` dari GitHub Container Registry. Asalkan komputer tujuan memiliki GPU NVIDIA dan driver NVIDIA Container Toolkit terpasang, akselerasi perangkat keras NVENC dan CUDA akan otomatis aktif.
+> **Jawaban:** Ya! Sesuai aturan lisensi FFmpeg `--enable-nonfree` (`libvmaf_cuda` + CUDA SDK), image dasar `vms-ffmpeg-cuda:8.1` dibangun secara lokal sekali per host menggunakan `docker compose --profile build-base build ffmpeg-cuda-base` (tidak pernah didistribusikan ke registry publik). Asalkan komputer tujuan memiliki GPU NVIDIA, driver NVIDIA Container Toolkit terpasang, dan menjalankan `node scripts/fetch-yolo-model.mjs`, akselerasi perangkat keras NVENC, `libvmaf_cuda`, dan YOLO akan aktif secara lokal.
 
 ### Q: Apakah akun GitHub Pro memberikan ruang upload file tak terbatas?
 > **Jawaban:** Tidak. Batas ukuran 1 file tetap **100 MB** untuk semua akun. Akun Pro memberikan kuota Git LFS gratis sebesar 2 GB/bulan, repositori privat tak terbatas, serta fitur kolaborasi tim tingkat lanjut. Namun untuk project Quantis, seluruh repository hanya berukuran **~78 MB**, sehingga tidak memerlukan Git LFS berbayar.

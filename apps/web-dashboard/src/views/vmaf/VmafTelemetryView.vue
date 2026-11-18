@@ -136,7 +136,7 @@
       <div v-if="telemetryStore.historicalProbes.length === 0" class="empty-box">
         {{ t('vmaf.noProbesYet') }}
       </div>
-      <div v-else class="tw">
+      <div v-else class="tw" tabindex="0" role="region" :aria-label="t('vmaf.logTitle')">
         <table>
           <thead>
             <tr>

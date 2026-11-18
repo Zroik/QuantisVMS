@@ -18,6 +18,22 @@ from ultralytics import YOLO
 logger = logging.getLogger(__name__)
 
 
+def resolve_model_path(model_path: str) -> str:
+    """Resolve model_path against CWD, MODEL_DIR (/data/models), or repo ./data/models."""
+    if os.path.exists(model_path):
+        return model_path
+
+    basename = os.path.basename(model_path)
+    candidates = [
+        os.path.join(os.getenv("MODEL_DIR", "/data/models"), basename),
+        str(Path(__file__).resolve().parents[3] / "data" / "models" / basename),
+    ]
+    for candidate in candidates:
+        if os.path.exists(candidate):
+            return candidate
+    return model_path
+
+
 def _compute_gpu_fingerprint() -> str:
     gpu_name = "cpu"
     arch = "cpu"
@@ -58,7 +74,8 @@ class YOLODetector:
         enable_tensorrt: bool | None = None,
         cache_dir: str | None = None,
     ) -> None:
-        self.model_path = model_path
+        resolved_source = resolve_model_path(model_path)
+        self.model_path = resolved_source
         if device is None:
             try:
                 import torch
@@ -76,10 +93,10 @@ class YOLODetector:
         )
         models_dir = cache_dir or os.getenv("MODEL_CACHE_DIR", "/data/models")
         self.backend_format = "pytorch"
-        effective_model_path = model_path
+        effective_model_path = resolved_source
 
-        if trt_enabled and self.device.startswith("cuda") and not model_path.endswith(".engine"):
-            cached_engine = self._resolve_or_build_tensorrt_engine(model_path, models_dir)
+        if trt_enabled and self.device.startswith("cuda") and not resolved_source.endswith(".engine"):
+            cached_engine = self._resolve_or_build_tensorrt_engine(resolved_source, models_dir)
             if cached_engine is not None:
                 effective_model_path = cached_engine
                 self.backend_format = "tensorrt"

@@ -12,6 +12,7 @@ from typing import Any
 import pymysql
 import redis
 
+from src.detector import resolve_model_path
 from src.worker import VisionWorkerManager
 
 logging.basicConfig(
@@ -216,7 +217,13 @@ def main() -> None:
     assert_prod_secrets()
     logger.info("Starting AI Vision Worker (Spec §8.2)...")
 
-    model_path = os.getenv("MODEL_PATH", "yolov8n.pt")
+    default_model_name = os.getenv("MODEL_NAME", "yolov8n")
+    if not default_model_name.endswith((".pt", ".engine", ".onnx")):
+        default_model_name = f"{default_model_name}.pt"
+    raw_model_path = os.getenv("MODEL_PATH") or os.path.join(
+        os.getenv("MODEL_DIR", "/data/models"), default_model_name
+    )
+    model_path = resolve_model_path(raw_model_path)
     activity_window_sec = int(os.getenv("ACTIVITY_WINDOW_SEC", "20"))
     ai_fps = float(os.getenv("AI_FPS", "10.0"))
     if activity_window_sec <= 0 or activity_window_sec > 3600:

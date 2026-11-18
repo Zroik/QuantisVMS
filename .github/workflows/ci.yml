@@ -14,8 +14,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  js:
-    name: TypeScript / Vue
+  lint-and-gates:
+    name: Lint, Typecheck, Build & Static Gates
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -27,61 +27,113 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm -r run typecheck
-      - run: pnpm -r run build
-      - name: Unit tests (no database required)
+      - name: Secret, i18n & Design-Token Gates
         run: |
-          cd apps/web-dashboard && pnpm exec vitest run
-          cd ../../
-          cd services/media-engine/recorder && pnpm exec vitest run
-          cd ../../../
-          cd apps/api-server && pnpm exec vitest run \
-            src/crypto/credentials.test.ts \
-            src/cq-search/index.test.ts \
-            src/vmaf/index.test.ts \
-            src/transcode/encoder_commands.test.ts \
-            src/transcode/window-selection.test.ts \
-            src/transcode/priority.test.ts \
-            src/transcode/watermark.config.test.ts \
-            src/auth/token-type.test.ts \
-            src/app.test.ts \
-            src/index.test.ts \
-            src/onvif/discovery.test.ts
-      - name: Secret scan
-        run: node scripts/scan-secrets.mjs
+          node scripts/scan-secrets.mjs
+          node scripts/check-i18n.mjs
+          node scripts/check-design-tokens.mjs
+      - name: ESLint (TS & Vue)
+        run: pnpm -r run lint
+      - name: Typecheck & Production Build
+        run: |
+          pnpm -r run typecheck
+          pnpm -r run build
+      - name: Validate Docker Compose Manifests
+        run: |
+          export JWT_SECRET=ci-compose-validation-jwt-secret-32-bytes-minimum
+          export CREDENTIAL_KEY="$(openssl rand -base64 32)"
+          export MYSQL_PASSWORD=ci-password-placeholder-32chars
+          export MYSQL_ROOT_PASSWORD=ci-root-password-placeholder-32chars
+          export REDIS_PASSWORD=ci-redis-password-placeholder-32chars
+          export MEDIAMTX_AUTH_SECRET=ci-mediamtx-secret-placeholder-32chars
+          docker compose config -q
 
-  python:
-    name: AI vision worker
+  python-workers:
+    name: AI Vision Worker & RTSP Proxy (Python 3.12)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - name: Ruff
-        run: uv run --directory services/ai-vision-worker --with ruff ruff check .
-      - name: Pytest
-        run: uv run --directory services/ai-vision-worker --with pytest,ruff pytest -q
-      - name: RTSP proxy tests
-        run: uv run --with pytest python -m pytest services/media-engine/rtsp-proxy/test_digest_auth.py -q
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Provision SHA-256 Verified YOLOv8n Weights
+        run: node scripts/fetch-yolo-model.mjs
+      - name: AI Vision Worker Ruff & Pytest
+        run: |
+          uv run --python 3.12 --directory services/ai-vision-worker ruff check .
+          uv run --python 3.12 --directory services/ai-vision-worker pytest -q
+      - name: RTSP Proxy Ruff & Pytest
+        run: |
+          uv run --python 3.12 --with ruff ruff check services/media-engine/rtsp-proxy
+          uv run --python 3.12 --with pytest,ruff,cryptography,redis pytest services/media-engine/rtsp-proxy/test_digest_auth.py -q
 
-  compose:
-    name: Compose config
+  integration-db-redis:
+    name: API & Recorder Integration (MySQL 8.4 + Redis 7.4)
     runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ci-root-password
+          MYSQL_DATABASE: vms_test
+          MYSQL_USER: vms_user
+          MYSQL_PASSWORD: ci-password
+        ports:
+          - 127.0.0.1:3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pci-root-password"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 127.0.0.1:6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
     steps:
       - uses: actions/checkout@v4
-      - name: Validate docker-compose resolves
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install FFmpeg & Configure Redis Auth
+        if: runner.os == 'Linux'
         run: |
-          export JWT_SECRET=ci-not-a-real-secret
-          export CREDENTIAL_KEY="$(openssl rand -base64 32)"
-          export MYSQL_PASSWORD=ci-password
-          export MYSQL_ROOT_PASSWORD=ci-root-password
-          export REDIS_PASSWORD=ci-redis-password
-          export MEDIAMTX_AUTH_SECRET=ci-mediamtx-secret
-          docker compose config -q
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg redis-tools
+          redis-cli -h 127.0.0.1 -p 6379 CONFIG SET requirepass ci-redis-password
+          mysql -h 127.0.0.1 -P 3306 -uroot -pci-root-password -e "GRANT ALL PRIVILEGES ON *.* TO 'vms_user'@'%' WITH GRANT OPTION; FLUSH PRIVILEGES;"
+      - run: pnpm install --frozen-lockfile
+      - name: Run DB, Redis & Security Verification Suites
+        env:
+          NODE_ENV: test
+          HOST: 127.0.0.1
+          MYSQL_HOST: 127.0.0.1
+          MYSQL_PORT: "3306"
+          MYSQL_DATABASE: vms_test
+          MYSQL_USER: vms_user
+          MYSQL_PASSWORD: ci-password
+          REDIS_HOST: 127.0.0.1
+          REDIS_PORT: "6379"
+          REDIS_PASSWORD: ci-redis-password
+          JWT_SECRET: ci-integration-jwt-secret-32-bytes-minimum-length
+          CREDENTIAL_KEY: MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE=
+          MEDIAMTX_AUTH_SECRET: ci-mediamtx-internal-secret-value
+        run: |
+          pnpm --filter @vms/api-server test
+          pnpm --filter @vms/recorder test
+          pnpm --filter @vms/web-dashboard test
 
-  db-backed:
-    name: API DB-backed tests (manual)
+  e2e-playwright:
+    name: Playwright E2E & WCAG AA Contrast (127.0.0.1)
     runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -92,9 +144,9 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: |
-          cp .env.example .env
-          node scripts/gen-env.mjs --force
-          docker compose up -d mysql redis
-          sleep 20
-          cd apps/api-server && pnpm exec vitest run
+      - name: Install Playwright Chromium
+        run: pnpm --filter @vms/web-dashboard exec playwright install --with-deps chromium
+      - name: Run Playwright E2E & axe-core Contrast Audits
+        env:
+          CI: "true"
+        run: pnpm --filter @vms/web-dashboard exec playwright test

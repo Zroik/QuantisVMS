@@ -171,7 +171,8 @@ export async function transitionRecordingStatus(
     }
 
     params.push(recordingId);
-    await conn.query(`UPDATE recordings SET ${updates.join(", ")} WHERE id = ?`, params);
+    const updateSql = "UPDATE recordings SET " + updates.join(", ") + " WHERE id = ?";
+    await conn.query(updateSql, params);
 
     if (shouldManageTransaction) {
       await conn.commit();

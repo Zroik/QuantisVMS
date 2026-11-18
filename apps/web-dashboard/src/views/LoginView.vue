@@ -4,7 +4,7 @@
       <button
         type="button"
         class="tb lang"
-        :aria-label="t('nav.lang')"
+        :aria-label="`${t('nav.lang')}: ${locale.toUpperCase()}`"
         @click="toggleLang"
       >
         {{ locale.toUpperCase() }}

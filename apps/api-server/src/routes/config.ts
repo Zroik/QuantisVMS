@@ -92,7 +92,7 @@ configRouter.get("/", requireRole("admin"), async (_req: Request, res: Response)
   try {
     const config = await systemConfigStore.getFullConfig();
     res.json({ success: true, config });
-  } catch (err: any) {
+  } catch {
     res.status(500).json({
       success: false,
       error: "Failed to load system configuration",

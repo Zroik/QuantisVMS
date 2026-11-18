@@ -87,7 +87,6 @@
                 type="button"
                 class="cam-select-btn"
                 :aria-pressed="activeCamera?.id === camera.id"
-                :aria-label="camera.name"
                 @click="selectCamera(camera.id)"
               >
                 <span class="cam-name">{{ camera.name }}</span>
@@ -443,7 +442,7 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  color: var(--muted);
+  color: #b8b8b2;
   font-size: 13px;
 }
 

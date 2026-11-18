@@ -280,7 +280,8 @@ services:
       MEDIAMTX_HOST: mediamtx
       MEDIAMTX_RTSP_PORT: 8554
       MODEL_DIR: /data/models
-      MODEL_NAME: ${AI_MODEL_NAME:-yolo26n}
+      MODEL_NAME: ${AI_MODEL_NAME:-yolov8n}
+      MODEL_PATH: ${MODEL_PATH:-/data/models/yolov8n.pt}
       AI_FPS: ${AI_FPS:-10}
       EVENT_COOLDOWN_SEC: ${EVENT_COOLDOWN_SEC:-5}
       ACTIVITY_WINDOW_SEC: ${ACTIVITY_WINDOW_SEC:-20}

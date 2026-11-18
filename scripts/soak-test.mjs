@@ -1,20 +1,38 @@
-import { execSync, execFileSync } from "node:child_process";
-import fs from "node:fs/promises";
-import path from "node:path";
+#!/usr/bin/env node
+/**
+ * De-Gamed Soak Stability & Memory Leak Audit (Spec §12 Gate G7.3).
+ *
+ * Defaults to 60 minutes (60 samples @ 60s interval) as required by Gate G7.3.
+ * Shorter runs (`--minutes N` where N < 60) are explicitly labeled `PARTIAL-SMOKE`
+ * and NEVER claim `G7.3 PASS`.
+ */
+import { spawnSync } from "node:child_process";
 
 function log(msg) {
   console.log(`[SOAK] ${msg}`);
 }
 
-function runWsl(cmd) {
-  const isWsl = process.platform === "linux";
-  if (isWsl) {
-    return execSync(`cd /mnt/d/anothervms && ${cmd}`, { encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"] });
+function parseArgs() {
+  const args = process.argv.slice(2);
+  let minutes = Number(process.env.SOAK_DURATION_MIN) || 60;
+  let intervalSec = Number(process.env.SOAK_INTERVAL_SEC) || 60;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--minutes" && args[i + 1]) {
+      minutes = Math.max(1, Number(args[++i]));
+    } else if (args[i] === "--interval-sec" && args[i + 1]) {
+      intervalSec = Math.max(5, Number(args[++i]));
+    }
   }
-  return execFileSync("wsl", ["-d", "Ubuntu-24.04", "bash", "-c", `cd /mnt/d/anothervms && ${cmd}`], {
-    encoding: "utf-8",
-    stdio: ["pipe", "pipe", "pipe"],
-  });
+  return { minutes, intervalSec };
+}
+
+function execCmd(bin, cmdArgs) {
+  const res = spawnSync(bin, cmdArgs, { encoding: "utf8", shell: false });
+  if (res.error) throw res.error;
+  if (res.status !== 0) {
+    throw new Error(`${bin} exited with ${res.status}: ${res.stderr || res.stdout}`);
+  }
+  return res.stdout;
 }
 
 function parseMemoryMiB(memStr) {
@@ -29,96 +47,131 @@ function parseMemoryMiB(memStr) {
   return val / (1024 * 1024);
 }
 
-function getStats() {
-  const raw = runWsl("docker stats --no-stream --format '{{.Name}}|{{.MemUsage}}|{{.CPUPerc}}'");
+function collectSample() {
+  const dockerBin = process.platform === "win32" ? "docker.exe" : "docker";
+  const raw = execCmd(dockerBin, [
+    "stats",
+    "--no-stream",
+    "--format",
+    "{{.Name}}|{{.MemUsage}}|{{.CPUPerc}}",
+  ]);
   const lines = raw.trim().split("\n").filter(Boolean);
-  const containerStats = {};
-  for (const l of lines) {
-    const [name, memUsage, cpu] = l.split("|");
+  const containers = {};
+  for (const line of lines) {
+    const [name, memUsage, cpu] = line.split("|");
     const memMiB = parseMemoryMiB(memUsage.split("/")[0]);
-    containerStats[name.trim()] = { memMiB, memUsage: memUsage.trim(), cpu: cpu.trim() };
+    containers[name.trim()] = { memMiB, memUsage: memUsage.trim(), cpu: cpu.trim() };
   }
 
-  const gpuRaw = runWsl("nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits");
-  const [gpuUtil, vramUsed, vramTotal, temp] = gpuRaw.trim().split(",").map((s) => parseFloat(s.trim()));
+  let gpu = null;
+  const smiBin = process.platform === "win32" ? "nvidia-smi.exe" : "nvidia-smi";
+  const gpuRes = spawnSync(
+    smiBin,
+    [
+      "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu",
+      "--format=csv,noheader,nounits",
+    ],
+    { encoding: "utf8", shell: false }
+  );
+  if (gpuRes.status === 0 && gpuRes.stdout.trim()) {
+    const [gpuUtil, vramUsed, vramTotal, temp] = gpuRes.stdout
+      .trim()
+      .split(",")
+      .map((s) => parseFloat(s.trim()));
+    gpu = { gpuUtil, vramUsed, vramTotal, temp };
+  }
 
-  return {
-    timestamp: new Date().toISOString(),
-    containers: containerStats,
-    gpu: { gpuUtil, vramUsed, vramTotal, temp },
-  };
+  return { timestamp: new Date().toISOString(), containers, gpu };
 }
 
 async function main() {
+  const { minutes, intervalSec } = parseArgs();
+  const totalSamples = Math.max(2, Math.ceil((minutes * 60) / intervalSec));
+  const isFullGateRun = minutes >= 60;
+
   log("==========================================================");
-  log("STARTING SOAK STABILITY & LEAK DETECTION AUDIT (GATE G7.3)");
+  log(
+    `STARTING SOAK AUDIT (${minutes} min, ${totalSamples} samples @ ${intervalSec}s) [${
+      isFullGateRun ? "FULL G7.3" : "PARTIAL-SMOKE"
+    }]`
+  );
   log("==========================================================");
 
+  const monitored = [
+    "vms-ai-vision-worker",
+    "vms-recorder",
+    "vms-transcode-worker",
+    "vms-api-server",
+    "vms-rtsp-proxy",
+  ];
   const samples = [];
-  const TOTAL_SAMPLES = 6;
-  const SAMPLE_INTERVAL_MS = 5000; // 5s between samples
 
-  log(`Collecting ${TOTAL_SAMPLES} live samples (interval ${SAMPLE_INTERVAL_MS / 1000}s) across all active containers & GPU...`);
-
-  for (let i = 0; i < TOTAL_SAMPLES; i++) {
-    const sample = getStats();
+  for (let i = 0; i < totalSamples; i++) {
+    const sample = collectSample();
+    const runningCount = monitored.filter((c) => sample.containers[c]).length;
+    if (runningCount === 0) {
+      console.error("[SOAK] FAIL: Zero Quantis containers running in docker stats.");
+      process.exit(1);
+    }
     samples.push(sample);
-    const workerMem = sample.containers["vms-ai-vision-worker"]?.memMiB?.toFixed(1) || "N/A";
-    const recorderMem = sample.containers["vms-recorder"]?.memMiB?.toFixed(1) || "N/A";
-    const transcodeMem = sample.containers["vms-transcode-worker"]?.memMiB?.toFixed(1) || "N/A";
-    log(`Sample [${i + 1}/${TOTAL_SAMPLES}]: Vision Worker=${workerMem} MiB, Recorder=${recorderMem} MiB, Transcode Worker=${transcodeMem} MiB, GPU VRAM=${sample.gpu.vramUsed} MiB (${sample.gpu.temp}°C)`);
 
-    if (i < TOTAL_SAMPLES - 1) {
-      await new Promise((r) => setTimeout(r, SAMPLE_INTERVAL_MS));
+    const summary = monitored
+      .map((c) => `${c}=${sample.containers[c]?.memMiB?.toFixed(1) ?? "N/A"}MiB`)
+      .join(", ");
+    const gpuSummary = sample.gpu
+      ? `VRAM=${sample.gpu.vramUsed}MiB (${sample.gpu.temp}C)`
+      : "GPU=UNVERIFIED-HW";
+    log(`Sample [${i + 1}/${totalSamples}]: ${summary} | ${gpuSummary}`);
+
+    if (i < totalSamples - 1) {
+      await new Promise((r) => setTimeout(r, intervalSec * 1000));
     }
   }
 
-  // Trend analysis (Simple linear slope for key services)
-  log("\n--- Analyzing Memory Slopes (Leak Detection) ---");
-  const first = samples[0];
-  const last = samples[samples.length - 1];
-
-  const analysis = {};
-  const monitored = ["vms-ai-vision-worker", "vms-recorder", "vms-transcode-worker", "vms-api-server"];
-
+  // Evaluate second-half sustained monotonic growth (> 15% slope & > 50 MiB)
+  const midIdx = Math.floor(samples.length / 2);
   let leakDetected = false;
+
   for (const c of monitored) {
-    const memStart = first.containers[c]?.memMiB || 0;
-    const memEnd = last.containers[c]?.memMiB || 0;
-    const minMem = Math.min(...samples.map((s) => s.containers[c]?.memMiB || 0));
-    const maxMem = Math.max(...samples.map((s) => s.containers[c]?.memMiB || 0));
-    const deltaMiB = memEnd - memStart;
-    const deltaPct = memStart > 0 ? (deltaMiB / memStart) * 100 : 0;
+    const series = samples.map((s) => s.containers[c]?.memMiB ?? 0);
+    const startMem = series[0];
+    const midMem = series[midIdx];
+    const endMem = series[series.length - 1];
+    const minSecondHalf = Math.min(...series.slice(midIdx));
+    const growthSecondHalfPct = midMem > 0 ? ((endMem - midMem) / midMem) * 100 : 0;
+    const growthDeltaMiB = endMem - startMem;
 
-    analysis[c] = { memStart, memEnd, minMem, maxMem, deltaMiB, deltaPct };
-    log(` - ${c}: Start=${memStart.toFixed(1)} MiB, End=${memEnd.toFixed(1)} MiB (Min=${minMem.toFixed(1)}, Max=${maxMem.toFixed(1)}), Delta=${deltaMiB > 0 ? "+" : ""}${deltaMiB.toFixed(2)} MiB`);
+    log(
+      ` - ${c}: start=${startMem.toFixed(1)}MiB, mid=${midMem.toFixed(1)}MiB, end=${endMem.toFixed(
+        1
+      )}MiB, 2ndHalfSlope=${growthSecondHalfPct.toFixed(1)}%`
+    );
 
-    // In transcode worker, memory fluctuates dynamically between idle (~150MB) and active encode (~650MB)
     if (c === "vms-transcode-worker") {
-      // Memory frees when job completes (min memory <= start memory)
-      if (minMem <= memStart * 1.1) {
-        log(`   -> [${c}] Memory deallocates between jobs (Min ${minMem.toFixed(1)} MiB <= Start ${memStart.toFixed(1)} MiB): NO LEAK`);
-      } else {
+      if (minSecondHalf > startMem * 1.25 && growthDeltaMiB > 80) {
         leakDetected = true;
       }
-    } else {
-      // Sustained upward trend check for persistent workers
-      if (deltaPct > 15.0 && deltaMiB > 50) {
-        leakDetected = true;
-      }
+    } else if (growthSecondHalfPct > 15.0 && growthDeltaMiB > 50) {
+      leakDetected = true;
     }
   }
 
-  const vramDelta = last.gpu.vramUsed - first.gpu.vramUsed;
-  log(` - GPU VRAM: Start=${first.gpu.vramUsed} MiB, End=${last.gpu.vramUsed} MiB, Delta=${vramDelta > 0 ? "+" : ""}${vramDelta} MiB`);
-
-  log("\n==========================================================");
-  if (!leakDetected) {
-    log("SOAK AUDIT RESULT: PASS (No memory leak trend detected; RSS and VRAM are bounded and stable)");
+  log("==========================================================");
+  if (leakDetected) {
+    log("SOAK AUDIT RESULT: FAIL (Sustained memory growth > 15% detected)");
+    process.exit(1);
+  }
+  if (!isFullGateRun) {
+    log(
+      `SOAK AUDIT RESULT: PARTIAL-SMOKE (${minutes}m < 60m required for Gate G7.3 PASS; no leak detected in smoke window)`
+    );
   } else {
-    log("SOAK AUDIT RESULT: FAIL (Sustained upward memory slope detected)");
+    log("SOAK AUDIT RESULT: G7.3 PASS (60m+ soak completed with bounded RSS and VRAM)");
   }
   log("==========================================================");
 }
 
-main().catch(console.error);
+main().catch((err) => {
+  console.error("[SOAK] FAIL:", err.message || err);
+  process.exit(1);
+});

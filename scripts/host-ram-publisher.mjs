@@ -1,14 +1,59 @@
-import os from 'node:os';
-import fs from 'node:fs';
-import path from 'node:path';
-import dgram from 'node:dgram';
-import crypto from 'node:crypto';
-import { fileURLToPath } from 'node:url';
+import os from "node:os";
+import fs from "node:fs";
+import path from "node:path";
+import dgram from "node:dgram";
+import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const hostRamFilePath = path.resolve(__dirname, '../data/host_ram.json');
-const onvifFilePath = path.resolve(__dirname, '../data/discovered_onvif.json');
-const onvifTriggerPath = path.resolve(__dirname, '../data/onvif_discover_trigger.json');
+const rootDir = path.resolve(__dirname, "..");
+const pidFilePath = path.join(rootDir, ".vms-host-publisher.pid");
+const dataDir = path.join(rootDir, "data");
+const hostRamFilePath = path.join(dataDir, "host_ram.json");
+const onvifFilePath = path.join(dataDir, "discovered_onvif.json");
+const onvifTriggerPath = path.join(dataDir, "onvif_discover_trigger.json");
+
+const DISCOVERY_TTL_MS = 5 * 60_000;
+
+// Prevent duplicate background publishers via PID file lock
+if (fs.existsSync(pidFilePath)) {
+  try {
+    const existingPid = Number(fs.readFileSync(pidFilePath, "utf8").trim());
+    if (Number.isInteger(existingPid) && existingPid > 0 && existingPid !== process.pid) {
+      process.kill(existingPid, 0);
+      console.log(`[Host Publisher] Already running under PID ${existingPid}; exiting.`);
+      process.exit(0);
+    }
+  } catch {
+    // Stale PID file — overwrite cleanly
+  }
+}
+
+fs.mkdirSync(dataDir, { recursive: true });
+fs.writeFileSync(pidFilePath, `${process.pid}\n`, "utf8");
+
+function cleanupPidFile() {
+  try {
+    if (fs.existsSync(pidFilePath)) {
+      const recorded = Number(fs.readFileSync(pidFilePath, "utf8").trim());
+      if (recorded === process.pid) {
+        fs.unlinkSync(pidFilePath);
+      }
+    }
+  } catch {
+    // Ignore cleanup errors
+  }
+}
+
+process.once("SIGINT", () => {
+  cleanupPidFile();
+  process.exit(0);
+});
+process.once("SIGTERM", () => {
+  cleanupPidFile();
+  process.exit(0);
+});
+process.once("exit", cleanupPidFile);
 
 function updateHostRam() {
   try {
@@ -25,19 +70,28 @@ function updateHostRam() {
       timestamp: Date.now(),
     });
 
-    fs.writeFileSync(hostRamFilePath, payload, 'utf8');
-  } catch (err) {
-    // Ignore error
+    fs.writeFileSync(hostRamFilePath, payload, "utf8");
+  } catch {
+    // Ignore transient write errors
   }
 }
 
-// WS-Discovery Multi-NIC scanning
 let isScanning = false;
 const discoveredMap = new Map();
+
+function pruneStaleDiscoveredCameras() {
+  const cutoff = Date.now() - DISCOVERY_TTL_MS;
+  for (const [ip, entry] of discoveredMap.entries()) {
+    if ((entry?.lastSeen || 0) < cutoff) {
+      discoveredMap.delete(ip);
+    }
+  }
+}
 
 function runHostDiscovery() {
   if (isScanning) return;
   isScanning = true;
+  pruneStaleDiscoveredCameras();
 
   const msgId = "urn:uuid:" + crypto.randomUUID();
   const probeXml = `<?xml version="1.0" encoding="utf-8"?>
@@ -95,7 +149,7 @@ function runHostDiscovery() {
           const scopesMatch = xml.match(/<[^:]*:Scopes>([^<]+)<\/[^:]*:Scopes>/i);
           const scopes = scopesMatch ? scopesMatch[1].trim().split(/\s+/) : [];
 
-          let name = "Kamera ONVIF";
+          let name = "ONVIF Camera";
           let model = "Generic";
           let brand = "General";
           const profiles = [];
@@ -142,9 +196,12 @@ function runHostDiscovery() {
 
   setTimeout(() => {
     for (const s of sockets) {
-      try { s.close(); } catch {}
+      try {
+        s.close();
+      } catch {}
     }
     isScanning = false;
+    pruneStaleDiscoveredCameras();
 
     try {
       const list = Array.from(discoveredMap.values());
@@ -152,25 +209,22 @@ function runHostDiscovery() {
     } catch {}
 
     if (fs.existsSync(onvifTriggerPath)) {
-      try { fs.unlinkSync(onvifTriggerPath); } catch {}
+      try {
+        fs.unlinkSync(onvifTriggerPath);
+      } catch {}
     }
   }, 2500);
 }
 
-// Initial discovery & RAM write
 updateHostRam();
 runHostDiscovery();
 
-// Periodic update every 2 seconds for RAM
 setInterval(updateHostRam, 2000);
-
-// Periodic discovery scan every 25 seconds or on trigger
 setInterval(() => {
   if (fs.existsSync(onvifTriggerPath)) {
     runHostDiscovery();
   }
 }, 2000);
-
 setInterval(runHostDiscovery, 25000);
 
-console.log('[Host Publisher] Publishing RAM and ONVIF devices to data directory');
+console.log(`[Host Publisher] PID ${process.pid} publishing RAM and ONVIF devices to data directory`);

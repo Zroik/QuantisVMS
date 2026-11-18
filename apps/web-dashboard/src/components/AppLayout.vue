@@ -74,7 +74,7 @@
             type="button"
             @click="toggleLang"
             :title="i18n.t('nav.lang')"
-            :aria-label="i18n.t('nav.lang')"
+            :aria-label="`${i18n.t('nav.lang')}: ${i18n.locale.value.toUpperCase()}`"
           >
             {{ i18n.locale.value.toUpperCase() }}
           </button>

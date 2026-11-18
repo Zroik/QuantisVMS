@@ -314,9 +314,21 @@ A comprehensive audit was executed across the entire Quantis codebase, including
 - `pnpm --filter @vms/web-dashboard build`: `vite v8.3.5 built in 1.11s` (restored `VmafTelemetryView.vue` at `/vmaf`, repaired `TimelineView.vue`, `HardwareMonitorView.vue`, `CameraControlPanel.vue`, `ClassTogglePanel.vue`, WCAG 2.1 AA `ui/*` primitives, and deleted orphaned `Card*.vue` + `app.ts`).
 - `pnpm --filter @vms/api-server typecheck && pnpm --filter @vms/api-server test`: `tsc --noEmit` clean; `Test Files 26 passed | 1 skipped (27), Tests 143 passed | 5 skipped (148)`.
 
-
-
-
-
+### Gate G-P5 — Mandatory Security Verification Suite, De-Gamed Gates, WCAG AA E2E, ESLint/CI & Repository Hygiene
+- `node scripts/scan-secrets.mjs`: `Secret scan PASSED: zero cleartext secrets or high-risk credential patterns found.`
+- `node scripts/check-i18n.mjs`: `[PASS] check-i18n verified 633 symmetric keys + placeholders across 28 Vue components (0 violations).`
+- `node scripts/check-design-tokens.mjs`: `[PASS] check-design-tokens scanned 29 frontend files (0 violations).`
+- `pnpm lint`: `0` errors across `recorder`, `api-server`, `web-dashboard` (`eslint.config.mjs` flat config), `services/ai-vision-worker` (`ruff check .`: `All checks passed!`), and `services/media-engine/rtsp-proxy` (`ruff check .`: `All checks passed!`).
+- `pnpm typecheck && pnpm build`: `tsc --noEmit` + `vue-tsc --noEmit` + `vite v8.3.5` production build clean across all 3 TypeScript/Vue workspaces (`built in 907ms`).
+- `pnpm test` (against live `127.0.0.1:3306` MySQL 8.4 + `127.0.0.1:6379` Redis):
+  - `@vms/api-server`: `Test Files 27 passed | 1 skipped (28), Tests 150 passed | 5 skipped (155)` — including `src/security-verification.integration.test.ts` (`7 passed (7)` across all 7 security domains: `.strict()` Zod + `TRACE -> 405` + parameterized SQL, XSS/RTSP credential masking, `HttpOnly; SameSite=Strict` cookies + CSRF `Origin`/`X-Requested-With` + singleflight 5s refresh grace vs replay revocation + logout Socket/ticket invalidation, CSP/headers, `OutboundNetworkGuard` DNS-rebinding `127.0.0.2` + XXE/`512 KiB` SOAP guard + viewer `403`, `/data` `realpath` traversal/symlink sandbox + `stream_ticket` enforcement, and `vms_ai` least-privilege `ER_TABLEACCESS_DENIED_ERROR` + bounded Argon2 webhook semaphore).
+  - `@vms/web-dashboard`: `Test Files 8 passed (8), Tests 41 passed (41)`.
+  - `@vms/recorder`: `Test Files 3 passed | 1 skipped (4), Tests 11 passed | 3 skipped (14)`.
+  - `services/ai-vision-worker`: `38 passed in 4.27s` (loading SHA-256 verified `./data/models/yolov8n.pt` via `resolve_model_path`, with zero tracked binary weights in Git).
+  - `services/media-engine/rtsp-proxy`: `7 passed in 0.57s`.
+- `pnpm --filter @vms/web-dashboard exec playwright test` (strictly bound to `127.0.0.1:5173`): `7 passed, 1 skipped (22.9s)` across Desktop Chromium (`1440×900`) and Mobile (`360×800`) — `0` `@axe-core/playwright` violations with `color-contrast` **enabled** across all 6 views (`login`, `live`, `vmaf`, `playback`, `monitor`, `configuration`) in both Light and Dark themes, plus 12 updated screenshots in `docs/screenshots/`.
+- `node scripts/security-audit.mjs` (de-gamed Spec §10 verifier): Exit `0` — `Sec.1 PASS`, `Sec.4 PASS` (`58` prod TS files, `0` template SQL), `Sec.5 PASS` (`0` shell spawns, `0` unsafe DOM sinks, `scan-secrets PASSED`), `Sec.7 PASS` (`0` internal host ports in prod `docker-compose.yml`, Redis `--requirepass`), `Sec.8 PASS` (`9/9` services hardened), `Sec.9 PASS` (`pnpm audit --prod --audit-level=high` exit `0`, `uv pip-audit` exit `0`), `Sec.10 PASS` (AGPL-3.0 + FFmpeg `--enable-nonfree` notices in `README.md`); `Sec.2`/`Sec.3`/`Sec.6` honestly reported `UNVERIFIED-HW` against `:3000` Docker container endpoint (and verified against live MySQL/Redis on `127.0.0.1` in `security-verification.integration.test.ts`).
+- Hardware & Live Docker Stack Honest Status (`UNVERIFIED-HW`):
+  - Physical NVIDIA RTX 4060 / WSL2 Docker stack gates (`vms-ffmpeg-cuda:8.1` `libvmaf_cuda` + `av1_nvenc` `pipeline.integration.test.ts`, `recorder.integration.test.ts`, `scripts/e2e-verifier.mjs`, `scripts/clean-clone-test.sh` `G7.5`, and 60-minute `scripts/soak-test.mjs` `G7.3`) were not executed in this non-Docker Windows shell and remain explicitly labeled `UNVERIFIED-HW`.
 
 

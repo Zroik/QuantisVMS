@@ -1,6 +1,6 @@
 # Quantis Architecture Document
 
-This document describes the high-level architecture, module decomposition, pipeline lifecycles, and security boundaries of Quantis Video Management System (VMS).
+This document describes the module boundaries, data flows, pipeline lifecycles, and security invariants of the Quantis Video Management System (VMS).
 
 ---
 
@@ -8,98 +8,99 @@ This document describes the high-level architecture, module decomposition, pipel
 
 ```mermaid
 flowchart TD
-    subgraph Edge ["Cameras & Sources"]
-        Hikvision["Hikvision IP Camera\n(RTSP 1080p25)"]
-        SimCams["Simulated Cameras 1-3\n(FFmpeg testsrc / smpte)"]
+    subgraph Edge ["IP Cameras & ONVIF Sources"]
+        Cam["RTSP / RTSPS / ONVIF Cameras\n(Basic & RFC 2617 Digest Auth)"]
     end
 
-    subgraph MediaRouter ["Media Routing Layer"]
-        MediaMTX["MediaMTX Server\n(RTSP/HLS/WebRTC WHEP)"]
+    subgraph MediaPlane ["Media Routing & Capture"]
+        Proxy["vms-rtsp-proxy (:8555 internal)\nAES-256-GCM Credential Decrypt & Digest Relay"]
+        MediaMTX["vms-mediamtx (:8554 / :8888 / :8889)\nSingle-Pull RTSP Relay + LL-HLS + WebRTC WHEP"]
+        Recorder["vms-recorder\nSupervised Zero-CPU FFmpeg Segmenter\nFragmented MP4 (frag_keyframe+empty_moov)"]
     end
 
-    subgraph CoreServices ["VMS Engine Services"]
-        Recorder["vms-recorder\n(Zero-CPU Supervised FFmpeg)\nFragmented MP4"]
-        Vision["vms-ai-vision-worker\n(YOLO26n FP16 PyTorch)\nActivity Indexer & NVML"]
-        Transcoder["vms-transcode-worker\n(BullMQ + NVENC + VMAF)\nChunked Bisection Search"]
+    subgraph ComputePlane ["GPU Analytics & Compression"]
+        Vision["vms-ai-vision-worker (Python 3.12)\nYOLOv8n FP16 / Fingerprinted TensorRT\nSub-Second Class Toggle & 20s Activity Indexer"]
+        Transcoder["vms-transcode-worker (BullMQ v6)\n8-Bit VMAF Bisection Search (libvmaf_cuda)\nChunked NVENC AV1/HEVC + 5-Point Verification"]
     end
 
-    subgraph DataPlane ["Persistence & State"]
-        MySQL[("MySQL 8.4\nRecordings, Chunks, Probes, Events")]
-        Redis[("Redis 7.4\nPub/Sub, Rev Sync, Rate Limits")]
-        Disk[("/data\n/data/raw, /data/compressed, /data/snapshots")]
+    subgraph DataPlane ["Persistence & Sandbox"]
+        MySQL[("MySQL 8.4 (UTC +00:00)\nScoped Service Accounts\nusers / cameras / recordings / audit")]
+        Redis[("Redis 7.4 (--requirepass)\nPub/Sub, Ticket Revocation, Rate Limits")]
+        Disk[("/data Canonical Sandbox\n/data/raw, /data/compressed, /data/tmp, /data/models")]
     end
 
-    subgraph ApplicationPlane ["API & Frontend"]
-        APIServer["vms-api-server\n(Express 5 + Socket.IO + Zod)"]
-        Dashboard["vms-web-dashboard\n(Vue 3 + Tailwind v4 + Nginx)"]
+    subgraph ControlPlane ["API & Web Console"]
+        APIServer["vms-api-server (:3000 internal)\nExpress 5 + Socket.IO + Strict Zod"]
+        Dashboard["vms-web-dashboard (:8080)\nNginx Reverse Proxy + Vue 3 + Quantis Tokens"]
     end
 
-    Hikvision -->|RTSP TCP| MediaMTX
-    SimCams -->|RTSP TCP| MediaMTX
+    Cam -->|RTSP / RTSPS| Proxy
+    Proxy -->|Loopback Relay| MediaMTX
+    MediaMTX -->|RTSP| Recorder
+    MediaMTX -->|RTSP| Vision
+    MediaMTX -->|WHEP / LL-HLS via Nginx| Dashboard
 
-    MediaMTX -->|Single Internal Pull| Recorder
-    MediaMTX -->|Single Internal Pull| Vision
-    MediaMTX -->|WebRTC / HLS| Dashboard
+    Recorder -->|Write .mp4| Disk
+    Recorder -->|RECORDING -> RAW / SKIPPED| MySQL
+    Vision -->|ai:detections & rev sync| Redis
+    Vision -->|Activity Windows & Events| MySQL
 
-    Recorder -->|Write .mp4 Fragments| Disk
-    Recorder -->|Status RECORDING->RAW| MySQL
-    Recorder -->|camera:changed| Redis
+    Transcoder <-->|Prioritized ZSET & Heartbeat| Redis
+    Transcoder <-->|Transitions & Probe Logs| MySQL
+    Transcoder -->|Read Raw / Write Verified MP4| Disk
 
-    Vision -->|BBoxes & Classes| Redis
-    Vision -->|Windows & Dedupe| MySQL
-    Vision -->|cam:rev & classes| Redis
-
-    APIServer <-->|Pub/Sub & Sockets| Redis
-    APIServer <-->|Queries & Migrations| MySQL
-    APIServer -->|Range 206 Playback| Disk
-
-    Transcoder <-->|Queue & Watermark| Redis
-    Transcoder <-->|Status & Probe Logs| MySQL
-    Transcoder -->|Read Raw & Write AV1| Disk
-
-    Dashboard <-->|REST & Socket.IO| APIServer
+    APIServer <-->|Queries & Audit Trail| MySQL
+    APIServer <-->|Tickets, Sessions & Pub/Sub| Redis
+    APIServer -->|Range 206 Streaming| Disk
+    Dashboard <-->|HTTPS / REST / WS| APIServer
 ```
 
 ---
 
-## 2. Core Pipelines
+## 2. Deepened Domain Modules
 
-### A. Zero-CPU Capture & Fragmentation Pipeline
-1. **Single Connection Ingestion**: MediaMTX pulls one stream per camera (`rtsp://mediamtx:8554/cam{ID}`).
-2. **Crash-Safe Segmenting**: FFmpeg captures the RTSP feed using `-c copy -f mp4 -movflags frag_keyframe+empty_moov+default_base_moof` in 10-second segments.
-3. **Continuous Playability**: Every fragment is fully readable and browser-playable without requiring finalization.
-4. **Resilience & Reconciliation**: If the recorder crashes (`SIGKILL`), the startup reconciler inspects orphaned `RECORDING` rows. Valid fragments are finalized as `RAW`; 0-byte or unreadable fragments are documented as `SKIPPED` per Decision D-006.
-
-### B. AI Vision & Dynamic Class Filtering Pipeline
-1. **Frame Ingestion**: PyAV reads the stream at `AI_FPS=10.0` with a bounded drop queue.
-2. **YOLO26n Inference**: Single loaded PyTorch CUDA engine executes inference across all active cameras.
-3. **Sub-Second Class Toggle**: Class masks (Person, Vehicles, Pets, Custom) are stored in Redis (`cam:{id}:classes`) with monotonic revision tracking. Toggling classes updates in-memory filter sets in < 1 second without reloading the neural network.
-4. **Forensic Activity Indexing**: Weights detections (`person=3, vehicle=2, pet=1, other=1`) over 20-second time-aligned windows (`recording_activity_windows`).
-
-### C. Smart Probing & Hardware Transcoding Pipeline
-1. **Prioritization Scheduler**: Shortest-job-first + aging + activity weighting formula selects candidate recordings.
-2. **Peak Window Selection**: Selects the highest activity 20-second window for each 10-minute chunk.
-3. **Bisection CQ Search**: Probes the peak window using NVENC (`av1_nvenc` / `hevc_nvenc`) and evaluates quality with `libvmaf_cuda` in ≤ 5 iterations until reaching optimal CQ satisfying Mean ≥ 85.0 and p25 ≥ 81.0.
-4. **Chunked Encode & Concat**: Encodes independent chunks at their optimal CQ and joins them with `-c copy` and `+faststart`.
-5. **5-Point Verification**: Before unlinking raw data, verifies ffprobe compliance, frame count match, decode completeness, sample VMAF score, and positive size reduction.
-
----
-
-## 3. Trust Boundaries & Security Architecture (Spec §10)
-
-| Boundary | Threat (STRIDE) | Enforced Mitigation |
+| Module | Location | Responsibility & Invariants |
 |---|---|---|
-| **Client $\to$ API** | Spoofing, Elevation | Argon2id password hashing, 15-min JWT access tokens, rotating `httpOnly; SameSite=Strict; Secure` refresh cookies, Socket.IO handshake auth |
-| **API $\to$ Database** | Tampering, Injection | 100% parameterized SQL queries via `mysql2/promise` with `?` placeholders; zero string-interpolated SQL |
-| **Client $\to$ Filesystem** | Information Disclosure | `isPathSafe` verifies `path.resolve` strictly resides within `/data/raw` or `/data/compressed`; traversal sequences (`../`) rejected with 403 |
-| **RTSP Credentials** | Information Disclosure | Encrypted with AES-256-GCM using 32-byte `CREDENTIAL_KEY`; masked as `rtsp://***:***@host` in all responses, logs, and sockets |
-| **Docker Network** | Denial of Service, Tampering | MySQL and Redis are unexposed to the host network; Redis protected by `requirepass`; external access routed strictly through Nginx reverse proxy |
-| **OS Processes** | Remote Code Execution | Zero shell executions (`spawn(file, args[])` used exclusively); no `child_process.exec` in production code |
+| **`MediaTicketService`** | `apps/api-server/src/auth/media-ticket.ts` | Mints short-lived (`60–300s`) single-purpose HS256 `media_ticket` and `stream_ticket` tokens carrying `sessionGen`. Rejects Bearer access JWTs in URL query strings and invalidates all active tickets on logout or password rotation. |
+| **`OutboundNetworkGuard`** | `apps/api-server/src/security/outbound-guard.ts` | Resolves hostnames via `dns.lookup(..., { all: true })` and rejects loopback (`127.0.0.0/8`, `::1`, `::ffff:127.0.0.1`), link-local/metadata (`169.254.0.0/16`), multicast, integer/octal/hex IP aliases, and internal container names (`mysql`, `redis`, `mediamtx`, `rtsp-proxy`, `api-server`). |
+| **`CameraProvisioningService`** | `apps/api-server/src/cameras/provisioning.service.ts` | Owns camera CRUD, AES-256-GCM encryption, cached credential masking (`rtsp://***:***@host`), transactional split-sensor child slice lifecycle (`parent_camera_id`), soft-archive (`archived_at`), restore, and optional `?purgeMedia=true` disk cleanup. |
+| **`SystemConfigStore`** | `apps/api-server/src/config/store.ts` | Owns the 9-section typed `SystemConfig` schema (`.strict()` + post-merge `.superRefine()` cross-field checks), transactional MySQL persistence (`FOR UPDATE`), `system_audit_logs` recording, `config:changed` Redis broadcasts, and viewer-safe `/api/config/ui-public` projection. |
+| **`StorageDirectoryManager`** | `apps/api-server/src/config/storage-dirs.ts` | Enforces `fsp.realpath` + trailing `path.sep` containment inside `/data`, rejects `..` traversal and symlinks escaping `/data`, and serves singleflight-cached disk breakdowns. |
 
 ---
 
-## 4. Legal & Compliance Notice
+## 3. Core Pipelines
 
-- **Ultralytics YOLO**: Licensed under GNU Affero General Public License v3.0 (AGPL-3.0). Any network service interacting with modified derivatives must provide source code availability under AGPL-3.0.
-- **FFmpeg Nonfree**: Binaries linking `libvmaf` and NVIDIA NVENC proprietary SDK headers fall under FFmpeg `--enable-nonfree`. They are intended for internal self-hosted enterprise deployment and must not be redistributed commercially as public pre-compiled binaries.
+### A. Zero-CPU Capture & Crash-Safe Reconciliation
+1. `rtsp-proxy` decrypts `cam:{id}:rtsp_url` from Redis using `CREDENTIAL_KEY`, negotiates upstream Basic or RFC 2617 Digest auth over RTSP/RTSPS, and relays a single stream per physical camera into `mediamtx`.
+2. `vms-recorder` supervises one `ffmpeg -c copy -f segment -movflags frag_keyframe+empty_moov+default_base_moof` child per root camera (`parent_camera_id IS NULL`), serializing segment transitions on `fileEventChain` so finalization races never regress `RAW` rows back to `RECORDING`.
+3. On startup after an unclean exit (`SIGKILL`), `reconciler.ts` inspects interrupted `RECORDING` rows: valid fragments transition to `RAW`, while 0-byte/unreadable fragments transition to `SKIPPED` (`D-006`).
 
+### B. AI Vision & Sub-Second Class Filtering
+1. `vms-ai-vision-worker` decodes frames via PyAV and runs YOLOv8n inference (verifying GPU/TensorRT/Ultralytics SHA-256 engine fingerprints before loading cached `.engine` files).
+2. `ToggleSync` listens to `ai:toggle` pub/sub and performs periodic `mget` revision reconciliation (`cam:{id}:rev`), updating per-camera class masks and confidence thresholds in `< 1s` without reloading model weights.
+3. Detections are aggregated into 20-second `recording_activity_windows` (`person=3, vehicle=2, pet=1, other=1`) and deduplicated in `ai_detection_events`.
+
+### C. Smart Probing & 5-Point Verified Compression
+1. Eligible `RAW` segments (past `compressionDelayHours` or accelerated by `highWatermarkPct`) are enqueued into BullMQ v6 with shortest-job-first + aging + activity priority (`D-011`).
+2. Each 10-minute chunk's peak 20s activity window is probed in 8-bit `yuv420p` parity via CQ bisection (`18..48`) using `libvmaf_cuda` (with bounded watchdog fallback to CPU `libvmaf`) until `targetVmafMean` and `targetVmafP25` are satisfied.
+3. Before any original raw MP4 can be reclaimed after `retentionGraceHours`, all 5 verification gates must pass: (1) `ffprobe` container/stream validity, (2) frame count parity (`<= 1%` delta), (3) full decode error check, (4) post-encode sample VMAF verification at exact `start_offset_sec`, and (5) strict size reduction (`compressed < raw`, otherwise `SKIPPED`).
+
+---
+
+## 4. Trust Boundaries & Security Controls (Spec §10)
+
+| Boundary | Threat | Enforced Control |
+|---|---|---|
+| **Browser <-> Nginx / API** | XSS, Clickjacking, Token Theft, CSRF | Zero tokens in `localStorage`; in-memory access JWT (`<= 15m`) + `HttpOnly; SameSite=Strict; Path=/api/auth` refresh cookie (`__Secure-` when TLS active) with singleflight 5s multi-tab grace and reuse revocation; `Origin` + `X-Requested-With` CSRF guard; strict CSP (`worker-src 'self' blob:; object-src 'none'; frame-ancestors 'self'`); self-hosted `.woff2` fonts. |
+| **Media Streaming** | URL Token Leakage | Scoped `media_ticket` / `stream_ticket` query tokens (`sessionGen`-bound); Bearer access JWTs rejected with `401` on `?token=`. |
+| **ONVIF / RTSP Outbound** | SSRF, DNS Rebinding, XXE | `OutboundNetworkGuard` DNS-pinning; SOAP `XAddr` pinned to camera IP; `fast-xml-parser` (`processEntities: false`, external entities rejected, `512 KiB` stream cap); `requireRole("admin")`. |
+| **Database & Filesystem** | SQLi, Privilege Escalation, Path Escape | 100% `?` / `%s` parameterized SQL; scoped MySQL users (`vms_recorder`, `vms_transcode`, `vms_ai` denied `users` and `system_audit_logs`); `realpath` containment inside `/data`; `spawn(..., { shell: false })`. |
+| **Internal Webhooks** | Argon2 CPU/RAM DoS | `/internal/mediamtx/auth` requires `mtx_hook` Basic secret, `20/min` IP failure limiter, `30s` HMAC cache, and `AsyncSemaphore(4, 16)` Argon2 concurrency cap. |
+
+---
+
+## 5. Licensing & Redistribution Notice
+
+- **Ultralytics YOLO**: Licensed under [GNU Affero General Public License v3.0 (AGPL-3.0)](https://www.gnu.org/licenses/agpl-3.0.html).
+- **FFmpeg (`--enable-nonfree`)**: Custom local FFmpeg builds linking `libvmaf_cuda` and NVIDIA CUDA/NVENC headers (`services/media-engine/Dockerfile.ffmpeg`) are **non-redistributable** per Spec §2 E19 and must be built locally on the deployment host rather than pushed to public container registries.

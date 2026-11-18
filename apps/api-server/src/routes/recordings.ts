@@ -9,7 +9,7 @@ import { authenticateToken, authenticateMediaToken, requireRole } from "../auth/
 import { issueRecordingTicket } from "../auth/media-ticket.js";
 import { getTranscodeQueue } from "../transcode/queue-singleton.js";
 import { enqueueRecording } from "../transcode/enqueue.js";
-import { getRegisteredSafeStorageDirs } from "../config/storage-dirs.js";
+import { getRegisteredSafeStorageDirs, resolveDefaultStorageRoot } from "../config/storage-dirs.js";
 import { systemConfigStore } from "../config/store.js";
 
 export const recordingsRouter = Router();
@@ -21,9 +21,12 @@ recordingsRouter.use((req, res, next) => {
   return authenticateToken(req, res, next);
 });
 
-const RAW_DIR_LEXICAL = path.resolve(process.env.RAW_DIR || "data/raw");
-const COMPRESSED_DIR_LEXICAL = path.resolve(process.env.COMPRESSED_DIR || "data/compressed");
-const DATA_DIR_LEXICAL = path.resolve(process.env.DATA_DIR || "data");
+function getLexicalStorageDirs(): string[] {
+  const dataRoot = resolveDefaultStorageRoot();
+  const rawDir = path.resolve(process.env.RAW_DIR || path.join(dataRoot, "raw"));
+  const compDir = path.resolve(process.env.COMPRESSED_DIR || path.join(dataRoot, "compressed"));
+  return [rawDir, compDir, dataRoot];
+}
 
 let resolvedAllowedDirsPromise: Promise<string[]> | null = null;
 
@@ -34,13 +37,9 @@ systemConfigStore.subscribe((_cfg, updatedSections) => {
 });
 
 async function getAllowedStorageDirsAsync(): Promise<string[]> {
+  const lexicalDirs = getLexicalStorageDirs();
   if (!resolvedAllowedDirsPromise) {
-    const candidates = [
-      RAW_DIR_LEXICAL,
-      COMPRESSED_DIR_LEXICAL,
-      DATA_DIR_LEXICAL,
-      ...getRegisteredSafeStorageDirs(),
-    ];
+    const candidates = [...lexicalDirs, ...getRegisteredSafeStorageDirs()];
     resolvedAllowedDirsPromise = Promise.all(
       candidates.map(async (dir) => {
         try {
@@ -52,15 +51,7 @@ async function getAllowedStorageDirsAsync(): Promise<string[]> {
     );
   }
   const realDirs = await resolvedAllowedDirsPromise;
-  return Array.from(
-    new Set([
-      ...realDirs,
-      RAW_DIR_LEXICAL,
-      COMPRESSED_DIR_LEXICAL,
-      DATA_DIR_LEXICAL,
-      ...getRegisteredSafeStorageDirs(),
-    ])
-  );
+  return Array.from(new Set([...realDirs, ...lexicalDirs, ...getRegisteredSafeStorageDirs()]));
 }
 
 interface PathCacheEntry {

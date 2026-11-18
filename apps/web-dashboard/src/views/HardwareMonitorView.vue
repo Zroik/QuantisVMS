@@ -332,7 +332,7 @@
           <b style="font-size:var(--fs-lg);letter-spacing:-.02em">{{ totalIngestStr }} Mbps</b>
         </div>
       </div>
-      <div class="tw">
+      <div class="tw" tabindex="0" role="region" :aria-label="t('hw.tableTitle')">
         <table>
           <thead>
             <tr>
@@ -1249,7 +1249,8 @@ watch(
 
 .cpu-meta .th {
   font-size: 11px;
-  opacity: 0.85;
+  color: #111111;
+  opacity: 1;
 }
 
 .card.cpu {
@@ -1271,9 +1272,10 @@ watch(
 }
 
 .cpu .mt,
+.cpu .nt,
 .cpu .big small {
-  color: inherit;
-  opacity: 0.78;
+  color: #111111;
+  opacity: 1;
 }
 
 .tw {

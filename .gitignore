@@ -25,7 +25,12 @@ test-results/
 playwright-report/
 
 # Runtime data (recordings, models, tmp scratch)
-/data/
+/data/*
+!/data/raw/
+!/data/compressed/
+!/data/tmp/
+!/data/snapshots/
+!/data/models/
 /data/raw/*
 /data/compressed/*
 /data/tmp/*
@@ -37,20 +42,19 @@ playwright-report/
 !/data/snapshots/.gitkeep
 !/data/models/.gitkeep
 
-# Logs and partials
+# Logs, PID files, and partials
 *.log
 *.partial
 *.swp
+.vms-host-publisher.pid
 configuration-export.html
 .DS_Store
 Thumbs.db
 
-
-# Model binaries
+# Model binaries (fetched into /data/models via scripts/fetch-yolo-model.mjs)
 *.pt
 *.onnx
 *.engine
-!services/ai-vision-worker/yolov8n.pt
 
 # Media test files and extra video scratch
 tests/*.mp4

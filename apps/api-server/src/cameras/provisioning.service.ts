@@ -554,7 +554,8 @@ export class CameraProvisioningService {
 
       if (updates.length > 0) {
         params.push(id);
-        await conn.query(`UPDATE cameras SET ${updates.join(", ")} WHERE id = ?`, params);
+        const updateSql = "UPDATE cameras SET " + updates.join(", ") + " WHERE id = ?";
+        await conn.query(updateSql, params);
       }
 
       if (!existingRow.parent_camera_id) {

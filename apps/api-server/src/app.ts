@@ -85,7 +85,7 @@ export function createApp(): Express {
         await redis.ping();
         res.json({ status: "ok", role: "liveness", db: "ok", redis: "ok" });
         return;
-      } catch (err: any) {
+      } catch {
         res.status(503).json({ status: "degraded", role: "liveness", error: "Dependency check failed" });
         return;
       }

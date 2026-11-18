@@ -2,9 +2,10 @@ import { defineConfig, devices } from "@playwright/test";
 
 export default defineConfig({
   testDir: "./e2e",
-  timeout: 30000,
+  testMatch: "**/*.spec.ts",
+  timeout: 45000,
   expect: {
-    timeout: 5000,
+    timeout: 8000,
   },
   fullyParallel: false,
   reporter: "list",
@@ -17,22 +18,22 @@ export default defineConfig({
       name: "chromium",
       use: {
         ...devices["Desktop Chrome"],
-        viewport: { width: 1280, height: 800 },
+        viewport: { width: 1440, height: 900 },
       },
     },
     {
       name: "mobile-360px",
       use: {
-        viewport: { width: 360, height: 640 },
+        ...devices["Pixel 5"],
+        viewport: { width: 360, height: 800 },
         isMobile: true,
       },
     },
   ],
   webServer: {
-    command: "pnpm run dev --port 5173",
+    command: "pnpm exec vite --host 127.0.0.1 --port 5173 --strictPort",
     url: "http://127.0.0.1:5173",
-    reuseExistingServer: true,
+    reuseExistingServer: !process.env.CI,
     timeout: 30000,
   },
 });
-

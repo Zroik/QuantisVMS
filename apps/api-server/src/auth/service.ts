@@ -23,6 +23,7 @@ export interface TokenPair {
 }
 
 const MULTI_TAB_GRACE_MS = 5000;
+const inflightRotations = new Map<string, Promise<TokenPair>>();
 
 let ephemeralDevJwtSecret: string | null = null;
 
@@ -304,54 +305,71 @@ export async function rotateRefreshToken(token: string): Promise<TokenPair> {
     throw new Error("Invalid token format");
   }
 
-  const redis = getRedisClient();
-  const redisKey = `auth:refresh:${userId}:${jti}`;
-  const graceKey = `auth:refresh:grace:${userId}:${jti}`;
-  const parentPtrKey = `auth:refresh:parent:${userId}:${jti}`;
-  const setKey = `auth:refresh:set:${userId}`;
-
-  // If this token had a predecessor, spending this token proves the client moved forward:
-  // invalidate the predecessor's multi-tab grace entry immediately.
-  const parentJti = await redis.get(parentPtrKey);
-  if (parentJti) {
-    await redis.del(`auth:refresh:grace:${userId}:${parentJti}`, parentPtrKey);
+  const inflightKey = `${userId}:${jti}`;
+  const existingInflight = inflightRotations.get(inflightKey);
+  if (existingInflight) {
+    return existingInflight;
   }
 
-  const exists = await redis.del(redisKey);
-  await redis.srem(setKey, jti);
+  const rotationPromise = (async (): Promise<TokenPair> => {
+    const redis = getRedisClient();
+    const redisKey = `auth:refresh:${userId}:${jti}`;
+    const graceKey = `auth:refresh:grace:${userId}:${jti}`;
+    const parentPtrKey = `auth:refresh:parent:${userId}:${jti}`;
+    const setKey = `auth:refresh:set:${userId}`;
 
-  if (!exists) {
-    // Check 5s multi-tab concurrent refresh grace window before declaring reuse breach
-    const cachedGrace = await redis.get(graceKey);
-    if (cachedGrace) {
-      const gracePair = decryptGracePair(cachedGrace);
-      if (gracePair) {
-        return gracePair;
-      }
+    // If this token had a predecessor, spending this token proves the client moved forward:
+    // invalidate the predecessor's multi-tab grace entry immediately.
+    const parentJti = await redis.get(parentPtrKey);
+    if (parentJti) {
+      await redis.del(`auth:refresh:grace:${userId}:${parentJti}`, parentPtrKey);
     }
 
-    await revokeAllUserRefreshTokens(Number(userId));
-    throw new Error("Refresh token already used or revoked");
+    const exists = await redis.del(redisKey);
+    await redis.srem(setKey, jti);
+
+    if (!exists) {
+      // Check 5s multi-tab concurrent refresh grace window before declaring reuse breach
+      const cachedGrace = await redis.get(graceKey);
+      if (cachedGrace) {
+        const gracePair = decryptGracePair(cachedGrace);
+        if (gracePair) {
+          return gracePair;
+        }
+      }
+
+      await revokeAllUserRefreshTokens(Number(userId));
+      throw new Error("Refresh token already used or revoked");
+    }
+
+    const pool = getDbPool();
+    const [rows] = await pool.query<any[]>(
+      "SELECT username, role FROM users WHERE id = ? LIMIT 1",
+      [userId]
+    );
+    if (rows.length === 0) {
+      throw new Error("User no longer exists");
+    }
+
+    const currentRole = rows[0].role as "admin" | "viewer";
+    const currentUsername = String(rows[0].username);
+
+    const pair = await generateTokens(
+      { userId: Number(userId), username: currentUsername, role: currentRole },
+      String(jti)
+    );
+    await redis.set(graceKey, encryptGracePair(pair), "PX", MULTI_TAB_GRACE_MS);
+    return pair;
+  })();
+
+  inflightRotations.set(inflightKey, rotationPromise);
+  try {
+    return await rotationPromise;
+  } finally {
+    if (inflightRotations.get(inflightKey) === rotationPromise) {
+      inflightRotations.delete(inflightKey);
+    }
   }
-
-  const pool = getDbPool();
-  const [rows] = await pool.query<any[]>(
-    "SELECT username, role FROM users WHERE id = ? LIMIT 1",
-    [userId]
-  );
-  if (rows.length === 0) {
-    throw new Error("User no longer exists");
-  }
-
-  const currentRole = rows[0].role as "admin" | "viewer";
-  const currentUsername = String(rows[0].username);
-
-  const pair = await generateTokens(
-    { userId: Number(userId), username: currentUsername, role: currentRole },
-    String(jti)
-  );
-  await redis.set(graceKey, encryptGracePair(pair), "PX", MULTI_TAB_GRACE_MS);
-  return pair;
 }
 
 export async function revokeRefreshToken(token: string): Promise<number | null> {

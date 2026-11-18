@@ -1,150 +1,105 @@
 # Quantis Operations Runbook
 
-This runbook provides administrative procedures, database backup/restore workflows, troubleshooting guides, and GPU maintenance instructions for operators of Quantis Video Management System.
+This runbook documents deployment, secret rotation, MySQL backup/restore, GPU verification, storage watermark handling, and incident recovery for Quantis VMS.
 
 ---
 
-## 1. Quick Operations Reference
+## 1. Initial Provisioning & Service Management
 
-### Service Management
+### First-Time Setup
 ```bash
-# Start full production stack
+# 1. Generate strong random secrets in .env (refuses to overwrite without --force)
+pnpm env
+
+# 2. Download and SHA-256 verify YOLOv8n weights into ./data/models/yolov8n.pt
+node scripts/fetch-yolo-model.mjs
+
+# 3. Install dependencies and build workspace bundles
+pnpm install --frozen-lockfile
+pnpm build
+
+# 4. Launch production stack (only Nginx :8080 and MediaMTX WHEP/HLS ports published)
 docker compose up -d
+```
 
-# Start development stack with simulated cameras and local port mappings
-docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile dev up -d
+On Windows hosts, `start-vms.bat` launches the singleton host RAM/ONVIF publisher (tracked via `.vms-host-publisher.pid`) and starts Docker Compose. `stop-vms.bat` stops the tracked publisher PID and runs `docker compose down` **without** shutting down WSL2.
 
-# Check health and container statuses
+### Health & Readiness Checks
+```bash
+# Container states and healthchecks across all 9 services
 docker compose ps
 
-# View unified live logs
-docker compose logs -f
-
-# View specific service logs
-docker compose logs -f transcode-worker
-docker compose logs -f ai-vision-worker
-docker compose logs -f recorder
+# Liveness & full dependency readiness (MySQL + Redis + MediaMTX) via Nginx :8080
+curl -fsS http://127.0.0.1:8080/healthz
+curl -fsS http://127.0.0.1:8080/readyz
 ```
 
 ---
 
-## 2. Database Backup & Disaster Recovery
+## 2. Database Backup & Restore (MySQL 8.4)
 
-### Creating a Full Database Backup
+### Full Consistent Backup
 ```bash
-# Load credentials from .env instead of hardcoding them
 set -a; . ./.env; set +a
+mkdir -p ./backups
+BACKUP_FILE="./backups/vms_backup_$(date -u +%Y%m%dT%H%M%SZ).sql"
 
-BACKUP_DIR="./backups"
-BACKUP_FILE="${BACKUP_DIR}/vms_backup_$(date +%Y%m%d_%H%M%S).sql"
-mkdir -p "${BACKUP_DIR}"
-
-docker exec -e MYSQL_PWD="${MYSQL_PASSWORD}" vms-mysql mysqldump \
-  -u "${MYSQL_USER:-vms_user}" \
+docker exec -e MYSQL_PWD="${MYSQL_ROOT_PASSWORD}" vms-mysql mysqldump \
+  -u root \
   --single-transaction \
   --quick \
-  --triggers \
   --routines \
+  --triggers \
   "${MYSQL_DATABASE:-vms_db}" > "${BACKUP_FILE}"
-
-echo "Backup written to ${BACKUP_FILE}"
 ```
 
-### Restoring from Backup
+### Restore Procedure
 ```bash
 set -a; . ./.env; set +a
-
-# Stop every writer before restoring state
 docker compose stop api-server recorder transcode-worker ai-vision-worker
 
-cat "${BACKUP_FILE}" | docker exec -i -e MYSQL_PWD="${MYSQL_PASSWORD}" \
-  vms-mysql mysql -u "${MYSQL_USER:-vms_user}" "${MYSQL_DATABASE:-vms_db}"
+docker exec -i -e MYSQL_PWD="${MYSQL_ROOT_PASSWORD}" vms-mysql \
+  mysql -u root "${MYSQL_DATABASE:-vms_db}" < "${BACKUP_FILE}"
 
 docker compose start api-server recorder transcode-worker ai-vision-worker
 ```
 
 ---
 
-## 3. Zero-Downtime Service Upgrades
+## 3. Credential & Secret Rotation
 
-To upgrade application containers without losing live camera footage:
-
-1. **Rebuild Application Images**:
-   ```bash
-   pnpm build
-   docker compose build api-server transcode-worker ai-vision-worker web-dashboard
-   ```
-
-2. **Sequential Rolling Restart**:
-   - Restart `api-server` (Recording processes continue uninterrupted):
-     ```bash
-     docker compose up -d --no-deps api-server
-     ```
-   - Restart `ai-vision-worker` (Camera RTSP ingest remains open in MediaMTX):
-     ```bash
-     docker compose up -d --no-deps ai-vision-worker
-     ```
-   - Restart `transcode-worker` (BullMQ gracefully pauses job processing during shutdown):
-     ```bash
-     docker compose up -d --no-deps transcode-worker
-     ```
-   - Recreate `recorder` (Startup reconciler auto-finalizes any open fragments per Decision D-006):
-     ```bash
-     docker compose up -d --no-deps recorder
-     ```
+1. **Administrator Password Rotation**:
+   - Sign in as `admin`, open **Configuration -> Security & Audit**, and submit **Rotate Administrator Password**.
+   - Quantis hashes the new password with `argon2id` (`64 MiB`), increments `sessionGen`, disconnects other active Socket.IO sessions, and revokes prior refresh tokens while keeping the current session active.
+2. **JWT Secret Rotation (`JWT_SECRET`)**:
+   - Update `JWT_SECRET` (`>= 32` random bytes) in `.env` and run `docker compose up -d api-server transcode-worker`. All active browser sessions and media tickets re-authenticate cleanly.
+3. **Camera Credential Key (`CREDENTIAL_KEY`)**:
+   - `CREDENTIAL_KEY` encrypts `cameras.rtsp_url_enc` and `cameras.onvif_pass_enc` (AES-256-GCM). Keep a secure offline backup of `.env`; if rotated, re-enter camera RTSP/ONVIF credentials in **Configuration -> Cameras & ONVIF** so ciphertexts are re-encrypted under the new key and republished to `rtsp-proxy`.
 
 ---
 
-## 4. NVIDIA GPU & Driver Maintenance (RTX 4060 Laptop GPU)
+## 4. NVIDIA GPU, NVENC & `libvmaf_cuda` Maintenance
 
-### System Requirements
-- **Host GPU**: NVIDIA GeForce RTX 4060 Laptop GPU (8GB VRAM) or desktop Ada Lovelace / Ampere GPU.
-- **NVIDIA Driver**: Version $\ge 550.00$ on Windows host (WSL2 GPU passthrough) or native Linux.
-- **NVIDIA Container Toolkit**: Installed and registered inside WSL2 (`/etc/docker/daemon.json` configured with default runtime `nvidia`).
-
-### Verifying GPU Passthrough
+### Building the Local CUDA FFmpeg Image (Spec §2 E19)
 ```bash
-# Verify inside WSL2 container
-docker run --rm --gpus all nvidia/cuda:12.4.1-base-ubuntu22.04 nvidia-smi
-
-# Check FFmpeg NVENC and CUDA VMAF
-docker run --rm --gpus all ghcr.io/feldjaeger/ffmpeg-vmaf-cuda:latest -encoders | grep nvenc
-docker run --rm --gpus all ghcr.io/feldjaeger/ffmpeg-vmaf-cuda:latest -filters | grep vmaf
+docker build -f services/media-engine/Dockerfile.ffmpeg -t vms-ffmpeg-cuda:8.1 .
+docker run --rm --gpus all --entrypoint /usr/local/bin/check-ffmpeg.sh vms-ffmpeg-cuda:8.1
 ```
+*(Reminder: `--enable-nonfree` binaries link NVIDIA headers + `libvmaf_cuda` and must never be pushed to public registries.)*
+
+### Diagnosing GPU / NVENC Fallbacks
+- **Symptom**: `/vmaf` Telemetry Center badge shows `CPU Reference` instead of `CUDA Accelerated`.
+  - Run `docker exec vms-transcode-worker nvidia-smi` to verify NVIDIA Container Toolkit passthrough.
+  - Check `docker compose logs transcode-worker` for `[VMAF CUDA Warning]` timeouts; the worker automatically falls back to CPU `libvmaf` for that segment without failing the job.
+- **Symptom**: TensorRT engine rebuilds on `ai-vision-worker` startup.
+  - Expected after a GPU driver, TensorRT, or Ultralytics upgrade: `detector.py` validates a SHA-256 hardware/version `.meta.json` sidecar and automatically rebuilds stale `.engine` artifacts.
 
 ---
 
-## 5. Troubleshooting & Diagnostics
+## 5. Storage Watermarks & Forensic Data Safety
 
-### A. Hikvision Camera 401 Unauthorized
-- **Symptom**: `DESCRIBE failed: 401 Unauthorized` in recorder or worker logs.
-- **Cause**: IP cameras enforce HTTP Digest Authentication over RTSP. Special characters in passwords must be URL-encoded, and trailing sentence punctuation must not be included.
-- **Solution**: Test RTSP URL with `ffprobe`:
-  ```bash
-  ffprobe -rtsp_transport tcp "rtsp://admin:SecretPassword123%40@192.168.1.100:554/Streaming/Channels/101"
-  ```
-
-### B. Segment Files Not Appearing in MySQL on WSL Bind Mounts
-- **Symptom**: Media files exist in `/data/raw/camX/`, but database rows remain in `RECORDING` or are not registered.
-- **Cause**: Linux `inotify` file creation events do not propagate reliably across WSL2 NTFS mounts (`/mnt/d/...`).
-- **Solution**: The `vms-recorder` service includes a 1000ms directory polling fallback (`fsp.readdir`) to guarantee file detection regardless of filesystem event driver.
-
-### C. VRAM Exhaustion or GPU Watchdog Timeout
-- **Symptom**: `libvmaf_cuda` hangs or reports CUDA out-of-memory.
-- **Remediation**:
-  1. The VMAF runner enforces an automated watchdog timeout (`max(60s, 6 × sample_duration)`).
-  2. If CUDA encounters a timeout, it falls back to CPU VMAF (`libvmaf` with 16 threads) and logs `backend='cpu'`.
-  3. Ensure `TRANSCODE_CONCURRENCY=1` in `.env` to prevent multi-job VRAM contention on 8GB GPUs.
-
-### D. 0-Byte Fragments on Hard Termination
-- **Symptom**: Unplanned container crash leaves empty `.mp4` file.
-- **Remediation**: Startup reconciler checks file duration via `ffprobe`. 0-duration fragments are transitioned to documented status `SKIPPED` with explanation in `failure_reason` (Decision D-006).
-
----
-
-## 6. Storage Watermarks and Retention Management
-
-- **High Watermark (85%)**: When disk usage exceeds 85%, the transcode scheduler triggers early enqueuing of the oldest RAW recordings regardless of the standard 24-hour retention window.
-- **Critical Watermark (95%)**: Emits high-priority alert to Redis `system:alert` and Socket.IO.
-- **Zero-Loss Guarantee**: Raw recordings are **NEVER** deleted without a valid `verified_at` timestamp confirming that the compressed replacement passed ffprobe validation, frame count checks, full decode, and sample VMAF scores.
-
+- **High Watermark (`highWatermarkPct`, default `80–85%`)**:
+  - `watermark.ts` enqueues eligible `RAW` recordings oldest-first immediately, bypassing `compressionDelayHours` to reclaim space safely through verified compression.
+- **Critical Watermark (`criticalWatermarkPct`, default `90–95%`)**:
+  - Emits a `critical` `system:alert` banner to connected operators and pauses new transcode scratch writes so `/data/tmp` cannot exhaust the volume.
+  - **Hard Guardrail**: Unverified `RAW` recordings (`verified_at IS NULL`) are **never** deleted automatically, even at critical disk usage. Operators should expand `/data` storage, archive verified segments, or explicitly purge decommissioned test cameras (`DELETE /api/cameras/:id?purgeMedia=true`).

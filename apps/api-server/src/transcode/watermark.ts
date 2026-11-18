@@ -92,7 +92,6 @@ export async function evaluateDiskWatermark(
     }
     return { level: "critical", usagePct: 0, enqueuedCount: 0, alertEmitted: true };
   }
-  const delaySeconds = options.delaySeconds ?? 86400;
 
   let level: "normal" | "high" | "critical" = "normal";
   if (usagePct >= criticalWatermark) {
