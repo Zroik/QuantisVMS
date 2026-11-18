@@ -77,6 +77,23 @@ describe("RTSP Credentials Security (Spec §10 item 6, Gate G3.3)", () => {
     expect(extractRtspHost("rtsp://admin:pa@ss@192.168.1.100:554/live")).toBe("192.168.1.100:554");
   });
 
+  it("masks passwords containing '#' or '?' without leaking credentials", () => {
+    const hashUrl = "rtsp://admin:1234#secret@192.168.1.100:554/live";
+    const maskedHash = maskRtspUrl(hashUrl);
+    expect(maskedHash).toBe("rtsp://***:***@192.168.1.100:554/live");
+    expect(maskedHash).not.toContain("admin");
+    expect(maskedHash).not.toContain("1234");
+    expect(maskedHash).not.toContain("secret");
+    expect(extractRtspHost(hashUrl)).toBe("192.168.1.100:554");
+
+    const queryUrl = "rtsps://oper:pw?v=1@camera.local:322/h264?channel=1";
+    const maskedQuery = maskRtspUrl(queryUrl);
+    expect(maskedQuery).toBe("rtsps://***:***@camera.local:322/h264?channel=1");
+    expect(maskedQuery).not.toContain("oper");
+    expect(maskedQuery).not.toContain("pw");
+    expect(extractRtspHost(queryUrl)).toBe("camera.local:322");
+  });
+
   it("rejects invalid key length and enforces 32-byte requirement without silent hash derivation", () => {
     const invalidShortKey = Buffer.from("short").toString("base64");
     expect(() => deriveCredentialKey(invalidShortKey)).toThrow(/must decode to exactly 32 bytes/);

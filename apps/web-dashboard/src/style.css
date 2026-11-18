@@ -2,58 +2,78 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+@font-face {
+  font-family: "Urbanist";
+  src: url("/fonts/Urbanist-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Geist Mono";
+  src: url("/fonts/GeistMono-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
 :root {
   --f: "Urbanist", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   --sans: var(--f);
   --mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
-  /* Quantis Brand Tokens (Light Mode) */
+  /* Quantis Brand Tokens (Light Mode — Flat & WCAG 2.1 AA Verified) */
   --bg: #efefec;
   --m1: #fbfbf9;
   --m2: #dfdfdb;
   --m3: #f7f7f4;
-  --glass: #ffffff8f;
-  --glass2: #ffffffb8;
-  --rim: #fffc;
-  --raised: #fcfcfb;
+  --glass: #fcfcfb;
+  --glass2: #ffffff;
+  --rim: #11111117;
+  --raised: #ffffff;
   --well: #1111110f;
-  --line: #11111117;
+  --line: #1111111c;
   --tx: #111111;
-  --mu: #5c5c5a;
-  --fa: #666663;
+  --mu: #52524f;
+  --fa: #5c5c58;
   --ink: #111111;
   --oi: #f7f7f5;
   --ac: #bcd4f2;
   --oa: #0f1f33;
-  --iris: #2563a8;
-  --coral: #c9542b;
-  --teal: #2a7f4d;
-  --sky: #2d6cb0;
-  --good: #237a48;
-  --warn: #b4472a;
-  --crit: #c8453f;
-  --orange: #ff842e;
+  --iris: #1d5bbf;
+  --coral: #b5421b;
+  --teal: #1c743e;
+  --sky: #1d5bbf;
+  --good: #165e32;
+  --warn: #94361c;
+  --crit: #a61d17;
+  --orange: #c75e00;
   --nv: #83c038;
   --navy: #1f395e;
   --on-navy: #e8f0fc;
   --on-fill: #111111;
-  --c-or: #c75e00;
-  --c-nv: #5e9212;
+  --c-or: #9e4800;
+  --c-nv: #46700a;
   --dock: #111111;
   --on-dock: #f7f7f5;
-  --sh: 0 1px 0 #ffffffb3 inset, 0 24px 48px -30px #00000038;
+  --sh: 0 1px 2px rgba(0, 0, 0, 0.04);
   --ease: cubic-bezier(.2, .8, .2, 1);
 
-  /* Legacy aliases for backward compatibility */
+  /* Legacy & Semantic Aliases */
   --surface: #ffffff;
   --surface-2: #f7f7f4;
   --text: var(--tx);
   --muted: var(--mu);
   --faint: var(--fa);
   --accent: var(--iris);
-  --ring: 0 0 0 1px var(--rim), var(--sh);
+  --ring: 0 0 0 1px var(--line), var(--sh);
   --hair: var(--line);
   --track: var(--well);
+  --card: var(--raised);
+  --err: var(--crit);
+  --go: var(--ac);
+  --border: var(--line);
 
   /* Fluid typography */
   --fs-xs: 12px;
@@ -75,15 +95,15 @@
     --m1: #1b1b19;
     --m2: #161615;
     --m3: #121211;
-    --glass: #ffffff0d;
-    --glass2: #ffffff17;
-    --rim: #ffffff14;
-    --raised: #ffffff14;
+    --glass: #161615;
+    --glass2: #1b1b19;
+    --rim: #ffffff1a;
+    --raised: #1e1e1c;
     --well: #ffffff12;
-    --line: #ffffff14;
+    --line: #ffffff1a;
     --tx: #f2f2ee;
-    --mu: #a3a39d;
-    --fa: #85857f;
+    --mu: #a8a8a2;
+    --fa: #9e9e97;
     --ink: #f3f3ee;
     --oi: #111111;
     --ac: #1f3a5f;
@@ -104,7 +124,7 @@
     --c-nv: var(--nv);
     --dock: #1b1e23;
     --on-dock: #f2f2ef;
-    --sh: 0 1px 0 #ffffff0f inset, 0 24px 48px -30px #000000;
+    --sh: 0 1px 2px rgba(0, 0, 0, 0.28);
 
     --surface: #161615;
     --surface-2: #1b1b19;
@@ -112,9 +132,13 @@
     --muted: var(--mu);
     --faint: var(--fa);
     --accent: var(--iris);
-    --ring: 0 0 0 1px var(--rim), var(--sh);
+    --ring: 0 0 0 1px var(--line), var(--sh);
     --hair: var(--line);
     --track: var(--well);
+    --card: var(--raised);
+    --err: var(--crit);
+    --go: var(--ac);
+    --border: var(--line);
 
     color-scheme: dark;
   }
@@ -125,15 +149,15 @@
   --m1: #1b1b19;
   --m2: #161615;
   --m3: #121211;
-  --glass: #ffffff0d;
-  --glass2: #ffffff17;
-  --rim: #ffffff14;
-  --raised: #ffffff14;
+  --glass: #161615;
+  --glass2: #1b1b19;
+  --rim: #ffffff1a;
+  --raised: #1e1e1c;
   --well: #ffffff12;
-  --line: #ffffff14;
+  --line: #ffffff1a;
   --tx: #f2f2ee;
-  --mu: #a3a39d;
-  --fa: #85857f;
+  --mu: #a8a8a2;
+  --fa: #9e9e97;
   --ink: #f3f3ee;
   --oi: #111111;
   --ac: #1f3a5f;
@@ -154,7 +178,7 @@
   --c-nv: var(--nv);
   --dock: #1b1e23;
   --on-dock: #f2f2ef;
-  --sh: 0 1px 0 #ffffff0f inset, 0 24px 48px -30px #000000;
+  --sh: 0 1px 2px rgba(0, 0, 0, 0.28);
 
   --surface: #161615;
   --surface-2: #1b1b19;
@@ -162,38 +186,65 @@
   --muted: var(--mu);
   --faint: var(--fa);
   --accent: var(--iris);
-  --ring: 0 0 0 1px var(--rim), var(--sh);
+  --ring: 0 0 0 1px var(--line), var(--sh);
   --hair: var(--line);
   --track: var(--well);
+  --card: var(--raised);
+  --err: var(--crit);
+  --go: var(--ac);
+  --border: var(--line);
 
   color-scheme: dark;
 }
 
-* {
-  box-sizing: border-box;
-  margin: 0;
-  padding: 0;
-}
+@layer base {
+  *, *::before, *::after {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
 
-html, body, #app {
-  height: 100%;
-}
+  html, body, #app {
+    min-height: 100%;
+  }
 
-html {
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-  padding-top: env(safe-area-inset-top, 0px);
-  padding-bottom: env(safe-area-inset-bottom, 0px);
-  scroll-padding-top: env(safe-area-inset-top, 0px);
-  overflow-x: hidden;
-}
+  html {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    scroll-padding-top: env(safe-area-inset-top, 0px);
+    overflow-x: hidden;
+  }
 
-body {
-  background: var(--bg);
-  color: var(--tx);
-  font: 500 var(--fs-md)/1.5 var(--f);
-  font-variant-numeric: tabular-nums;
-  overflow: hidden;
+  body {
+    background: var(--bg);
+    color: var(--tx);
+    font: 500 var(--fs-md)/1.5 var(--f);
+    font-variant-numeric: tabular-nums;
+    overflow-y: auto;
+  }
+
+  h1, h2, h3 {
+    text-wrap: balance;
+  }
+
+  p {
+    text-wrap: pretty;
+  }
+
+  button {
+    font: inherit;
+    color: inherit;
+    background: none;
+    border: 0;
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--iris);
+    outline-offset: 2px;
+  }
 }
 
 .num, td.n, .mono {
@@ -206,23 +257,9 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-h1, h2, h3 {
-  text-wrap: balance;
-}
-
-p {
-  text-wrap: pretty;
-}
-
-button {
-  font: inherit;
-  color: inherit;
-  background: none;
-  border: 0;
-  cursor: pointer;
-}
-
-svg {
+/* Scoped strictly to Quantis shell icon slots — never bare svg */
+:where(.ico, .nav, .crumb, .tb, .ch, .btn-ico, .nt) > svg,
+:where(.nav a, .nav button) > svg {
   display: block;
   width: 17px;
   height: 17px;
@@ -232,11 +269,6 @@ svg {
   stroke-linecap: round;
   stroke-linejoin: round;
   flex-shrink: 0;
-}
-
-:focus-visible {
-  outline: 2px solid var(--iris);
-  outline-offset: 2px;
 }
 
 /* Card utility */
@@ -615,7 +647,7 @@ h1 {
 .st.ink {
   background: var(--nv);
   color: var(--on-fill);
-  box-shadow: 0 20px 40px -22px rgba(0, 0, 0, .4);
+  box-shadow: 0 0 0 1px var(--line), var(--sh);
 }
 
 .st.ink .ico {
@@ -644,9 +676,9 @@ h1 {
   width: 76px;
   height: 76px;
   border-radius: 50%;
-  background: conic-gradient(var(--rc, var(--coral)) calc(var(--p, 0) * 1%), var(--rt, var(--well)) 0);
-  -webkit-mask: radial-gradient(circle, #0000 27px, #000 28px);
-  mask: radial-gradient(circle, #0000 27px, #000 28px);
+  border: 9px solid var(--rt, var(--well));
+  border-top-color: var(--rc, var(--coral));
+  border-right-color: var(--rc, var(--coral));
   flex-shrink: 0;
 }
 
@@ -730,7 +762,7 @@ h1 {
   border-radius: 999px;
   font-weight: 600;
   font-size: 13.5px;
-  box-shadow: 0 16px 32px -12px rgba(0,0,0,0.5);
+  box-shadow: 0 0 0 1px var(--line), var(--sh);
   transition: opacity .2s, transform .25s var(--ease);
   z-index: 100;
 }

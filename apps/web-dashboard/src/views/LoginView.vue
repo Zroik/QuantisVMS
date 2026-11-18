@@ -431,9 +431,10 @@ input[aria-invalid=true] {
 
 .eye {
   position: absolute;
-  inset-block: 4px;
-  inset-inline-end: 4px;
-  width: 40px;
+  inset-block: 2px;
+  inset-inline-end: 2px;
+  width: 44px;
+  height: 44px;
   border-radius: 999px;
   display: grid;
   place-items: center;
@@ -536,6 +537,7 @@ input[aria-invalid=true] {
   width: 36px;
   border-radius: 50%;
   background: var(--go);
+  color: var(--oa);
   display: grid;
   place-items: center;
 }

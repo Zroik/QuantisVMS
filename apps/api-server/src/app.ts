@@ -13,28 +13,54 @@ import { onvifRouter } from "./routes/onvif.js";
 import { internalRouter } from "./routes/internal.js";
 import { getDbPool } from "./db/connection.js";
 import { getRedisClient } from "./redis/client.js";
+import { getAllowedOrigins } from "./auth/middleware.js";
+
+const ALLOWED_HTTP_METHODS = new Set(["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"]);
 
 export function createApp(): Express {
   const app = express();
 
-  // Trust the single reverse proxy (nginx) so req.ip / X-Forwarded-For reflect
-  // the real client for rate limiting. Set TRUST_PROXY=false when the API is
-  // exposed directly with no proxy, or a numeric hop count when chained.
   const trustProxy = process.env.TRUST_PROXY;
   if (trustProxy !== "false" && trustProxy !== "0") {
     const hops = Number(trustProxy);
     app.set("trust proxy", Number.isFinite(hops) && hops > 0 ? hops : 1);
   }
 
+  // Reject unsafe/unneeded HTTP methods (TRACE, TRACK, CONNECT) early with 405
+  app.use((req, res, next) => {
+    if (!ALLOWED_HTTP_METHODS.has(req.method.toUpperCase())) {
+      res.setHeader("Allow", "GET, HEAD, OPTIONS, POST, PUT, PATCH, DELETE");
+      res.status(405).json({ error: `Method ${req.method} Not Allowed` });
+      return;
+    }
+    next();
+  });
+
   app.use(helmet());
   app.use(
     cors({
-      origin: process.env.WEB_ORIGIN || "http://localhost:8080",
+      origin(origin, callback) {
+        if (!origin) {
+          callback(null, true);
+          return;
+        }
+        const allowed = getAllowedOrigins();
+        if (allowed.has(origin)) {
+          callback(null, true);
+          return;
+        }
+        callback(null, false);
+      },
       credentials: true,
     })
   );
-  app.use(express.json({ limit: "1mb" }));
-  app.use(express.urlencoded({ extended: true, limit: "1mb" }));
+  app.use(express.json({ limit: "512kb" }));
+
+  // Default no-store cache headers on API responses
+  app.use("/api", (_req, res, next) => {
+    res.setHeader("Cache-Control", "private, no-store");
+    next();
+  });
 
   // Mount API routers
   app.use("/api/auth", authRouter);
@@ -50,7 +76,6 @@ export function createApp(): Express {
   // Mount Internal hooks (MediaMTX auth, etc.)
   app.use("/internal", internalRouter);
 
-  // Unauthenticated health & readiness probes (Spec §6.4, P-08)
   app.get("/healthz", async (req, res) => {
     if (req.query.check === "deps") {
       try {
@@ -61,7 +86,7 @@ export function createApp(): Express {
         res.json({ status: "ok", role: "liveness", db: "ok", redis: "ok" });
         return;
       } catch (err: any) {
-        res.status(503).json({ status: "degraded", role: "liveness", error: err.message });
+        res.status(503).json({ status: "degraded", role: "liveness", error: "Dependency check failed" });
         return;
       }
     }
@@ -96,26 +121,19 @@ export function createApp(): Express {
       }
 
       res.status(200).json({ status: "ready", db: "ok", redis: "ok", mediamtx: "ok" });
-    } catch (err: any) {
-      res.status(503).json({ status: "not_ready", error: err.message });
+    } catch {
+      res.status(503).json({ status: "not_ready", error: "Service dependencies not ready" });
     }
   });
 
-  // 404 handler for API routes. Mounting on the "/api" prefix (rather than a
-  // wildcard path) keeps this compatible with Express 5 / path-to-regexp v8,
-  // which no longer accepts a bare "*" segment.
   app.use("/api", (_req, res) => {
     res.status(404).json({ error: "Endpoint not found" });
   });
 
-  // Global error handler ensuring JSON responses instead of default HTML 500 pages (B-M14)
   app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
     const status = typeof err.status === "number" ? err.status : 500;
-    const message = err.message || "Internal server error";
-    res.status(status).json({
-      error: message,
-      ...(process.env.NODE_ENV !== "production" && { stack: err.stack }),
-    });
+    const message = status >= 500 ? "Internal server error" : err.message || "Request error";
+    res.status(status).json({ error: message });
   });
 
   return app;

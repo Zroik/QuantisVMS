@@ -1,41 +1,120 @@
-# Transcode Worker Dockerfile
-# Based on the verified FFmpeg CUDA image with libvmaf_cuda, NVENC, and Node.js LTS
+# Transcode Worker Multi-Stage Dockerfile
+# Stage 1 builds FFmpeg 8.1 + libvmaf 3.0 CUDA locally (Spec §2 E19: never redistribute nonfree build)
+# Stage 2 compiles @vms/api-server TypeScript worker
+# Stage 3 creates rootless UID 10001 CUDA runtime image
 
-FROM ghcr.io/feldjaeger/ffmpeg-vmaf-cuda:latest
+FROM nvidia/cuda:12.4.1-devel-ubuntu22.04 AS ffmpeg-builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    cmake \
+    git \
+    meson \
+    ninja-build \
+    nasm \
+    yasm \
+    pkg-config \
+    libtool \
+    ca-certificates \
+    wget \
+    zlib1g-dev \
+    libssl-dev \
+    libx264-dev \
+    libx265-dev \
+    libnuma-dev \
+    libsvtav1-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /workspace
+
+RUN git clone --depth 1 -b n12.2.72.0 https://github.com/FFmpeg/nv-codec-headers.git && \
+    cd nv-codec-headers && make && make install
+
+RUN git clone --depth 1 -b v3.0.0 https://github.com/Netflix/vmaf.git && \
+    cd vmaf/libvmaf && \
+    meson setup build \
+      --buildtype release \
+      -Denable_cuda=true \
+      -Denable_float=true \
+      -Dbuilt_in_models=true && \
+    ninja -vC build install && \
+    ldconfig
+
+RUN git clone --depth 1 -b release/8.1 https://github.com/FFmpeg/FFmpeg.git && \
+    cd FFmpeg && \
+    ./configure \
+      --prefix=/usr/local \
+      --enable-gpl \
+      --enable-version3 \
+      --enable-nonfree \
+      --enable-cuda-nvcc \
+      --enable-libnpp \
+      --enable-nvenc \
+      --enable-nvdec \
+      --enable-cuvid \
+      --enable-ffnvcodec \
+      --enable-libvmaf \
+      --enable-libx264 \
+      --enable-libx265 \
+      --enable-libsvtav1 \
+      --extra-cflags="-I/usr/local/cuda/include" \
+      --extra-ldflags="-L/usr/local/cuda/lib64" && \
+    make -j$(nproc) && \
+    make install
+
+FROM node:22-bookworm-slim AS app-builder
+
+WORKDIR /app
+RUN corepack enable pnpm
+
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY apps/api-server/package.json ./apps/api-server/package.json
+COPY apps/web-dashboard/package.json ./apps/web-dashboard/package.json
+COPY services/media-engine/recorder/package.json ./services/media-engine/recorder/package.json
+
+RUN pnpm --filter @vms/api-server install --frozen-lockfile
+
+COPY apps/api-server ./apps/api-server
+RUN pnpm --filter @vms/api-server run build \
+    && pnpm --filter @vms/api-server deploy --prod --legacy /prod/api-server
+
+FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV NODE_ENV=production
 
-# Install Node.js LTS (v22) and essential tools
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     ca-certificates \
     gnupg \
+    libx264-163 \
+    libx265-199 \
+    libnuma1 \
+    libsvtav1enc0 \
+    libnpp-12-4 \
     && mkdir -p /etc/apt/keyrings \
     && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg \
-    && echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" | tee /etc/apt/sources.list.d/nodesource.list \
+    && echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" > /etc/apt/sources.list.d/nodesource.list \
     && apt-get update && apt-get install -y --no-install-recommends nodejs \
-    && corepack enable pnpm \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 10001 appuser \
+    && useradd -u 10001 -g 10001 -m -s /usr/sbin/nologin appuser
 
-RUN id -u appuser >/dev/null 2>&1 || useradd -u 10001 -m -s /bin/sh appuser
+COPY --from=ffmpeg-builder /usr/local /usr/local
+RUN ldconfig
 
-WORKDIR /app
-
-# Copy root configs for workspace resolution
-COPY package.json pnpm-lock.yaml* pnpm-workspace.yaml* ./
-COPY apps/api-server/package.json ./apps/api-server/package.json
-
-RUN pnpm --filter @vms/api-server install --prod
-
-# Copy compiled dist
-COPY apps/api-server/dist ./apps/api-server/dist
-
-RUN mkdir -p /data/raw /data/compressed /data/tmp /data/snapshots \
-    && chown -R appuser:appuser /app /data
+COPY scripts/check-ffmpeg.sh /usr/local/bin/check-ffmpeg.sh
+RUN chmod +x /usr/local/bin/check-ffmpeg.sh
 
 WORKDIR /app/apps/api-server
-USER appuser
+COPY --from=app-builder /prod/api-server ./
+
+RUN mkdir -p /data/raw /data/compressed /data/tmp /data/models \
+    && chown -R 10001:10001 /app /data
+
+USER 10001:10001
 
 ENTRYPOINT []
 CMD ["node", "dist/worker.js"]

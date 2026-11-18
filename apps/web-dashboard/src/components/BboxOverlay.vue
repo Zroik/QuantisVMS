@@ -12,7 +12,6 @@
       :viewBox="`0 0 ${containerWidth} ${containerHeight}`"
     >
       <g v-for="(box, idx) in visibleBoxes" :key="idx">
-        <!-- Bounding Box Rectangle (rx 4, stroke 1.5px, fill rgba(0,122,255,0.08)) -->
         <rect
           :x="box.x"
           :y="box.y"
@@ -20,12 +19,11 @@
           :height="box.h"
           rx="4"
           ry="4"
-          fill="rgba(0,122,255,0.08)"
-          stroke="#007AFF"
+          fill="rgba(29, 91, 191, 0.1)"
+          stroke="#1d5bbf"
           stroke-width="1.5"
         />
 
-        <!-- Label Pill Background -->
         <rect
           :x="box.x"
           :y="Math.max(0, box.y - 18)"
@@ -33,16 +31,15 @@
           height="18"
           rx="3"
           ry="3"
-          fill="#007AFF"
+          fill="#1d5bbf"
         />
 
-        <!-- Label Pill Text (10px medium tabular-nums) -->
         <text
           :x="box.x + 4"
           :y="Math.max(0, box.y - 18) + 12"
           fill="#FFFFFF"
           font-size="10"
-          font-weight="500"
+          font-weight="600"
           class="tabular-nums font-mono select-none"
         >
           {{ box.label }}
@@ -79,11 +76,66 @@ const props = withDefaults(
 const containerRef = ref<HTMLDivElement | null>(null);
 const containerWidth = ref<number>(640);
 const containerHeight = ref<number>(360);
+const intrinsicWidth = ref<number>(1920);
+const intrinsicHeight = ref<number>(1080);
 const now = ref<number>(Date.now());
-let timer: number | null = null;
 
-// Track container dimensions with ResizeObserver
+let expiryTimer: ReturnType<typeof setTimeout> | null = null;
 let resizeObserver: ResizeObserver | null = null;
+
+const clearExpiryTimer = () => {
+  if (expiryTimer !== null) {
+    clearTimeout(expiryTimer);
+    expiryTimer = null;
+  }
+};
+
+const scheduleExpiryCheck = () => {
+  clearExpiryTimer();
+  if (props.isHls || !props.boxes || props.boxes.length === 0 || !props.lastUpdated) {
+    return;
+  }
+  const currentNow = Date.now();
+  now.value = currentNow;
+  const age = currentNow - props.lastUpdated;
+  if (age <= 1000) {
+    expiryTimer = setTimeout(() => {
+      now.value = Date.now();
+    }, Math.max(16, 1005 - age));
+  }
+};
+
+const syncVideoDimensions = () => {
+  const el = props.videoElement;
+  if (el && el.videoWidth > 0 && el.videoHeight > 0) {
+    intrinsicWidth.value = el.videoWidth;
+    intrinsicHeight.value = el.videoHeight;
+  }
+};
+
+watch(
+  () => props.videoElement,
+  (newEl, oldEl) => {
+    if (oldEl) {
+      oldEl.removeEventListener("loadedmetadata", syncVideoDimensions);
+      oldEl.removeEventListener("resize", syncVideoDimensions);
+    }
+    if (newEl) {
+      syncVideoDimensions();
+      newEl.addEventListener("loadedmetadata", syncVideoDimensions);
+      newEl.addEventListener("resize", syncVideoDimensions);
+    }
+  },
+  { immediate: true }
+);
+
+watch(
+  () => [props.lastUpdated, props.boxes?.length ?? 0, props.isHls],
+  () => {
+    scheduleExpiryCheck();
+  },
+  { immediate: true }
+);
 
 onMounted(() => {
   if (containerRef.value) {
@@ -100,26 +152,24 @@ onMounted(() => {
       resizeObserver.observe(containerRef.value);
     }
   }
-
-  // Periodic tick for hiding boxes older than 1000ms
-  timer = window.setInterval(() => {
-    now.value = Date.now();
-  }, 200);
 });
 
 onUnmounted(() => {
   if (resizeObserver) resizeObserver.disconnect();
-  if (timer) clearInterval(timer);
+  if (props.videoElement) {
+    props.videoElement.removeEventListener("loadedmetadata", syncVideoDimensions);
+    props.videoElement.removeEventListener("resize", syncVideoDimensions);
+  }
+  clearExpiryTimer();
 });
 
-// Compute actual rendered video rectangle inside container (letterbox / pillarbox handling)
 const videoRect = computed(() => {
   const cw = containerWidth.value;
   const ch = containerHeight.value;
   if (!cw || !ch) return { x: 0, y: 0, width: 0, height: 0 };
 
-  const vw = props.videoElement?.videoWidth || 1920;
-  const vh = props.videoElement?.videoHeight || 1080;
+  const vw = intrinsicWidth.value || 1920;
+  const vh = intrinsicHeight.value || 1080;
 
   const containerRatio = cw / ch;
   const videoRatio = vw / vh;
@@ -130,12 +180,10 @@ const videoRect = computed(() => {
   let offsetY = 0;
 
   if (containerRatio > videoRatio) {
-    // Pillarboxed (black bars left and right)
     renderW = ch * videoRatio;
     renderH = ch;
     offsetX = (cw - renderW) / 2;
   } else {
-    // Letterboxed (black bars top and bottom)
     renderW = cw;
     renderH = cw / videoRatio;
     offsetY = (ch - renderH) / 2;
@@ -149,11 +197,10 @@ const videoRect = computed(() => {
   };
 });
 
-// Filter boxes older than 1000ms and compute mapped coordinates
 const visibleBoxes = computed(() => {
   if (props.isHls) return [];
   const age = now.value - (props.lastUpdated || 0);
-  if (age > 1000) return []; // Expire after 1000ms
+  if (age > 1000) return [];
 
   const split = props.splitCount || 1;
   const slice = props.sliceIndex || 0;
@@ -162,7 +209,14 @@ const visibleBoxes = computed(() => {
   const rect = videoRect.value;
   if (!isSplit && (rect.width <= 0 || rect.height <= 0)) return [];
 
-  const results: any[] = [];
+  const results: Array<{
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    label: string;
+    labelWidth: number;
+  }> = [];
   const sliceMinY = slice / split;
   const sliceMaxY = (slice + 1) / split;
 
@@ -170,7 +224,6 @@ const visibleBoxes = computed(() => {
     if (!b || !Array.isArray(b.bbox) || b.bbox.length !== 4) continue;
     let [x1, y1, x2, y2] = b.bbox;
 
-    // Guard coordinate order
     if (x1 > x2) [x1, x2] = [x2, x1];
     if (y1 > y2) [y1, y2] = [y2, y1];
 
@@ -180,17 +233,24 @@ const visibleBoxes = computed(() => {
     let mappedH = 0;
 
     if (isSplit) {
-      // Check if box overlaps with this vertical slice
-      if (y2 <= sliceMinY || y1 >= sliceMaxY) continue;
-      const relY1 = Math.max(0, (y1 - sliceMinY) * split);
-      const relY2 = Math.min(1, (y2 - sliceMinY) * split);
+      // Note: if worker already remapped per-slice boxes (slice_id), y1..y2 are in [0,1];
+      // if boxes came from parent stream, crop to slice band.
       const cw = containerWidth.value;
       const ch = containerHeight.value;
-
-      mappedX = x1 * cw;
-      mappedY = relY1 * ch;
-      mappedW = (x2 - x1) * cw;
-      mappedH = (relY2 - relY1) * ch;
+      if ((b as any).slice_remapped) {
+        mappedX = x1 * cw;
+        mappedY = y1 * ch;
+        mappedW = (x2 - x1) * cw;
+        mappedH = (y2 - y1) * ch;
+      } else {
+        if (y2 <= sliceMinY || y1 >= sliceMaxY) continue;
+        const relY1 = Math.max(0, (y1 - sliceMinY) * split);
+        const relY2 = Math.min(1, (y2 - sliceMinY) * split);
+        mappedX = x1 * cw;
+        mappedY = relY1 * ch;
+        mappedW = (x2 - x1) * cw;
+        mappedH = (relY2 - relY1) * ch;
+      }
     } else {
       mappedX = rect.x + x1 * rect.width;
       mappedY = rect.y + y1 * rect.height;

@@ -1,17 +1,15 @@
 <template>
   <div class="matrix-view app">
-    <!-- Breadcrumb -->
     <p class="crumb">
       Quantis
       <svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6" /></svg>
       <b>{{ t('nav.liveView') }}</b>
     </p>
 
-    <!-- Header Section -->
     <div class="hd">
       <h1>{{ t('nav.liveView') }}</h1>
       <div class="chip" aria-live="off">
-        <i class="dot pulse"></i>
+        <i class="dot" :class="{ pulse: streamingTileCount > 0 }"></i>
         <b class="mono">{{ camerasStore.cameras.length }} {{ t('matrix.cameraUnit') }}</b>
         <hr />
         <div>
@@ -21,7 +19,6 @@
       </div>
     </div>
 
-    <!-- Controls: Grid Selector & AI Class Toggle -->
     <div class="card rv" style="--i:0; margin-bottom: 16px; padding: 12px 18px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;">
       <div style="display: flex; align-items: center; gap: 12px;">
         <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .08em; color: var(--mu);">{{ t('matrix.gridCols') }}</span>
@@ -34,7 +31,7 @@
             :aria-pressed="gridCols === cols"
             class="mono"
           >
-            {{ cols }}×{{ cols }}
+            {{ t('matrix.colCount', { count: cols }) }}
           </button>
         </div>
       </div>
@@ -42,7 +39,7 @@
       <button
         type="button"
         @click="showTogglePanel = !showTogglePanel"
-        class="btn o s"
+        class="btn o"
         :class="{ active: showTogglePanel }"
         :title="t('matrix.aiFilterTooltip')"
       >
@@ -53,56 +50,52 @@
       </button>
     </div>
 
-    <!-- Main Content: Matrix Grid + Optional Right Class Panel -->
     <div class="matrix-layout" :class="{ 'with-panel': showTogglePanel && activeCamera }">
-      <!-- Camera Stream Tiles -->
       <div class="stream-area">
-        <!-- Loading Skeletons -->
         <div v-if="camerasStore.isLoading" class="grid-streams" :class="gridClasses">
           <Skeleton v-for="i in 4" :key="i" class="aspect-video w-full rounded-2xl" />
         </div>
 
-        <!-- Error State -->
         <div v-else-if="camerasStore.error" class="card empty-card">
           <p class="text-sm font-medium" style="color:var(--warn)">{{ camerasStore.error }}</p>
-          <button class="btn" style="background:var(--accent);color:#fff;margin-top:12px" @click="camerasStore.fetchCameras()">
+          <button type="button" class="btn p" style="margin-top:12px" @click="camerasStore.fetchCameras()">
             {{ t('timeline.retry') }}
           </button>
         </div>
 
-        <!-- Empty State -->
         <div v-else-if="camerasStore.cameras.length === 0" class="card empty-card">
-          <CameraIcon class="h-10 w-10 mx-auto text-zinc-400 mb-3" />
+          <CameraIcon class="h-10 w-10 mx-auto text-zinc-500 mb-3" />
           <p class="text-sm font-medium" style="color:var(--muted)">{{ t('matrix.noCameras') }}</p>
-          <router-link :to="{ name: 'configuration' }" class="inline-block mt-4">
-            <button class="btn" style="background:var(--accent);color:#fff">{{ t('matrix.addCamera') }}</button>
+          <router-link
+            v-if="authStore.isAdmin"
+            :to="{ name: 'configuration' }"
+            class="btn p inline-flex mt-4 no-underline"
+          >
+            {{ t('matrix.addCamera') }}
           </router-link>
         </div>
 
-        <!-- Camera Tiles Grid -->
         <div v-else class="grid-streams" :class="gridClasses">
-          <div
+          <article
             v-for="camera in camerasStore.cameras"
             :key="camera.id"
-            @click="selectCamera(camera.id)"
-            @keydown.enter.self.prevent="selectCamera(camera.id)"
-            @keydown.space.self.prevent="selectCamera(camera.id)"
-            role="button"
-            tabindex="0"
-            :aria-pressed="activeCamera?.id === camera.id"
-            :aria-label="camera.name"
             class="cam-tile"
             :class="{ selected: activeCamera?.id === camera.id }"
           >
-            <!-- Camera Tile Header -->
             <div class="cam-header">
-              <div class="cam-title">
+              <button
+                type="button"
+                class="cam-select-btn"
+                :aria-pressed="activeCamera?.id === camera.id"
+                :aria-label="camera.name"
+                @click="selectCamera(camera.id)"
+              >
                 <span class="cam-name">{{ camera.name }}</span>
                 <span class="mono ip">{{ camera.rtsp_host }}</span>
-              </div>
+              </button>
               <div style="display:flex; align-items:center; gap:6px">
                 <button
-                  v-if="camera.onvif_xaddr"
+                  v-if="authStore.isAdmin && camera.onvif_xaddr"
                   type="button"
                   class="ptz-pill-btn"
                   @click.stop="openOnvifPanel(camera.id)"
@@ -114,28 +107,41 @@
                   </svg>
                   <span class="mono" style="font-size:10px">ONVIF</span>
                 </button>
-                <span v-if="camera.enabled" class="ok">{{ t('matrix.online') }}</span>
-                <span v-else class="offline-pill mono">{{ t('matrix.offline') }}</span>
+                <span
+                  v-if="isCameraEnabled(camera) && tileStates[camera.id] === 'streaming'"
+                  class="pill"
+                >
+                  {{ t('matrix.online') }}
+                </span>
+                <span
+                  v-else-if="isCameraEnabled(camera) && tileStates[camera.id] !== 'offline'"
+                  class="pill iris"
+                >
+                  {{ t('matrix.reconnecting') }}
+                </span>
+                <span v-else class="offline-pill mono">
+                  {{ isCameraEnabled(camera) ? t('matrix.offline') : t('matrix.disabledBadge') }}
+                </span>
               </div>
             </div>
 
-            <!-- Video Player Aspect Container -->
-            <div class="video-container">
+            <div class="video-container" @click="selectCamera(camera.id)">
               <VideoPlayer
-                v-if="camera.enabled"
+                v-if="isCameraEnabled(camera)"
+                :camera-id="camera.id"
                 :stream-path="camera.stream_path || `cam${camera.parent_camera_id ?? camera.id}`"
                 :split-count="camera.split_count || 1"
                 :slice-index="camera.slice_index || 0"
-                :boxes="socketStore.cameraDetections[camera.id]?.boxes || socketStore.cameraDetections[camera.parent_camera_id ?? 0]?.boxes || []"
-                :last-updated="socketStore.cameraDetections[camera.id]?.timestamp || socketStore.cameraDetections[camera.parent_camera_id ?? 0]?.timestamp"
+                :boxes="resolveCameraBoxes(camera)"
+                :last-updated="resolveCameraBoxTimestamp(camera)"
+                @status-change="(st) => setTileState(camera.id, st)"
               />
               <div v-else class="video-offline">{{ t('matrix.cameraDisabled') }}</div>
             </div>
-          </div>
+          </article>
         </div>
       </div>
 
-      <!-- Right Side Panel (AI YOLO or ONVIF Controls) -->
       <div v-if="showTogglePanel && activeCamera" class="ai-panel">
         <article class="card">
           <div class="panel-head">
@@ -149,12 +155,11 @@
               :aria-label="t('common.close')"
               class="close-btn"
             >
-              ✕
+              <XIcon class="w-4 h-4" />
             </button>
           </div>
 
-          <!-- Tab Bar: YOLO AI vs ONVIF Controls -->
-          <div class="panel-tabs">
+          <div v-if="authStore.isAdmin" class="panel-tabs">
             <button
               type="button"
               class="tab-btn"
@@ -181,7 +186,7 @@
             </button>
           </div>
 
-          <div v-if="panelTab === 'yolo'" class="pt-1">
+          <div v-if="panelTab === 'yolo' || !authStore.isAdmin" class="pt-1">
             <ClassTogglePanel
               :key="activeCamera.id"
               :camera-id="activeCamera.id"
@@ -191,9 +196,7 @@
           </div>
 
           <div v-else class="pt-1">
-            <CameraControlPanel
-              :camera-id="activeCamera.id"
-            />
+            <CameraControlPanel :camera-id="activeCamera.id" />
           </div>
         </article>
       </div>
@@ -202,25 +205,59 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from "vue";
-import { Camera as CameraIcon } from "lucide-vue-next";
+import { ref, computed, onMounted, onUnmounted, watch } from "vue";
+import { Camera as CameraIcon, X as XIcon } from "lucide-vue-next";
 import Skeleton from "../components/ui/Skeleton.vue";
 import VideoPlayer from "../components/VideoPlayer.vue";
 import ClassTogglePanel from "../components/ClassTogglePanel.vue";
 import CameraControlPanel from "../components/CameraControlPanel.vue";
-import { useCamerasStore } from "../stores/cameras.js";
+import { useAuthStore } from "../stores/auth.js";
+import { useCamerasStore, type Camera } from "../stores/cameras.js";
 import { useSocketStore } from "../stores/socket.js";
 import { useI18n } from "../i18n/index.js";
 
 const { t } = useI18n();
+const authStore = useAuthStore();
 const camerasStore = useCamerasStore();
 const socketStore = useSocketStore();
 
 const gridCols = ref<number>(2);
 const showTogglePanel = ref<boolean>(false);
 const panelTab = ref<"yolo" | "onvif">("yolo");
+const tileStates = ref<Record<number, "connecting" | "streaming" | "offline">>({});
+
+const isCameraEnabled = (cam: Camera) => Boolean(cam.enabled) && Number(cam.enabled) !== 0;
+
+const setTileState = (camId: number, state: "connecting" | "streaming" | "offline") => {
+  tileStates.value[camId] = state;
+};
+
+const streamingTileCount = computed(
+  () => Object.values(tileStates.value).filter((st) => st === "streaming").length
+);
+
+const resolveCameraBoxes = (camera: Camera) => {
+  if (socketStore.cameraDetections[camera.id]) {
+    return socketStore.cameraDetections[camera.id]!.boxes;
+  }
+  if (camera.parent_camera_id && socketStore.cameraDetections[camera.parent_camera_id]) {
+    return socketStore.cameraDetections[camera.parent_camera_id]!.boxes;
+  }
+  return [];
+};
+
+const resolveCameraBoxTimestamp = (camera: Camera) => {
+  if (socketStore.cameraDetections[camera.id]) {
+    return socketStore.cameraDetections[camera.id]!.timestamp;
+  }
+  if (camera.parent_camera_id && socketStore.cameraDetections[camera.parent_camera_id]) {
+    return socketStore.cameraDetections[camera.parent_camera_id]!.timestamp;
+  }
+  return 0;
+};
 
 const openOnvifPanel = (camId: number) => {
+  if (!authStore.isAdmin) return;
   camerasStore.activeCameraId = camId;
   panelTab.value = "onvif";
   showTogglePanel.value = true;
@@ -241,27 +278,50 @@ const gridClasses = computed(() => {
 });
 
 const activeCamera = computed(() => {
-  return camerasStore.cameras.find((c) => c.id === camerasStore.activeCameraId) || camerasStore.cameras[0];
+  return (
+    camerasStore.cameras.find((c) => c.id === camerasStore.activeCameraId) ||
+    camerasStore.cameras[0]
+  );
 });
 
 const selectCamera = (id: number) => {
   camerasStore.activeCameraId = id;
 };
 
+const joinedRooms = new Set<number>();
+
+watch(
+  () => camerasStore.cameras.map((c) => c.id),
+  (nextIds) => {
+    const nextSet = new Set(nextIds);
+    for (const oldId of Array.from(joinedRooms)) {
+      if (!nextSet.has(oldId)) {
+        socketStore.leaveCameraRoom(oldId);
+        joinedRooms.delete(oldId);
+      }
+    }
+    for (const id of nextIds) {
+      if (!joinedRooms.has(id)) {
+        socketStore.joinCameraRoom(id);
+        joinedRooms.add(id);
+      }
+    }
+  },
+  { immediate: true }
+);
+
 onMounted(async () => {
   await camerasStore.fetchCameras();
   if (camerasStore.cameras.length === 3) {
     gridCols.value = 3;
   }
-  for (const cam of camerasStore.cameras) {
-    socketStore.joinCameraRoom(cam.id);
-  }
 });
 
 onUnmounted(() => {
-  for (const cam of camerasStore.cameras) {
-    socketStore.leaveCameraRoom(cam.id);
+  for (const id of joinedRooms) {
+    socketStore.leaveCameraRoom(id);
   }
+  joinedRooms.clear();
 });
 </script>
 
@@ -270,50 +330,6 @@ onUnmounted(() => {
   min-width: 0;
   width: 100%;
   padding: 24px clamp(16px, 2vw, 32px) 48px;
-}
-
-.grid-picker {
-  display: flex;
-  background: var(--surface);
-  border-radius: 10px;
-  box-shadow: var(--ring);
-  padding: 2px;
-  gap: 2px;
-}
-
-.grid-btn {
-  padding: 4px 10px;
-  border-radius: 8px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--muted);
-  transition: all .15s;
-}
-
-.grid-btn:hover {
-  color: var(--text);
-  background: var(--surface-2);
-}
-
-.grid-btn.active {
-  color: #FFFFFF;
-  background: var(--accent);
-}
-
-.filter-btn {
-  box-shadow: var(--ring);
-  background: var(--surface);
-  color: var(--text);
-  font-size: 12px;
-  height: 32px;
-  min-height: 32px;
-  padding: 0 12px;
-  border-radius: 10px;
-}
-
-.filter-btn.active {
-  background: var(--accent);
-  color: #FFFFFF;
 }
 
 .matrix-layout {
@@ -357,7 +373,6 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   transition: transform .15s, box-shadow .15s;
-  cursor: pointer;
 }
 
 .cam-tile.selected {
@@ -366,19 +381,23 @@ onUnmounted(() => {
 }
 
 .cam-header {
-  padding: 10px 14px;
+  padding: 8px 14px;
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
   box-shadow: 0 1px 0 var(--hair);
   background: var(--surface);
 }
 
-.cam-title {
+.cam-select-btn {
   display: flex;
   align-items: baseline;
   gap: 8px;
+  min-height: 36px;
   overflow: hidden;
+  text-align: left;
+  flex: 1;
 }
 
 .cam-name {
@@ -386,6 +405,8 @@ onUnmounted(() => {
   font-size: 13px;
   color: var(--text);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .cam-header .ip {
@@ -397,7 +418,7 @@ onUnmounted(() => {
   font-size: 11px;
   color: var(--muted);
   background: var(--surface-2);
-  padding: 2px 8px;
+  padding: 3px 10px;
   border-radius: 999px;
 }
 
@@ -406,6 +427,7 @@ onUnmounted(() => {
   width: 100%;
   background: #000000;
   position: relative;
+  cursor: pointer;
 }
 
 .video-offline {
@@ -433,10 +455,13 @@ onUnmounted(() => {
 }
 
 .close-btn {
-  font-size: 14px;
+  min-width: 44px;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   color: var(--muted);
-  padding: 4px;
-  border-radius: 6px;
+  border-radius: 8px;
 }
 
 .close-btn:hover {
@@ -448,25 +473,24 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 7px;
+  min-height: 32px;
+  padding: 2px 9px;
   border-radius: 9999px;
-  background: rgba(99, 102, 241, 0.15);
-  border: 1px solid rgba(99, 102, 241, 0.3);
-  color: #818cf8;
+  background: var(--ac);
+  border: 1px solid var(--line);
+  color: var(--oa);
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: opacity 0.15s ease;
 }
 
 .ptz-pill-btn:hover {
-  background: rgba(99, 102, 241, 0.28);
-  border-color: rgba(99, 102, 241, 0.5);
-  color: #a5b4fc;
+  opacity: 0.88;
 }
 
 .panel-tabs {
   display: flex;
   background: var(--surface);
-  border: 1px solid var(--border);
+  border: 1px solid var(--line);
   border-radius: 10px;
   padding: 3px;
   gap: 4px;
@@ -475,15 +499,16 @@ onUnmounted(() => {
 
 .tab-btn {
   flex: 1;
+  min-height: 38px;
   padding: 6px 10px;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   border-radius: 7px;
   color: var(--muted);
   border: none;
   background: transparent;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, color 0.15s ease;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -494,9 +519,9 @@ onUnmounted(() => {
 }
 
 .tab-btn.active {
-  background: var(--surface-2, rgba(255, 255, 255, 0.08));
+  background: var(--surface-2);
   color: var(--text);
   font-weight: 600;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
 }
 </style>

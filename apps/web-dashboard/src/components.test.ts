@@ -69,6 +69,42 @@ describe("Frontend UI Components (Gate G5.1)", () => {
 
       expect(wrapper.find("svg").exists()).toBe(true);
     });
+
+    it("reacts to video loadedmetadata for 4:3 streams with accurate pillarbox offsets", async () => {
+      const videoEl = document.createElement("video");
+      Object.defineProperty(videoEl, "videoWidth", { value: 0, configurable: true });
+      Object.defineProperty(videoEl, "videoHeight", { value: 0, configurable: true });
+
+      const wrapper = mount(BboxOverlay, {
+        props: {
+          videoElement: videoEl,
+          boxes: [
+            {
+              bbox: [0, 0, 1, 1],
+              confidence: 0.95,
+              class_id: 0,
+              class_name: "person",
+            },
+          ],
+          lastUpdated: Date.now(),
+          isHls: false,
+        },
+        global: {
+          plugins: [i18nPlugin],
+        },
+      });
+
+      Object.defineProperty(videoEl, "videoWidth", { value: 1440, configurable: true });
+      Object.defineProperty(videoEl, "videoHeight", { value: 1080, configurable: true });
+      videoEl.dispatchEvent(new Event("loadedmetadata"));
+      await wrapper.vm.$nextTick();
+
+      const rect = wrapper.find("svg g rect");
+      expect(rect.exists()).toBe(true);
+      expect(Number(rect.attributes("x"))).toBeCloseTo(80, 1);
+      expect(Number(rect.attributes("width"))).toBeCloseTo(480, 1);
+      wrapper.unmount();
+    });
   });
 });
 

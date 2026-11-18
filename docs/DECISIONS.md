@@ -71,5 +71,72 @@ Format: `ID | Date | Context | Options Considered | Choice | Evidence | Reversib
 - **Evidence**: Conforms with Gate G6.2 and G6.6 specifications; guarantees zero unhandled crashes without hiding process lifecycle events.
 - **Reversible?**: Yes.
 
+---
+
+### D-007 | 2026-11-18 | Unified Flat Quantis Design System, Self-Hosted Fonts & WCAG AA Palette
+- **Context**: Three incompatible visual systems previously collided across `apps/web-dashboard`: Spec §11 `#007AFF` (`src/components/ui/*`), `indigo-*` + emojis (`CameraControlPanel.vue`), and the warm-neutral `Quantis` token palette (`style.css`) used across all primary views — which also loaded Google Fonts from `fonts.googleapis.com` (breaking air-gapped LAN VMS deployments) and used `--glass` / `backdrop-filter: blur(...)` / heavy drop shadows banned by Spec §11.
+- **Options Considered**:
+  1. Rewrite all views back to raw Tailwind `#007AFF` classes.
+  2. Standardize on the `Quantis` semantic CSS variable architecture in `style.css`, wrap all element resets in `@layer base`, remove all glassmorphism (`backdrop-filter`, translucent `--glass`), flatten shadows to `1px` hairlines, self-host `Urbanist` and `Geist Mono` `.woff2` variable fonts under `public/fonts/`, and re-skin `src/components/ui/*`, `BboxOverlay.vue`, `ClassTogglePanel.vue`, and `CameraControlPanel.vue` onto those tokens with mathematically verified WCAG 2.1 AA contrast (`>= 4.5:1`).
+- **Choice**: Option 2.
+- **Evidence**: Preserves cohesive layout across all views while achieving 100% compliance with Spec §11 anti-slop rules (flat surfaces, hairline borders, zero external font CDNs, zero emojis, zero `indigo-*` accents, `tabular-nums`, WCAG AA contrast).
+- **Reversible?**: Yes (via CSS custom properties in `style.css`).
+
+---
+
+### D-008 | 2026-11-18 | Canonical Storage Root Containment (`/data` Sandbox)
+- **Context**: `ConfigurationView.vue` exposed raw text inputs for `rawDir`, `compressedDir`, `snapshotsDir`, and `tmpDir` with zero runtime consumers and zero path validation. Entering a path outside the Docker bind mount (`./data:/data`) silently writes video onto ephemeral container rootfs or risks path traversal.
+- **Options Considered**:
+  1. Remove directory configuration completely.
+  2. Enforce canonical containment of `rawDir`, `compressedDir`, and `tmpDir` strictly inside `STORAGE_ROOT` (`/data`) via `fsp.realpath` + trailing `path.sep` prefix checks, expose a server-backed subdirectory browser/validator (`StorageDirectoryManager`), wire dynamic subdirectory resolution via `SystemConfigStore`, and remove unused `snapshotsDir` (client-side canvas export).
+- **Choice**: Option 2 (host drive relocation remains an infrastructure concern in `.env` / `docker-compose.yml` bind mount, documented clearly in UI).
+- **Evidence**: Guarantees container bind-mount safety and Spec §10 item 5 path containment while giving operators genuine subfolder organization and per-folder disk telemetry.
+- **Reversible?**: Yes.
+
+---
+
+### D-009 | 2026-11-18 | Camera Deletion vs Forensic Retention (Soft-Archive Default, Explicit Purge)
+- **Context**: `cameras` has `ON DELETE CASCADE` on `recordings` and `ai_detection_events` (`001_initial_schema.up.sql`), while leaving `.mp4` files orphaned on `/data/raw/cam{id}` and `/data/compressed/cam{id}`. Operators had no UI toggle to disable or retire a camera without destroying forensic records.
+- **Options Considered**:
+  1. Hard-delete DB rows and unlink all disk media immediately on `Delete`.
+  2. Soft-archive (`archived_at DATETIME(3) NULL`, `enabled = 0`) as the default operator action so historical recordings and AI events remain playable in Forensic Timeline, plus an explicit admin-only **Permanent Purge** (`DELETE /api/cameras/:id?purgeMedia=true`) that removes DB rows AND unlinks `/data/raw/cam{id}` + `/data/compressed/cam{id}` atomically after stopping the recorder.
+- **Choice**: Option 2.
+- **Evidence**: Protects forensic chain-of-custody (`vms-guardrails.md`) while eliminating orphaned disk files and `reconciler.ts` `ffprobe` waste when an admin intentionally purges a test or decommissioned camera.
+- **Reversible?**: Yes (`POST /api/cameras/:id/restore` unarchives soft-archived cameras; Permanent Purge is irreversible by design).
+
+---
+
+### D-010 | 2026-11-18 | Restoration of VMAF Telemetry Center (`/vmaf`)
+- **Context**: Spec §11 (`VMS_BUILD_SPEC.md:361`) mandates the **VMAF Telemetry Center** page, and all backend endpoints (`/api/vmaf/probes`, `/api/stats/vmaf-probes`, `POST /api/stats/trigger-probe`) and Pinia/Socket stores (`telemetry.ts`, `socket.ts`) already exist, but `router/index.ts` redirected `/vmaf` to `/live` without an ADR.
+- **Options Considered**:
+  1. Delete `/api/vmaf` and telemetry store state.
+  2. Restore `/vmaf` (`src/views/vmaf/VmafTelemetryView.vue`) as a first-class top-level navigation item displaying the live transcode queue, active `transcode:probe_step` & `vmaf:progress` stream, CQ-vs-VMAF bisection curve with `mean`/`p25` threshold lines, and per-camera storage savings.
+- **Choice**: Option 2.
+- **Evidence**: Fulfills Spec §1 item 3 and §11 directly and activates existing backend/store infrastructure.
+- **Reversible?**: Yes.
+
+---
+
+### D-011 | 2026-11-18 | BullMQ Transcode Priority Formula — Shortest-Job-First Size Term
+- **Context**: Spec §8.7 (`VMS_BUILD_SPEC.md:298-299`) states *"shortest-job-first with aging to avoid head-of-line blocking"* in prose, followed by `size = min(1, raw_gb/4)` (which assigns higher score to larger files, contradicting shortest-job-first). `priority.ts:33` implemented `size = 1.0 - Math.min(1.0, rawGb / 4.0)`.
+- **Options Considered**:
+  1. Invert `size` to `min(1, raw_gb/4)` (longest-job-first).
+  2. Retain `size = 1.0 - Math.min(1.0, rawGb / 4.0)` (shortest-job-first).
+- **Choice**: Option 2.
+- **Evidence**: Unit-tested in `priority.test.ts`; prevents multi-GB 4K segments from starving fast 1080p segments while `age = min(1, ageHours / 48)` (`weight = 0.5`) guarantees large segments never starve past 48 hours.
+- **Reversible?**: Yes.
+
+---
+
+### D-012 | 2026-11-18 | Governance of ONVIF/PTZ, Split-Sensor Slices, Hourly Consolidator & Offline Appliance Auth Scope
+- **Context**: Spec §1 lists PTZ, ONVIF discovery, cloud/multi-node, and rich user management under Non-goals, while ONVIF discovery/PTZ/imaging (`004_onvif_support`), vertical multi-sensor splitting (`002_camera_split`), and hourly segment consolidation (`consolidator.ts`) were added to support dual-lens V380 Pro and Hikvision hardware on offline LANs.
+- **Options Considered**:
+  1. Strip ONVIF, split-sensor, and consolidator modules.
+  2. Retain these hardware extensions under strict security/lifecycle invariants while documenting external OAuth/MFA/HIBP/file-upload pipelines as non-applicable to this offline RTSP LAN appliance.
+- **Choice**: Option 2: (1) ONVIF/PTZ endpoints require `admin` role, DNS-resolved SSRF/IP-pinned `XAddr` checks, and non-entity-expanding XML parsing; (2) Split-sensor child rows (`parent_camera_id IS NOT NULL`) never open independent RTSP connections and are managed exclusively through `CameraProvisioningService`; (3) Hourly consolidation enforces `30_000ms` subprocess timeouts and sequential `window_index` remapping; (4) External OAuth2/OIDC, MFA, external leaked-password APIs, and user file-upload pipelines remain excluded per Spec §1 Non-Goals.
+- **Evidence**: Preserves hardware compatibility while closing every security and state-corruption vector uncovered in the audit.
+- **Reversible?**: Yes.
+
+
 
 

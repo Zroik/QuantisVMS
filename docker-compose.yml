@@ -5,19 +5,27 @@ services:
     image: mysql:8.4
     container_name: vms-mysql
     restart: unless-stopped
-    ports:
-      - "127.0.0.1:3307:3306"
+    command: ["--default-time-zone=+00:00"]
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD is required}
       MYSQL_DATABASE: ${MYSQL_DATABASE:-vms_db}
       MYSQL_USER: ${MYSQL_USER:-vms_user}
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}
+      MYSQL_RECORDER_USER: ${MYSQL_RECORDER_USER:-vms_recorder}
+      MYSQL_RECORDER_PASSWORD: ${MYSQL_RECORDER_PASSWORD:-${MYSQL_PASSWORD}}
+      MYSQL_TRANSCODE_USER: ${MYSQL_TRANSCODE_USER:-vms_transcode}
+      MYSQL_TRANSCODE_PASSWORD: ${MYSQL_TRANSCODE_PASSWORD:-${MYSQL_PASSWORD}}
+      MYSQL_AI_USER: ${MYSQL_AI_USER:-vms_ai}
+      MYSQL_AI_PASSWORD: ${MYSQL_AI_PASSWORD:-${MYSQL_PASSWORD}}
     volumes:
       - mysql_data:/var/lib/mysql
+      - ./deploy/mysql-init:/docker-entrypoint-initdb.d:ro
+    security_opt:
+      - no-new-privileges:true
     networks:
       - vms-net
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD is required}"]
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-u", "root", "-p${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD is required}"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -26,11 +34,11 @@ services:
     image: redis:7.4-alpine
     container_name: vms-redis
     restart: unless-stopped
-    ports:
-      - "127.0.0.1:6380:6379"
     command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?REDIS_PASSWORD is required}"]
     volumes:
       - redis_data:/data
+    security_opt:
+      - no-new-privileges:true
     networks:
       - vms-net
     healthcheck:
@@ -53,24 +61,41 @@ services:
       CREDENTIAL_KEY: ${CREDENTIAL_KEY:?CREDENTIAL_KEY is required}
     security_opt:
       - no-new-privileges:true
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.create_connection(('127.0.0.1', 8555), 2); s.close()"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
     networks:
       - vms-net
 
   mediamtx:
-    image: bluenviron/mediamtx:latest
+    image: bluenviron/mediamtx:1.21.3
     container_name: vms-mediamtx
     restart: unless-stopped
     environment:
       MTX_WEBRTCADDITIONALHOSTS: ${MEDIAMTX_WEBRTC_HOSTS:-127.0.0.1,localhost}
+      MTX_AUTHHTTPADDRESS: http://mtx_hook:${MEDIAMTX_AUTH_SECRET:?MEDIAMTX_AUTH_SECRET is required}@api-server:3000/internal/mediamtx/auth
     volumes:
       - ./services/media-engine/mediamtx.yml:/mediamtx.yml:ro
     ports:
-      - "${MEDIAMTX_RTSP_PORT:-8554}:8554"
       - "${MEDIAMTX_HLS_PORT:-8888}:8888"
       - "${MEDIAMTX_WEBRTC_PORT:-8889}:8889"
       - "8189:8189/udp"
       - "8189:8189/tcp"
-      - "127.0.0.1:${MEDIAMTX_API_PORT:-9997}:9997"
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      rtsp-proxy:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/mediamtx", "--version"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
     networks:
       - vms-net
 
@@ -80,52 +105,55 @@ services:
       dockerfile: apps/api-server/Dockerfile
     container_name: vms-api-server
     restart: unless-stopped
-    ports:
-      - "127.0.0.1:3000:3000"
     environment:
+      NODE_ENV: production
       PORT: 3000
       WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:8080}
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
       MYSQL_HOST: mysql
       MYSQL_PORT: 3306
-      MYSQL_USER: ${MYSQL_USER:-vms_user}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}
+      MYSQL_USER: ${MYSQL_API_USER:-${MYSQL_USER:-vms_user}}
+      MYSQL_PASSWORD: ${MYSQL_API_PASSWORD:-${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}}
       MYSQL_DATABASE: ${MYSQL_DATABASE:-vms_db}
+      MYSQL_RECORDER_USER: ${MYSQL_RECORDER_USER:-vms_recorder}
+      MYSQL_TRANSCODE_USER: ${MYSQL_TRANSCODE_USER:-vms_transcode}
+      MYSQL_AI_USER: ${MYSQL_AI_USER:-vms_ai}
       REDIS_HOST: redis
       REDIS_PORT: 6379
       REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
       CREDENTIAL_KEY: ${CREDENTIAL_KEY:?CREDENTIAL_KEY is required}
       MEDIAMTX_AUTH_SECRET: ${MEDIAMTX_AUTH_SECRET:?MEDIAMTX_AUTH_SECRET is required}
+      MEDIAMTX_REQUIRE_WEBHOOK_SECRET: "true"
       MEDIAMTX_HOST: mediamtx
       MEDIAMTX_API_PORT: 9997
       MEDIAMTX_RTSP_PORT: 8554
       RAW_DIR: /data/raw
       COMPRESSED_DIR: /data/compressed
       TEMP_DIR: /data/tmp
-      SNAPSHOTS_DIR: /data/snapshots
       DATA_DIR: /data
-      FAST_PROFILE: ${FAST_PROFILE:-1}
       SEGMENT_SEC: ${SEGMENT_SEC:-3600}
-      RAW_RETENTION_SEC: ${RAW_RETENTION_SEC:-30}
+      RAW_RETENTION_SEC: ${RAW_RETENTION_SEC:-86400}
       ACTIVITY_WINDOW_SEC: ${ACTIVITY_WINDOW_SEC:-20}
-      PROBE_SAMPLE_SEC: ${PROBE_SAMPLE_SEC:-10}
+      PROBE_SAMPLE_SEC: ${PROBE_SAMPLE_SEC:-20}
     security_opt:
       - no-new-privileges:true
     stop_grace_period: 30s
     volumes:
       - ./data:/data
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:3000/readyz"]
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:3000/readyz"]
       interval: 10s
       timeout: 5s
-      retries: 5
-      start_period: 5s
+      retries: 6
+      start_period: 10s
     depends_on:
       mysql:
         condition: service_healthy
       redis:
         condition: service_healthy
+      mediamtx:
+        condition: service_started
     networks:
       - vms-net
 
@@ -136,10 +164,11 @@ services:
     container_name: vms-recorder
     restart: unless-stopped
     environment:
+      NODE_ENV: production
       MYSQL_HOST: mysql
       MYSQL_PORT: 3306
-      MYSQL_USER: ${MYSQL_USER:-vms_user}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}
+      MYSQL_USER: ${MYSQL_RECORDER_USER:-${MYSQL_USER:-vms_user}}
+      MYSQL_PASSWORD: ${MYSQL_RECORDER_PASSWORD:-${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}}
       MYSQL_DATABASE: ${MYSQL_DATABASE:-vms_db}
       REDIS_HOST: redis
       REDIS_PORT: 6379
@@ -148,6 +177,7 @@ services:
       MEDIAMTX_AUTH_SECRET: ${MEDIAMTX_AUTH_SECRET:?MEDIAMTX_AUTH_SECRET is required}
       MEDIAMTX_HOST: mediamtx
       MEDIAMTX_RTSP_PORT: 8554
+      DATA_DIR: /data
       RAW_DIR: /data/raw
       SEGMENT_SEC: ${SEGMENT_SEC:-3600}
     security_opt:
@@ -162,9 +192,7 @@ services:
       retries: 5
       start_period: 5s
     depends_on:
-      mysql:
-        condition: service_healthy
-      redis:
+      api-server:
         condition: service_healthy
       mediamtx:
         condition: service_started
@@ -179,19 +207,22 @@ services:
     container_name: vms-transcode-worker
     restart: unless-stopped
     environment:
+      NODE_ENV: production
       MYSQL_HOST: mysql
       MYSQL_PORT: 3306
-      MYSQL_USER: ${MYSQL_USER:-vms_user}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}
+      MYSQL_USER: ${MYSQL_TRANSCODE_USER:-${MYSQL_USER:-vms_user}}
+      MYSQL_PASSWORD: ${MYSQL_TRANSCODE_PASSWORD:-${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}}
       MYSQL_DATABASE: ${MYSQL_DATABASE:-vms_db}
       REDIS_HOST: redis
       REDIS_PORT: 6379
       REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      CREDENTIAL_KEY: ${CREDENTIAL_KEY:?CREDENTIAL_KEY is required}
+      MEDIAMTX_AUTH_SECRET: ${MEDIAMTX_AUTH_SECRET:?MEDIAMTX_AUTH_SECRET is required}
       RAW_DIR: /data/raw
       COMPRESSED_DIR: /data/compressed
       TEMP_DIR: /data/tmp
       DATA_DIR: /data
-      FAST_PROFILE: ${FAST_PROFILE:-1}
       SCHEDULER_INTERVAL_MS: 15000
       HEALTH_KEY: transcode:heartbeat
       HEALTH_MAX_AGE_MS: 90000
@@ -199,9 +230,9 @@ services:
       DISK_CRITICAL_PCT: ${DISK_CRITICAL_PCT:-95}
       RAW_RETENTION_SEC: ${RAW_RETENTION_SEC:-86400}
       ACTIVITY_WINDOW_SEC: ${ACTIVITY_WINDOW_SEC:-20}
-      PROBE_SAMPLE_SEC: ${PROBE_SAMPLE_SEC:-10}
+      PROBE_SAMPLE_SEC: ${PROBE_SAMPLE_SEC:-20}
       PROBE_INTERVAL_SEC: ${PROBE_INTERVAL_SEC:-600}
-      DELETE_RAW_AFTER_VERIFY: ${DELETE_RAW_AFTER_VERIFY:-false}
+      DELETE_RAW_AFTER_VERIFY: ${DELETE_RAW_AFTER_VERIFY:-true}
       RAW_DELETE_GRACE_SEC: ${RAW_DELETE_GRACE_SEC:-3600}
       TRANSCODE_CONCURRENCY: ${TRANSCODE_CONCURRENCY:-1}
       NVIDIA_DRIVER_CAPABILITIES: compute,utility,video
@@ -221,12 +252,10 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              count: all
+              count: 1
               capabilities: [gpu, compute, utility, video]
     depends_on:
-      mysql:
-        condition: service_healthy
-      redis:
+      api-server:
         condition: service_healthy
     networks:
       - vms-net
@@ -238,10 +267,11 @@ services:
     container_name: vms-ai-vision-worker
     restart: unless-stopped
     environment:
+      NODE_ENV: production
       MYSQL_HOST: mysql
       MYSQL_PORT: 3306
-      MYSQL_USER: ${MYSQL_USER:-vms_user}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}
+      MYSQL_USER: ${MYSQL_AI_USER:-${MYSQL_USER:-vms_user}}
+      MYSQL_PASSWORD: ${MYSQL_AI_PASSWORD:-${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}}
       MYSQL_DATABASE: ${MYSQL_DATABASE:-vms_db}
       REDIS_HOST: redis
       REDIS_PORT: 6379
@@ -249,31 +279,33 @@ services:
       MEDIAMTX_AUTH_SECRET: ${MEDIAMTX_AUTH_SECRET:?MEDIAMTX_AUTH_SECRET is required}
       MEDIAMTX_HOST: mediamtx
       MEDIAMTX_RTSP_PORT: 8554
-      MODEL_PATH: /app/yolov8n.pt
-      AI_FPS: 10
+      MODEL_DIR: /data/models
+      MODEL_NAME: ${AI_MODEL_NAME:-yolo26n}
+      AI_FPS: ${AI_FPS:-10}
+      EVENT_COOLDOWN_SEC: ${EVENT_COOLDOWN_SEC:-5}
       ACTIVITY_WINDOW_SEC: ${ACTIVITY_WINDOW_SEC:-20}
-      PROBE_SAMPLE_SEC: ${PROBE_SAMPLE_SEC:-10}
+      PROBE_SAMPLE_SEC: ${PROBE_SAMPLE_SEC:-20}
       NVIDIA_DRIVER_CAPABILITIES: compute,utility,video
     security_opt:
       - no-new-privileges:true
     stop_grace_period: 30s
+    volumes:
+      - ./data:/data
     healthcheck:
       test: ["CMD", "python", "-m", "src.healthcheck"]
       interval: 10s
       timeout: 5s
       retries: 5
-      start_period: 5s
+      start_period: 10s
     deploy:
       resources:
         reservations:
           devices:
             - driver: nvidia
-              count: all
+              count: 1
               capabilities: [gpu, compute, utility, video]
     depends_on:
-      mysql:
-        condition: service_healthy
-      redis:
+      api-server:
         condition: service_healthy
       mediamtx:
         condition: service_started
@@ -282,16 +314,16 @@ services:
 
   web-dashboard:
     build:
-      context: apps/web-dashboard
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: apps/web-dashboard/Dockerfile
     container_name: vms-web-dashboard
     restart: unless-stopped
     ports:
-      - "8080:80"
+      - "8080:8080"
     security_opt:
       - no-new-privileges:true
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:80/"]
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:8080/"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -300,6 +332,14 @@ services:
         condition: service_healthy
     networks:
       - vms-net
+
+  ffmpeg-cuda-base:
+    profiles: ["build-base"]
+    image: vms-ffmpeg-cuda:8.1
+    build:
+      context: .
+      dockerfile: services/media-engine/Dockerfile.ffmpeg
+    entrypoint: ["/usr/local/bin/check-ffmpeg.sh"]
 
 networks:
   vms-net:

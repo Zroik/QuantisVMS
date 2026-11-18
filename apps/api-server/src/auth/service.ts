@@ -11,11 +11,18 @@ export interface UserPayload {
   role: "admin" | "viewer";
 }
 
+export interface VerifiedAccessPayload extends UserPayload {
+  exp?: number;
+}
+
 export interface TokenPair {
   accessToken: string;
   refreshToken: string;
   expiresIn: number;
+  refreshExpiresSec: number;
 }
+
+const MULTI_TAB_GRACE_MS = 5000;
 
 let ephemeralDevJwtSecret: string | null = null;
 
@@ -37,18 +44,47 @@ export function getJwtSecret(): string {
   return secret;
 }
 
-const DEFAULT_ACCESS_EXPIRES_SEC = Number(process.env.JWT_ACCESS_EXPIRES_SEC) || 900; // 15 mins
-const DEFAULT_REFRESH_EXPIRES_SEC = Number(process.env.JWT_REFRESH_EXPIRES_SEC) || 604800; // 7 days
+function deriveGraceEncryptionKey(): Buffer {
+  return crypto.createHash("sha256").update(`quantis-refresh-grace:${getJwtSecret()}`, "utf8").digest();
+}
+
+function encryptGracePair(pair: TokenPair): string {
+  const key = deriveGraceEncryptionKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const body = Buffer.concat([cipher.update(JSON.stringify(pair), "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return Buffer.concat([iv, tag, body]).toString("base64");
+}
+
+function decryptGracePair(encoded: string): TokenPair | null {
+  try {
+    const raw = Buffer.from(encoded, "base64");
+    if (raw.length < 29) return null;
+    const key = deriveGraceEncryptionKey();
+    const decipher = crypto.createDecipheriv("aes-256-gcm", key, raw.subarray(0, 12));
+    decipher.setAuthTag(raw.subarray(12, 28));
+    const json = Buffer.concat([decipher.update(raw.subarray(28)), decipher.final()]).toString("utf8");
+    return JSON.parse(json) as TokenPair;
+  } catch {
+    return null;
+  }
+}
+
+const DEFAULT_ACCESS_EXPIRES_SEC = Number(process.env.JWT_ACCESS_EXPIRES_SEC) || 900;
+const DEFAULT_REFRESH_EXPIRES_SEC = Number(process.env.JWT_REFRESH_EXPIRES_SEC) || 604800;
 
 let cachedAccessExpiresSec = DEFAULT_ACCESS_EXPIRES_SEC;
 let cachedRefreshExpiresSec = DEFAULT_REFRESH_EXPIRES_SEC;
 let securityConfigFetchedAtMs = 0;
 let securityConfigExplicitlySet = false;
 
-export function setSecurityTokenLifetimes(config?: {
-  jwtAccessExpiryMin?: number;
-  jwtRefreshExpiryDays?: number;
-} | null): void {
+export function setSecurityTokenLifetimes(
+  config?: {
+    jwtAccessExpiryMin?: number;
+    jwtRefreshExpiryDays?: number;
+  } | null
+): void {
   if (!config) {
     cachedAccessExpiresSec = DEFAULT_ACCESS_EXPIRES_SEC;
     cachedRefreshExpiresSec = DEFAULT_REFRESH_EXPIRES_SEC;
@@ -117,7 +153,7 @@ export async function verifyPassword(hash: string, plain: string): Promise<boole
   }
 }
 
-export async function generateTokens(user: UserPayload): Promise<TokenPair> {
+export async function generateTokens(user: UserPayload, parentJti?: string): Promise<TokenPair> {
   const jti = crypto.randomUUID();
   const secret = getJwtSecret();
   const { accessExpiresSec, refreshExpiresSec } = await getSecurityTokenLifetimes();
@@ -130,7 +166,7 @@ export async function generateTokens(user: UserPayload): Promise<TokenPair> {
       typ: "access",
     },
     secret,
-    { expiresIn: accessExpiresSec }
+    { algorithm: "HS256", expiresIn: accessExpiresSec }
   );
 
   const refreshToken = jwt.sign(
@@ -142,22 +178,24 @@ export async function generateTokens(user: UserPayload): Promise<TokenPair> {
       jti,
     },
     secret,
-    { expiresIn: refreshExpiresSec }
+    { algorithm: "HS256", expiresIn: refreshExpiresSec }
   );
 
-  // Store active refresh token jti in Redis with TTL and maintain user JTI set
   const redis = getRedisClient();
   const redisKey = `auth:refresh:${user.userId}:${jti}`;
   const setKey = `auth:refresh:set:${user.userId}`;
   await redis.set(redisKey, "1", "EX", refreshExpiresSec);
   await redis.sadd(setKey, jti);
-  // Keep the JTI set bounded: without a TTL it grows forever.
   await redis.expire(setKey, refreshExpiresSec);
+  if (parentJti) {
+    await redis.set(`auth:refresh:parent:${user.userId}:${jti}`, parentJti, "EX", refreshExpiresSec);
+  }
 
   return {
     accessToken,
     refreshToken,
     expiresIn: accessExpiresSec,
+    refreshExpiresSec,
   };
 }
 
@@ -179,13 +217,13 @@ export function signMediaTicket(
       purpose: "media_stream",
     },
     secret,
-    { expiresIn: Math.max(60, Math.min(21600, Math.floor(ttlSec))) }
+    { algorithm: "HS256", expiresIn: Math.max(60, Math.min(21600, Math.floor(ttlSec))) }
   );
 }
 
 export function decodeMediaTicket(ticket: string, recordingId: number): UserPayload | null {
   try {
-    const decoded = jwt.verify(ticket, getJwtSecret()) as any;
+    const decoded = jwt.verify(ticket, getJwtSecret(), { algorithms: ["HS256"] }) as any;
     if (decoded?.typ !== "media_ticket" || decoded?.purpose !== "media_stream") {
       return null;
     }
@@ -206,9 +244,9 @@ export function verifyMediaTicket(ticket: string, recordingId: number): boolean 
   return decodeMediaTicket(ticket, recordingId) !== null;
 }
 
-export async function verifyAccessToken(token: string): Promise<UserPayload> {
+export async function verifyAccessTokenWithClaims(token: string): Promise<VerifiedAccessPayload> {
   try {
-    const decoded = jwt.verify(token, getJwtSecret()) as any;
+    const decoded = jwt.verify(token, getJwtSecret(), { algorithms: ["HS256"] }) as any;
     if (decoded.typ !== "access" || decoded.jti) {
       throw new Error("Not an access token");
     }
@@ -217,19 +255,47 @@ export async function verifyAccessToken(token: string): Promise<UserPayload> {
     }
     return {
       userId: Number(decoded.userId),
-      username: decoded.username,
-      role: decoded.role,
+      username: String(decoded.username),
+      role: decoded.role === "admin" ? "admin" : "viewer",
+      exp: typeof decoded.exp === "number" ? decoded.exp : undefined,
     };
   } catch (err: any) {
     throw new Error(`Invalid access token: ${err.message}`);
   }
 }
 
+export async function verifyAccessToken(token: string): Promise<UserPayload> {
+  const claims = await verifyAccessTokenWithClaims(token);
+  return {
+    userId: claims.userId,
+    username: claims.username,
+    role: claims.role,
+  };
+}
+
+export async function revokeAllUserRefreshTokens(userId: number): Promise<void> {
+  const redis = getRedisClient();
+  const setKey = `auth:refresh:set:${userId}`;
+  const jtis = await redis.smembers(setKey);
+  if (jtis.length > 0) {
+    const keys: string[] = [];
+    for (const id of jtis) {
+      keys.push(
+        `auth:refresh:${userId}:${id}`,
+        `auth:refresh:grace:${userId}:${id}`,
+        `auth:refresh:parent:${userId}:${id}`
+      );
+    }
+    await redis.del(...keys);
+  }
+  await redis.del(setKey);
+}
+
 export async function rotateRefreshToken(token: string): Promise<TokenPair> {
   let decoded: any;
   try {
-    decoded = jwt.verify(token, getJwtSecret());
-  } catch (err: any) {
+    decoded = jwt.verify(token, getJwtSecret(), { algorithms: ["HS256"] });
+  } catch {
     throw new Error("Invalid or expired refresh token");
   }
 
@@ -240,24 +306,34 @@ export async function rotateRefreshToken(token: string): Promise<TokenPair> {
 
   const redis = getRedisClient();
   const redisKey = `auth:refresh:${userId}:${jti}`;
+  const graceKey = `auth:refresh:grace:${userId}:${jti}`;
+  const parentPtrKey = `auth:refresh:parent:${userId}:${jti}`;
   const setKey = `auth:refresh:set:${userId}`;
 
-  // Atomic get and delete (single-use token rotation)
+  // If this token had a predecessor, spending this token proves the client moved forward:
+  // invalidate the predecessor's multi-tab grace entry immediately.
+  const parentJti = await redis.get(parentPtrKey);
+  if (parentJti) {
+    await redis.del(`auth:refresh:grace:${userId}:${parentJti}`, parentPtrKey);
+  }
+
   const exists = await redis.del(redisKey);
   await redis.srem(setKey, jti);
 
   if (!exists) {
-    // Possible token reuse / breach: revoke all refresh tokens for this user via JTI set
-    const jtis = await redis.smembers(setKey);
-    if (jtis.length > 0) {
-      const keysToDelete = jtis.map((id) => `auth:refresh:${userId}:${id}`);
-      await redis.del(...keysToDelete);
+    // Check 5s multi-tab concurrent refresh grace window before declaring reuse breach
+    const cachedGrace = await redis.get(graceKey);
+    if (cachedGrace) {
+      const gracePair = decryptGracePair(cachedGrace);
+      if (gracePair) {
+        return gracePair;
+      }
     }
-    await redis.del(setKey);
+
+    await revokeAllUserRefreshTokens(Number(userId));
     throw new Error("Refresh token already used or revoked");
   }
 
-  // Always re-read current user from database to ensure fresh role and active account status
   const pool = getDbPool();
   const [rows] = await pool.query<any[]>(
     "SELECT username, role FROM users WHERE id = ? LIMIT 1",
@@ -270,20 +346,36 @@ export async function rotateRefreshToken(token: string): Promise<TokenPair> {
   const currentRole = rows[0].role as "admin" | "viewer";
   const currentUsername = String(rows[0].username);
 
-  // Issue new token pair
-  return generateTokens({ userId: Number(userId), username: currentUsername, role: currentRole });
+  const pair = await generateTokens(
+    { userId: Number(userId), username: currentUsername, role: currentRole },
+    String(jti)
+  );
+  await redis.set(graceKey, encryptGracePair(pair), "PX", MULTI_TAB_GRACE_MS);
+  return pair;
 }
 
-export async function revokeRefreshToken(token: string): Promise<void> {
+export async function revokeRefreshToken(token: string): Promise<number | null> {
   try {
-    const decoded = jwt.verify(token, getJwtSecret()) as any;
+    const decoded = jwt.verify(token, getJwtSecret(), { algorithms: ["HS256"] }) as any;
     if (decoded?.userId && decoded?.jti) {
+      const uid = Number(decoded.userId);
+      const jti = String(decoded.jti);
       const redis = getRedisClient();
-      await redis.del(`auth:refresh:${decoded.userId}:${decoded.jti}`);
-      await redis.srem(`auth:refresh:set:${decoded.userId}`, decoded.jti);
+      const parentJti = await redis.get(`auth:refresh:parent:${uid}:${jti}`);
+      const keys = [
+        `auth:refresh:${uid}:${jti}`,
+        `auth:refresh:grace:${uid}:${jti}`,
+        `auth:refresh:parent:${uid}:${jti}`,
+      ];
+      if (parentJti) {
+        keys.push(`auth:refresh:grace:${uid}:${parentJti}`);
+      }
+      await redis.del(...keys);
+      await redis.srem(`auth:refresh:set:${uid}`, jti);
+      return uid;
     }
   } catch {
     // Silent on invalid token
   }
+  return null;
 }
-

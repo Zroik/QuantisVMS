@@ -1,4 +1,4 @@
-# Multi-stage Dockerfile for FFmpeg with libvmaf_cuda and NVENC support
+# Multi-stage Dockerfile for FFmpeg 8.1 with libvmaf_cuda and NVENC support
 # Local build only - Nonfree build MUST NOT be redistributed (Spec §2 E19)
 
 FROM nvidia/cuda:12.4.1-devel-ubuntu22.04 AS builder
@@ -31,7 +31,7 @@ WORKDIR /workspace
 RUN git clone --depth 1 -b n12.2.72.0 https://github.com/FFmpeg/nv-codec-headers.git && \
     cd nv-codec-headers && make && make install
 
-# 2. Build libvmaf with CUDA support
+# 2. Build libvmaf 3.0.0 with CUDA support
 RUN git clone --depth 1 -b v3.0.0 https://github.com/Netflix/vmaf.git && \
     cd vmaf/libvmaf && \
     meson setup build \
@@ -42,7 +42,7 @@ RUN git clone --depth 1 -b v3.0.0 https://github.com/Netflix/vmaf.git && \
     ninja -vC build install && \
     ldconfig
 
-# 3. Build FFmpeg with libvmaf, libvmaf_cuda, nvenc, nvdec
+# 3. Build FFmpeg 8.1 with libvmaf, libvmaf_cuda, libnpp, nvenc, nvdec
 RUN git clone --depth 1 -b release/8.1 https://github.com/FFmpeg/FFmpeg.git && \
     cd FFmpeg && \
     ./configure \
@@ -73,8 +73,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libx264-163 \
     libx265-199 \
     libnuma1 \
-    libsvtav1-0 \
-    && rm -rf /var/lib/apt/lists/*
+    libsvtav1enc0 \
+    libnpp-12-4 \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 10001 appuser \
+    && useradd -u 10001 -g 10001 -m -s /usr/sbin/nologin appuser
 
 COPY --from=builder /usr/local /usr/local
 RUN ldconfig
@@ -82,5 +85,5 @@ RUN ldconfig
 COPY scripts/check-ffmpeg.sh /usr/local/bin/check-ffmpeg.sh
 RUN chmod +x /usr/local/bin/check-ffmpeg.sh
 
+USER 10001:10001
 ENTRYPOINT ["ffmpeg"]
-

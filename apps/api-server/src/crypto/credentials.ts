@@ -3,6 +3,7 @@
  */
 
 import crypto from "node:crypto";
+import net from "node:net";
 
 const IV_LENGTH = 12; // 96 bits for AES-GCM
 const TAG_LENGTH = 16; // 128 bits auth tag
@@ -110,27 +111,102 @@ export function decryptRtspUrl(encrypted: Buffer, key: Buffer): string {
   return decrypted.toString("utf-8");
 }
 
+const HOST_PORT_RE = /^(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)(:\d+)?$/;
+
+function splitRtspAuthority(rawUrl: string): {
+  scheme: string;
+  userInfo: string | null;
+  hostPort: string;
+  pathAndQuery: string;
+} | null {
+  const trimmed = String(rawUrl || "").trim();
+  const schemeMatch = trimmed.match(/^(rtsps?:\/\/)(.*)$/i);
+  if (!schemeMatch) return null;
+
+  const scheme = schemeMatch[1]!.toLowerCase();
+  const rest = schemeMatch[2]!;
+  const slashIdx = rest.indexOf("/");
+  const beforeSlash = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
+  const afterSlash = slashIdx === -1 ? "" : rest.slice(slashIdx);
+
+  const lastAt = beforeSlash.lastIndexOf("@");
+  if (lastAt !== -1) {
+    const candidateUser = beforeSlash.slice(0, lastAt);
+    const candidateHostTail = beforeSlash.slice(lastAt + 1);
+    const tailQIdx = candidateHostTail.search(/[?#]/);
+    const hostPort = tailQIdx === -1 ? candidateHostTail : candidateHostTail.slice(0, tailQIdx);
+    const tailQuery = tailQIdx === -1 ? "" : candidateHostTail.slice(tailQIdx);
+
+    const preQuery = beforeSlash.split(/[?#]/)[0] || "";
+    const preHostOnly = preQuery.replace(/:\d+$/, "").replace(/^\[|\]$/g, "");
+    const isQueryAt =
+      !preQuery.includes("@") &&
+      net.isIP(preHostOnly) !== 0 &&
+      /[?=]/.test(candidateUser);
+
+    if (!isQueryAt && HOST_PORT_RE.test(hostPort)) {
+      return {
+        scheme,
+        userInfo: candidateUser,
+        hostPort,
+        pathAndQuery: `${tailQuery}${afterSlash}`,
+      };
+    }
+  }
+
+  const qIdx = beforeSlash.search(/[?#]/);
+  const hostPort = qIdx === -1 ? beforeSlash : beforeSlash.slice(0, qIdx);
+  const queryTail = qIdx === -1 ? "" : beforeSlash.slice(qIdx);
+  if (!hostPort || !HOST_PORT_RE.test(hostPort)) return null;
+
+  return {
+    scheme,
+    userInfo: null,
+    hostPort,
+    pathAndQuery: `${queryTail}${afterSlash}`,
+  };
+}
+
+/**
+ * Percent-encodes raw `@`, `#`, `?` characters inside RTSP userinfo so WHATWG `new URL()`
+ * parses host/port/path accurately even when camera passwords contain `#` or `?`.
+ */
+export function normalizeRtspUrlAuthority(rawUrl: string): string {
+  const split = splitRtspAuthority(rawUrl);
+  if (!split) return rawUrl;
+  if (split.userInfo === null) {
+    return `${split.scheme}${split.hostPort}${split.pathAndQuery}`;
+  }
+  const colonIdx = split.userInfo.indexOf(":");
+  const safeDecode = (s: string) => {
+    try {
+      return decodeURIComponent(s);
+    } catch {
+      return s;
+    }
+  };
+  if (colonIdx === -1) {
+    const userEnc = encodeURIComponent(safeDecode(split.userInfo));
+    return `${split.scheme}${userEnc}@${split.hostPort}${split.pathAndQuery}`;
+  }
+  const userEnc = encodeURIComponent(safeDecode(split.userInfo.slice(0, colonIdx)));
+  const passEnc = encodeURIComponent(safeDecode(split.userInfo.slice(colonIdx + 1)));
+  return `${split.scheme}${userEnc}:${passEnc}@${split.hostPort}${split.pathAndQuery}`;
+}
+
 /**
  * Masks credentials in RTSP URL for safe logging and API display (Spec §10 item 6).
- * Example: rtsp://admin:secret@192.168.1.1:554/live -> rtsp://***:***@192.168.1.1:554/live
- *
- * Uses URL parsing so a password containing `@` cannot leak its tail (regex
- * splitting on the first `@` would expose the remainder).
+ * Safely handles passwords containing `@`, `#`, or `?` without leaking credentials.
  */
 export function maskRtspUrl(url: string): string {
-  try {
-    const parsed = new URL(url);
-    if (!parsed.username && !parsed.password) {
-      return url;
-    }
-    parsed.username = "***";
-    parsed.password = "***";
-    return parsed.toString();
-  } catch {
-    // Fallback for inputs the WHATWG parser rejects: mask everything up to the
-    // last `@` before the path/whitespace.
-    return url.replace(/:\/\/[^\s/]*@/, "://***:***@");
+  const split = splitRtspAuthority(url);
+  if (!split) {
+    return "rtsp://***:***@invalid-url";
   }
+  if (split.userInfo === null || split.userInfo === "") {
+    return `${split.scheme}${split.hostPort}${split.pathAndQuery}`;
+  }
+  return `${split.scheme}***:***@${split.hostPort}${split.pathAndQuery}`;
 }
 
 /**
@@ -138,15 +214,10 @@ export function maskRtspUrl(url: string): string {
  * Example: rtsp://admin:secret@192.168.1.1:554/live -> 192.168.1.1:554
  */
 export function extractRtspHost(url: string): string {
-  try {
-    const parsed = new URL(url);
-    const host = parsed.hostname;
-    if (!host) {
-      return "unknown-host";
-    }
-    return parsed.port ? `${host}:${parsed.port}` : host;
-  } catch {
+  const split = splitRtspAuthority(url);
+  if (!split || !split.hostPort) {
     return "unknown-host";
   }
+  return split.hostPort;
 }
 

@@ -1,13 +1,13 @@
 import { defineStore } from "pinia";
 import { ref } from "vue";
 import { io, type Socket } from "socket.io-client";
-import { useAuthStore } from "./auth.js";
+import { useAuthStore, onAuthCleared } from "./auth.js";
 import { useTelemetryStore } from "./telemetry.js";
 import { useCamerasStore } from "./cameras.js";
 import { cocoClassName } from "../data/cocoClasses.js";
 
 export interface DetectionBox {
-  bbox: [number, number, number, number]; // [x1, y1, x2, y2], normalized 0..1
+  bbox: [number, number, number, number];
   confidence: number;
   class_id: number;
   class_name: string;
@@ -15,9 +15,7 @@ export interface DetectionBox {
 
 export function normalizeDetectionBox(raw: any): DetectionBox | null {
   if (!raw) return null;
-  const bbox = Array.isArray(raw.bbox)
-    ? raw.bbox
-    : [raw.x1, raw.y1, raw.x2, raw.y2];
+  const bbox = Array.isArray(raw.bbox) ? raw.bbox : [raw.x1, raw.y1, raw.x2, raw.y2];
   if (bbox.length !== 4 || bbox.some((v: unknown) => typeof v !== "number" || !Number.isFinite(v))) {
     return null;
   }
@@ -50,10 +48,8 @@ export const useSocketStore = defineStore("socket", () => {
   const isConnected = ref<boolean>(false);
   const hasConnectedOnce = ref<boolean>(false);
   const activeRooms = ref<Set<number>>(new Set());
-  // Throttle token-refresh attempts triggered by connect_error.
   let lastConnectRefresh = 0;
 
-  // Store live detections per camera
   const cameraDetections = ref<Record<number, CameraDetections>>({});
   const systemAlerts = ref<SystemAlertItem[]>([]);
   const recordingStatusUpdates = ref<Record<number, string>>({});
@@ -68,9 +64,9 @@ export const useSocketStore = defineStore("socket", () => {
     const id = nextAlertId++;
     const item: SystemAlertItem = {
       id,
-      level: String(alert?.level || "warn"),
+      level: String(alert?.level || alert?.severity || "warn"),
       type: String(alert?.type || "system_alert"),
-      message: String(alert?.reason || alert?.message || alert?.type || "Peringatan sistem diterima"),
+      message: String(alert?.reason || alert?.message || alert?.type || "System alert"),
       timestamp: String(alert?.timestamp || new Date().toISOString()),
     };
     systemAlerts.value = [item, ...systemAlerts.value].slice(0, 5);
@@ -79,23 +75,35 @@ export const useSocketStore = defineStore("socket", () => {
     }, 10000);
   };
 
+  const disconnect = () => {
+    if (socket.value) {
+      socket.value.disconnect();
+      socket.value = null;
+    }
+    isConnected.value = false;
+    hasConnectedOnce.value = false;
+    cameraDetections.value = {};
+  };
+
+  onAuthCleared(() => {
+    disconnect();
+  });
+
   const connect = () => {
     if (socket.value || !authStore.token) return;
 
     socket.value = io("/", {
-      // Function form is re-evaluated before every (re)connection attempt, so a
-      // rotated access token is always presented (no stale-token handshake).
       auth: (cb) => cb({ token: authStore.token ?? "" }),
-      reconnectionAttempts: 10,
+      reconnectionAttempts: Infinity,
       reconnectionDelay: 1000,
+      reconnectionDelayMax: 15000,
+      randomizationFactor: 0.3,
     });
 
     socket.value.on("connect", () => {
       isConnected.value = true;
       hasConnectedOnce.value = true;
-      // Operational events are scoped to the system room.
       socket.value?.emit("join:system");
-      // Re-join active rooms
       for (const camId of activeRooms.value) {
         socket.value?.emit("join:camera", camId);
       }
@@ -108,20 +116,17 @@ export const useSocketStore = defineStore("socket", () => {
     socket.value.on("connect_error", async (err: any) => {
       isConnected.value = false;
       const message = String(err?.message || "");
-      // Only an auth rejection warrants a token refresh; transport failures
-      // (API restart, network blip) must not clear the session.
       if (!/authentication|token|unauthorized|forbidden/i.test(message)) {
-        console.warn("[socket] connect_error:", message);
         return;
       }
       const now = Date.now();
       if (now - lastConnectRefresh < 5000) return;
       lastConnectRefresh = now;
       const refreshed = await authStore.refreshAccessToken();
-      if (refreshed) {
+      if (refreshed && authStore.token) {
         socket.value?.connect();
       } else {
-        console.warn("[socket] connect_error:", message);
+        disconnect();
       }
     });
 
@@ -129,7 +134,9 @@ export const useSocketStore = defineStore("socket", () => {
       const camId = Number(data.camera_id);
       if (camId) {
         const boxes = Array.isArray(data.boxes)
-          ? data.boxes.map(normalizeDetectionBox).filter((b: DetectionBox | null): b is DetectionBox => b !== null)
+          ? data.boxes
+              .map(normalizeDetectionBox)
+              .filter((b: DetectionBox | null): b is DetectionBox => b !== null)
           : [];
         cameraDetections.value[camId] = {
           cameraId: camId,
@@ -148,7 +155,6 @@ export const useSocketStore = defineStore("socket", () => {
       pushSystemAlert(alert);
     });
 
-    // Spec §6.3 server events that previously had no consumer.
     socket.value.on("ai:class_state", (state: any) => {
       const camId = Number(state?.camera_id);
       if (!camId) return;
@@ -169,15 +175,13 @@ export const useSocketStore = defineStore("socket", () => {
       const id = Number(payload?.recording_id);
       if (id) vmafProgress.value[id] = payload;
     });
-  };
 
-  const disconnect = () => {
-    if (socket.value) {
-      socket.value.disconnect();
-      socket.value = null;
-      isConnected.value = false;
-      hasConnectedOnce.value = false;
-    }
+    socket.value.on("hw:stats", (payload: any) => {
+      const telemetryStore = useTelemetryStore();
+      if (typeof (telemetryStore as any).applyLiveHwStats === "function") {
+        (telemetryStore as any).applyLiveHwStats(payload);
+      }
+    });
   };
 
   const joinCameraRoom = (cameraId: number) => {
@@ -210,4 +214,3 @@ export const useSocketStore = defineStore("socket", () => {
     leaveCameraRoom,
   };
 });
-

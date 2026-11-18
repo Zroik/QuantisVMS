@@ -4,7 +4,8 @@ import net from "node:net";
 import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
-import { sanitizeXAddr } from "./client.js";
+import { sanitizeXAddr, parseSafeSoapXml, readResponseTextBounded } from "./client.js";
+import { isBlockedIpAddress } from "../security/outbound-guard.js";
 
 export interface DiscoveredCamera {
   id: string; // uuid or ip-port
@@ -66,45 +67,94 @@ function buildProbeXml(): string {
 </Envelope>`;
 }
 
+function findProbeNode(node: any, targetLower: string): any {
+  if (!node || typeof node !== "object") return undefined;
+  for (const [k, v] of Object.entries(node)) {
+    if (k.toLowerCase() === targetLower) return v;
+  }
+  for (const v of Object.values(node)) {
+    if (Array.isArray(v)) {
+      for (const item of v) {
+        const found = findProbeNode(item, targetLower);
+        if (found !== undefined) return found;
+      }
+    } else if (v && typeof v === "object") {
+      const found = findProbeNode(v, targetLower);
+      if (found !== undefined) return found;
+    }
+  }
+  return undefined;
+}
+
+function probeText(val: unknown): string | undefined {
+  if (typeof val === "string") return val.trim();
+  if (typeof val === "number") return String(val);
+  if (val && typeof val === "object" && "#text" in (val as any)) {
+    return String((val as any)["#text"]).trim();
+  }
+  return undefined;
+}
+
 /**
- * Parses WS-Discovery ProbeMatch XML response into DiscoveredCamera object.
+ * Parses WS-Discovery ProbeMatch XML response into DiscoveredCamera object
+ * using safe entity-disabled XML parsing and sender-IP XAddr pinning.
  */
 export function parseProbeMatchXml(xml: string, senderIp: string, senderPort: number): DiscoveredCamera | null {
   try {
-    const xaddrMatch = xml.match(/<[^:]*:XAddrs>([^<]+)<\/[^:]*:XAddrs>/i);
-    if (!xaddrMatch) return null;
+    if (!senderIp || isBlockedIpAddress(senderIp)) return null;
+    const doc = parseSafeSoapXml(xml);
+    const matchRaw = findProbeNode(doc, "probematch");
+    const matchNode = Array.isArray(matchRaw) ? matchRaw[0] : matchRaw;
+    if (!matchNode || typeof matchNode !== "object") return null;
 
-    // First XAddr token
-    const rawXAddr = xaddrMatch[1].trim().split(/\s+/)[0];
+    const xaddrsStr = probeText(findProbeNode(matchNode, "xaddrs"));
+    if (!xaddrsStr) return null;
+
+    const rawXAddr = xaddrsStr.split(/\s+/)[0] || "";
+    if (!rawXAddr) return null;
+
     const xaddr = sanitizeXAddr(rawXAddr, senderIp);
-
     const parsedUrl = new URL(xaddr);
-    const ip = parsedUrl.hostname || senderIp;
-    const port = parsedUrl.port ? parseInt(parsedUrl.port, 10) : (parsedUrl.protocol === "https:" ? 443 : 80);
+    // Pin UDP ProbeMatch XAddr host strictly to the responding UDP sender IP
+    if (parsedUrl.hostname !== senderIp) {
+      parsedUrl.hostname = senderIp;
+    }
+    const pinnedXAddr = parsedUrl.toString();
+    const ip = senderIp;
+    const port = parsedUrl.port
+      ? parseInt(parsedUrl.port, 10)
+      : parsedUrl.protocol === "https:"
+        ? 443
+        : 80;
 
-    const addrMatch = xml.match(/<[^:]*:Address>([^<]+)<\/[^:]*:Address>/i);
-    const id = addrMatch ? addrMatch[1].trim() : `onvif-${ip}-${port}`;
+    const addrStr = probeText(findProbeNode(matchNode, "address"));
+    const id = addrStr || `onvif-${ip}-${port}`;
 
-    const scopesMatch = xml.match(/<[^:]*:Scopes>([^<]+)<\/[^:]*:Scopes>/i);
-    const scopes = scopesMatch ? scopesMatch[1].trim().split(/\s+/) : [];
+    const scopesStr = probeText(findProbeNode(matchNode, "scopes"));
+    const scopes = scopesStr ? scopesStr.split(/\s+/).filter(Boolean) : [];
 
-    let name = "Kamera ONVIF";
+    let name = "ONVIF Camera";
     let model = "Generic";
     let brand = "General";
     const profiles: string[] = [];
 
     for (const scope of scopes) {
-      const decoded = decodeURIComponent(scope);
+      let decoded = scope;
+      try {
+        decoded = decodeURIComponent(scope);
+      } catch {
+        decoded = scope;
+      }
       if (decoded.includes("/name/")) {
-        name = decoded.split("/name/")[1];
+        name = decoded.split("/name/")[1] || name;
       } else if (decoded.includes("/hardware/")) {
-        model = decoded.split("/hardware/")[1];
+        model = decoded.split("/hardware/")[1] || model;
       } else if (decoded.includes("/Profile/")) {
-        profiles.push(decoded.split("/Profile/")[1]);
+        const prof = decoded.split("/Profile/")[1];
+        if (prof) profiles.push(prof);
       }
     }
 
-    // Infer brand from name, model or scopes
     const combined = `${name} ${model} ${scopes.join(" ")}`.toLowerCase();
     if (combined.includes("hikvision")) brand = "Hikvision";
     else if (combined.includes("dahua")) brand = "Dahua";
@@ -118,7 +168,7 @@ export function parseProbeMatchXml(xml: string, senderIp: string, senderPort: nu
       id,
       ip,
       port,
-      xaddr,
+      xaddr: pinnedXAddr,
       brand,
       model,
       name,
@@ -365,10 +415,11 @@ export async function probeOnvifDeviceService(xaddr: string, timeoutMs = SOAP_PR
       method: "POST",
       headers: { "Content-Type": "application/soap+xml; charset=utf-8" },
       body: soap,
+      redirect: "error",
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) return false;
-    const xml = await res.text();
+    const xml = await readResponseTextBounded(res, 128 * 1024);
     return /SystemDateAndTime/i.test(xml);
   } catch {
     return false;

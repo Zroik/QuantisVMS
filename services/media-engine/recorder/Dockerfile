@@ -1,27 +1,34 @@
-FROM vms-transcode-worker:latest
+FROM node:22-bookworm-slim AS builder
 
-USER root
-ENV NODE_ENV=production
 WORKDIR /app
-
-# Enable pnpm
 RUN corepack enable pnpm
 
-# Copy root configs for workspace resolution
-COPY package.json pnpm-lock.yaml* pnpm-workspace.yaml* ./
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY apps/api-server/package.json ./apps/api-server/package.json
+COPY apps/web-dashboard/package.json ./apps/web-dashboard/package.json
 COPY services/media-engine/recorder/package.json ./services/media-engine/recorder/package.json
 
-RUN pnpm --filter @vms/recorder install --prod
+RUN pnpm --filter @vms/recorder install --frozen-lockfile
 
-# Copy compiled dist
-COPY services/media-engine/recorder/dist ./services/media-engine/recorder/dist
+COPY services/media-engine/recorder ./services/media-engine/recorder
+RUN pnpm --filter @vms/recorder run build \
+    && pnpm --filter @vms/recorder deploy --prod --legacy /prod/recorder
 
-RUN id -u appuser >/dev/null 2>&1 || useradd -u 10001 -m -s /bin/sh appuser \
-    && mkdir -p /data/raw \
-    && chown -R appuser:appuser /app /data
+FROM node:22-bookworm-slim
 
+ENV NODE_ENV=production
 WORKDIR /app/services/media-engine/recorder
-USER appuser
+
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 10001 appuser \
+    && useradd -u 10001 -g 10001 -m -s /usr/sbin/nologin appuser
+
+COPY --from=builder /prod/recorder ./
+RUN mkdir -p /data/raw /data/compressed /data/tmp \
+    && chown -R 10001:10001 /app /data
+
+USER 10001:10001
 
 ENTRYPOINT []
 CMD ["node", "dist/main.js"]

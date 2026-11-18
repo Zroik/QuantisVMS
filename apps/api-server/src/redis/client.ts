@@ -2,18 +2,14 @@ import { Redis } from "ioredis";
 import path from "node:path";
 import dotenv from "dotenv";
 
-dotenv.config({ path: path.resolve(process.cwd(), ".env") });
-dotenv.config({ path: path.resolve(process.cwd(), "../.env") });
-dotenv.config({ path: path.resolve(process.cwd(), "../../.env") });
+dotenv.config({ path: path.resolve(process.cwd(), ".env"), quiet: true });
+dotenv.config({ path: path.resolve(process.cwd(), "../.env"), quiet: true });
+dotenv.config({ path: path.resolve(process.cwd(), "../../.env"), quiet: true });
 
 let redisClient: Redis | null = null;
 let redisSubClient: Redis | null = null;
 let redisRateLimitClient: Redis | null = null;
 
-/**
- * ioredis emits an `error` event for connection problems; with no listener that
- * is an unhandled exception that can terminate the process. Always attach one.
- */
 function attachErrorHandler(client: Redis, label: string): void {
   client.on("error", (err) => {
     console.error(`[Redis:${label}] ${err.message}`);
@@ -28,10 +24,6 @@ function baseOptions() {
   };
 }
 
-/**
- * Shared client for general use and BullMQ. BullMQ requires
- * `maxRetriesPerRequest: null` because it issues blocking commands.
- */
 export function getRedisClient(): Redis {
   if (!redisClient) {
     redisClient = new Redis({
@@ -63,17 +55,18 @@ export function getRedisSubClient(): Redis {
 }
 
 /**
- * Dedicated low-latency client for request rate limiting. Unlike the main
- * client it has finite retries, no offline queue, and a command timeout, so a
- * Redis outage surfaces as an error quickly instead of hanging the request.
- * (Spec §10 item 3.)
+ * Dedicated low-latency client for request rate limiting.
+ * Allows brief offline queueing strictly during initial cold-start TCP/AUTH
+ * handshake (bounded by commandTimeout: 1000ms), while failing immediately if
+ * the connection is closed or reconnecting during an outage.
  */
 export function getRateLimitRedis(): Redis {
   if (!redisRateLimitClient) {
     redisRateLimitClient = new Redis({
       ...baseOptions(),
       maxRetriesPerRequest: 1,
-      enableOfflineQueue: false,
+      enableOfflineQueue: true,
+      connectTimeout: 1000,
       commandTimeout: 1000,
       enableReadyCheck: true,
       retryStrategy(times) {
@@ -81,6 +74,13 @@ export function getRateLimitRedis(): Redis {
       },
     });
     attachErrorHandler(redisRateLimitClient, "ratelimit");
+  }
+  if (
+    redisRateLimitClient.status === "reconnecting" ||
+    redisRateLimitClient.status === "close" ||
+    redisRateLimitClient.status === "end"
+  ) {
+    throw new Error(`Redis rate-limit client unavailable (status=${redisRateLimitClient.status})`);
   }
   return redisRateLimitClient;
 }

@@ -1,9 +1,11 @@
 import { Router, type Request, type Response } from "express";
 import { COCO_CLASSES, PRESET_GROUPS } from "../yolo/classes.js";
+import { authenticateToken } from "../auth/middleware.js";
 
 export const yoloRouter = Router();
 
-// Mapping COCO class id to its primary preset group
+yoloRouter.use(authenticateToken);
+
 function getGroupForClass(classId: number): string {
   for (const [groupName, ids] of Object.entries(PRESET_GROUPS)) {
     if (ids.includes(classId)) {
@@ -30,4 +32,3 @@ yoloRouter.get("/classes", (_req: Request, res: Response): void => {
     preset_groups: PRESET_GROUPS,
   });
 });
-

@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import { XMLParser } from "fast-xml-parser";
+import { assertSafeOutboundUrl, isBlockedHostname } from "../security/outbound-guard.js";
 
 export interface OnvifCapabilities {
   device: string;
@@ -26,51 +28,144 @@ export interface OnvifImagingSettings {
   wdr?: boolean;
 }
 
-/**
- * Calculates clock offset against camera to prevent ter:NotAuthorized errors
- * due to clock drift (OASIS WS-Security replay window protection).
- */
+const MAX_SOAP_RESPONSE_BYTES = 512 * 1024;
+const ALLOWED_IR_CUT_MODES = new Set(["AUTO", "ON", "OFF"]);
+
+const safeXmlParser = new XMLParser({
+  processEntities: false,
+  htmlEntities: false,
+  removeNSPrefix: true,
+  ignoreAttributes: false,
+  attributeNamePrefix: "@_",
+  parseTagValue: false,
+  trimValues: true,
+});
+
+export function parseSafeSoapXml(xml: string): Record<string, any> {
+  if (Buffer.byteLength(xml, "utf8") > MAX_SOAP_RESPONSE_BYTES) {
+    throw new Error(`SOAP XML exceeds ${MAX_SOAP_RESPONSE_BYTES} bytes limit`);
+  }
+  const parsed = safeXmlParser.parse(xml);
+  return parsed && typeof parsed === "object" ? parsed : {};
+}
+
+export async function readResponseTextBounded(
+  res: Response,
+  maxBytes = MAX_SOAP_RESPONSE_BYTES
+): Promise<string> {
+  if (!res.body) {
+    const fallback = await res.text();
+    if (Buffer.byteLength(fallback, "utf8") > maxBytes) {
+      throw new Error(`Response exceeded ${maxBytes} bytes`);
+    }
+    return fallback;
+  }
+
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error(`ONVIF response exceeded maximum size (${maxBytes} bytes)`);
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+function findFirstTag(node: any, targetKeyLower: string): any {
+  if (!node || typeof node !== "object") return undefined;
+  for (const [k, v] of Object.entries(node)) {
+    if (k.toLowerCase() === targetKeyLower) return v;
+  }
+  for (const v of Object.values(node)) {
+    if (Array.isArray(v)) {
+      for (const item of v) {
+        const found = findFirstTag(item, targetKeyLower);
+        if (found !== undefined) return found;
+      }
+    } else if (v && typeof v === "object") {
+      const found = findFirstTag(v, targetKeyLower);
+      if (found !== undefined) return found;
+    }
+  }
+  return undefined;
+}
+
+function textOf(val: unknown): string | undefined {
+  if (typeof val === "string") return val.trim();
+  if (typeof val === "number") return String(val);
+  if (val && typeof val === "object" && "#text" in (val as any)) {
+    return String((val as any)["#text"]).trim();
+  }
+  return undefined;
+}
+
+function asArray<T>(val: T | T[] | undefined | null): T[] {
+  if (val === undefined || val === null) return [];
+  return Array.isArray(val) ? val : [val];
+}
+
 export async function getClockOffset(deviceServiceUrl: string): Promise<number> {
+  const { url: safeUrl } = await assertSafeOutboundUrl(deviceServiceUrl, {
+    allowedProtocols: ["http:", "https:"],
+  });
+
   const soap = `<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">
   <s:Body><GetSystemDateAndTime xmlns="http://www.onvif.org/ver10/device/wsdl"/></s:Body>
 </s:Envelope>`;
 
   try {
-    const res = await fetch(deviceServiceUrl, {
+    const res = await fetch(safeUrl.toString(), {
       method: "POST",
       headers: { "Content-Type": "application/soap+xml; charset=utf-8" },
       body: soap,
+      redirect: "error",
       signal: AbortSignal.timeout(4000),
     });
-    const xml = await res.text();
+    const xml = await readResponseTextBounded(res);
+    const doc = parseSafeSoapXml(xml);
+    const utcNode = findFirstTag(doc, "utcdatetime") ?? doc;
+    const dateNode = findFirstTag(utcNode, "date");
+    const timeNode = findFirstTag(utcNode, "time");
 
-    const yearMatch = xml.match(/<[^:]*:Year>(\d+)<\/[^:]*:Year>/);
-    const monthMatch = xml.match(/<[^:]*:Month>(\d+)<\/[^:]*:Month>/);
-    const dayMatch = xml.match(/<[^:]*:Day>(\d+)<\/[^:]*:Day>/);
-    const hourMatch = xml.match(/<[^:]*:Hour>(\d+)<\/[^:]*:Hour>/);
-    const minMatch = xml.match(/<[^:]*:Minute>(\d+)<\/[^:]*:Minute>/);
-    const secMatch = xml.match(/<[^:]*:Second>(\d+)<\/[^:]*:Second>/);
+    const year = Number(textOf(findFirstTag(dateNode, "year")));
+    const month = Number(textOf(findFirstTag(dateNode, "month")));
+    const day = Number(textOf(findFirstTag(dateNode, "day")));
+    const hour = Number(textOf(findFirstTag(timeNode, "hour")));
+    const minute = Number(textOf(findFirstTag(timeNode, "minute")));
+    const second = Number(textOf(findFirstTag(timeNode, "second")));
 
-    if (yearMatch && monthMatch && dayMatch && hourMatch && minMatch && secMatch) {
-      const camDate = new Date(Date.UTC(
-        parseInt(yearMatch[1], 10),
-        parseInt(monthMatch[1], 10) - 1,
-        parseInt(dayMatch[1], 10),
-        parseInt(hourMatch[1], 10),
-        parseInt(minMatch[1], 10),
-        parseInt(secMatch[1], 10)
-      ));
+    if (
+      [year, month, day, hour, minute, second].every((n) => Number.isInteger(n) && n >= 0) &&
+      year >= 1970 &&
+      month >= 1 &&
+      month <= 12
+    ) {
+      const camDate = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
       return camDate.getTime() - Date.now();
     }
   } catch {
-    // Fallback to local system time if camera does not reply with UTC datetime
+    // Fallback to local system clock if camera omits UTCDateTime
   }
   return 0;
 }
 
 export function escapeXml(unsafe: string): string {
-  return unsafe
+  return String(unsafe)
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -78,23 +173,18 @@ export function escapeXml(unsafe: string): string {
     .replace(/'/g, "&apos;");
 }
 
-/**
- * Generates OASIS WS-Security UsernameToken PasswordDigest header.
- * Formula: Password_Digest = Base64( SHA-1( Nonce + Created + Password ) )
- */
 export function buildWsSecurityHeader(username?: string, password?: string, offsetMs = 0): string {
   if (!username) return "";
   const safePass = password || "";
   const nonceBuf = crypto.randomBytes(16);
-  const createdDate = new Date(Date.now() + offsetMs);
+  const safeOffset = Number.isFinite(offsetMs) ? offsetMs : 0;
+  const createdDate = new Date(Date.now() + safeOffset);
   const created = createdDate.toISOString().replace(/\.\d{3}Z$/, "Z");
 
   const sha = crypto.createHash("sha1");
-  sha.update(Buffer.concat([
-    nonceBuf,
-    Buffer.from(created, "utf8"),
-    Buffer.from(safePass, "utf8"),
-  ]));
+  sha.update(
+    Buffer.concat([nonceBuf, Buffer.from(created, "utf8"), Buffer.from(safePass, "utf8")])
+  );
   const passwordDigest = sha.digest("base64");
   const nonceB64 = nonceBuf.toString("base64");
 
@@ -111,33 +201,64 @@ export function buildWsSecurityHeader(username?: string, password?: string, offs
 }
 
 /**
- * Sanitizes URLs returned by cameras that might use localhost or 0.0.0.0
- * (The FixUrl pattern from ODM NvtSession.fs).
+ * Rewrites camera-reported localhost / 0.0.0.0 XAddr hostnames to the camera's
+ * verified IP and rejects redirects to blocked or mismatched hosts.
  */
 export function sanitizeXAddr(reportedUrl: string, actualIp: string): string {
   try {
     const parsed = new URL(reportedUrl);
-    if (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "0.0.0.0") {
-      parsed.hostname = actualIp;
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error("Unsupported XAddr protocol");
+    }
+    const cleanExpected = String(actualIp || "").trim().replace(/^\[|\]$/g, "");
+    if (
+      parsed.hostname === "localhost" ||
+      parsed.hostname === "127.0.0.1" ||
+      parsed.hostname === "0.0.0.0" ||
+      parsed.hostname === "[::1]"
+    ) {
+      if (!cleanExpected || isBlockedHostname(cleanExpected)) {
+        throw new Error("Blocked fallback camera IP");
+      }
+      parsed.hostname = cleanExpected.includes(":") ? `[${cleanExpected}]` : cleanExpected;
       return parsed.toString();
     }
-    return reportedUrl;
+    if (isBlockedHostname(parsed.hostname)) {
+      throw new Error("Blocked XAddr host");
+    }
+    return parsed.toString();
   } catch {
-    return reportedUrl;
+    throw new Error("Invalid ONVIF XAddr URL");
   }
 }
 
-/**
- * Queries camera capabilities (Device, Media, Imaging, PTZ).
- */
+async function resolvePinnedServiceXAddr(
+  candidateUrl: string | undefined,
+  pinnedCameraIp: string
+): Promise<string | undefined> {
+  if (!candidateUrl) return undefined;
+  try {
+    const rewritten = sanitizeXAddr(candidateUrl, pinnedCameraIp);
+    const { url } = await assertSafeOutboundUrl(rewritten, {
+      allowedProtocols: ["http:", "https:"],
+      pinHostIp: pinnedCameraIp,
+    });
+    return url.toString();
+  } catch {
+    return undefined;
+  }
+}
+
 export async function getCapabilities(
   deviceServiceUrl: string,
   username?: string,
   password?: string,
   offsetMs = 0
 ): Promise<OnvifCapabilities> {
-  const urlObj = new URL(deviceServiceUrl);
-  const actualIp = urlObj.hostname;
+  const { url: safeDeviceUrl, resolvedIps } = await assertSafeOutboundUrl(deviceServiceUrl, {
+    allowedProtocols: ["http:", "https:"],
+  });
+  const pinnedIp = resolvedIps[0]!;
 
   const soap = `<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">
@@ -145,10 +266,11 @@ export async function getCapabilities(
   <s:Body><GetCapabilities xmlns="http://www.onvif.org/ver10/device/wsdl"><Category>All</Category></GetCapabilities></s:Body>
 </s:Envelope>`;
 
-  const res = await fetch(deviceServiceUrl, {
+  const res = await fetch(safeDeviceUrl.toString(), {
     method: "POST",
     headers: { "Content-Type": "application/soap+xml; charset=utf-8" },
     body: soap,
+    redirect: "error",
     signal: AbortSignal.timeout(5000),
   });
 
@@ -156,42 +278,53 @@ export async function getCapabilities(
     throw new Error(`GetCapabilities failed with HTTP ${res.status}`);
   }
 
-  const xml = await res.text();
+  const xml = await readResponseTextBounded(res);
+  const doc = parseSafeSoapXml(xml);
+  const capsNode = findFirstTag(doc, "capabilities") ?? doc;
 
-  const extractXAddr = (serviceTag: string) => {
-    const rx = new RegExp(`<[^:]*:${serviceTag}>[\\s\\S]*?<[^:]*:XAddr>([^<]+)<\\/[^:]*:XAddr>`, "i");
-    const m = xml.match(rx);
-    return m ? sanitizeXAddr(m[1].trim(), actualIp) : undefined;
+  const extractServiceXAddr = (serviceName: string): string | undefined => {
+    const svcNode = findFirstTag(capsNode, serviceName.toLowerCase());
+    if (!svcNode || typeof svcNode !== "object") return undefined;
+    return textOf(findFirstTag(svcNode, "xaddr"));
   };
 
+  const [media, imaging, ptz, events] = await Promise.all([
+    resolvePinnedServiceXAddr(extractServiceXAddr("Media"), pinnedIp),
+    resolvePinnedServiceXAddr(extractServiceXAddr("Imaging"), pinnedIp),
+    resolvePinnedServiceXAddr(extractServiceXAddr("PTZ"), pinnedIp),
+    resolvePinnedServiceXAddr(extractServiceXAddr("Events"), pinnedIp),
+  ]);
+
   return {
-    device: deviceServiceUrl,
-    media: extractXAddr("Media"),
-    imaging: extractXAddr("Imaging"),
-    ptz: extractXAddr("PTZ"),
-    events: extractXAddr("Events"),
+    device: safeDeviceUrl.toString(),
+    media,
+    imaging,
+    ptz,
+    events,
   };
 }
 
-/**
- * Queries configured media profiles from the camera.
- */
 export async function getProfiles(
   mediaUrl: string,
   username?: string,
   password?: string,
   offsetMs = 0
 ): Promise<OnvifProfile[]> {
+  const { url: safeMediaUrl } = await assertSafeOutboundUrl(mediaUrl, {
+    allowedProtocols: ["http:", "https:"],
+  });
+
   const soap = `<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">
   ${buildWsSecurityHeader(username, password, offsetMs)}
   <s:Body><GetProfiles xmlns="http://www.onvif.org/ver10/media/wsdl"/></s:Body>
 </s:Envelope>`;
 
-  const res = await fetch(mediaUrl, {
+  const res = await fetch(safeMediaUrl.toString(), {
     method: "POST",
     headers: { "Content-Type": "application/soap+xml; charset=utf-8" },
     body: soap,
+    redirect: "error",
     signal: AbortSignal.timeout(5000),
   });
 
@@ -199,42 +332,36 @@ export async function getProfiles(
     throw new Error(`GetProfiles failed with HTTP ${res.status}`);
   }
 
-  const xml = await res.text();
+  const xml = await readResponseTextBounded(res);
+  const doc = parseSafeSoapXml(xml);
+  const respNode = findFirstTag(doc, "getprofilesresponse") ?? doc;
+  const rawProfiles = asArray(findFirstTag(respNode, "profiles"));
+
   const profiles: OnvifProfile[] = [];
-
-  // Match Profiles block
-  const profileBlocks = xml.split(/<[^:]*:Profiles\b/i).slice(1);
-  for (const block of profileBlocks) {
-    const tokenMatch = block.match(/^[^>]*token="([^"]+)"/);
-    if (!tokenMatch) continue;
-    const token = tokenMatch[1];
-
-    const nameMatch = block.match(/<[^:]*:Name>([^<]+)<\/[^:]*:Name>/);
-    const name = nameMatch ? nameMatch[1].trim() : token;
-
-    const vsTokenMatch = block.match(/<[^:]*:SourceToken>([^<]+)<\/[^:]*:SourceToken>/);
-    const videoSourceToken = vsTokenMatch ? vsTokenMatch[1].trim() : undefined;
-
-    const widthMatch = block.match(/<[^:]*:Width>(\d+)<\/[^:]*:Width>/);
-    const heightMatch = block.match(/<[^:]*:Height>(\d+)<\/[^:]*:Height>/);
-    const width = widthMatch ? parseInt(widthMatch[1], 10) : undefined;
-    const height = heightMatch ? parseInt(heightMatch[1], 10) : undefined;
+  for (const p of rawProfiles) {
+    if (!p || typeof p !== "object") continue;
+    const token = textOf(p["@_token"]);
+    if (!token) continue;
+    const name = textOf(findFirstTag(p, "name")) || token;
+    const vsCfg = findFirstTag(p, "videosourceconfiguration");
+    const videoSourceToken = textOf(findFirstTag(vsCfg, "sourcetoken"));
+    const veCfg = findFirstTag(p, "videoencoderconfiguration");
+    const resNode = findFirstTag(veCfg, "resolution");
+    const widthRaw = Number(textOf(findFirstTag(resNode, "width")));
+    const heightRaw = Number(textOf(findFirstTag(resNode, "height")));
 
     profiles.push({
       token,
       name,
       videoSourceToken,
-      width,
-      height,
+      width: Number.isInteger(widthRaw) && widthRaw > 0 ? widthRaw : undefined,
+      height: Number.isInteger(heightRaw) && heightRaw > 0 ? heightRaw : undefined,
     });
   }
 
   return profiles;
 }
 
-/**
- * Resolves the live RTSP stream URI for a media profile token.
- */
 export async function getStreamUri(
   mediaUrl: string,
   profileToken: string,
@@ -242,6 +369,11 @@ export async function getStreamUri(
   password?: string,
   offsetMs = 0
 ): Promise<string | null> {
+  const { url: safeMediaUrl, resolvedIps } = await assertSafeOutboundUrl(mediaUrl, {
+    allowedProtocols: ["http:", "https:"],
+  });
+  const pinnedIp = resolvedIps[0]!;
+
   const soap = `<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">
   ${buildWsSecurityHeader(username, password, offsetMs)}
@@ -258,10 +390,11 @@ export async function getStreamUri(
   </s:Body>
 </s:Envelope>`;
 
-  const res = await fetch(mediaUrl, {
+  const res = await fetch(safeMediaUrl.toString(), {
     method: "POST",
     headers: { "Content-Type": "application/soap+xml; charset=utf-8" },
     body: soap,
+    redirect: "error",
     signal: AbortSignal.timeout(5000),
   });
 
@@ -269,13 +402,31 @@ export async function getStreamUri(
     return null;
   }
 
-  const xml = await res.text();
-  const uriMatch = xml.match(/<[^:]*:Uri>([^<]+)<\/[^:]*:Uri>/);
-  if (!uriMatch) return null;
+  const xml = await readResponseTextBounded(res);
+  const doc = parseSafeSoapXml(xml);
+  const mediaUriNode = findFirstTag(doc, "mediauri") ?? doc;
+  const rawUri = textOf(findFirstTag(mediaUriNode, "uri"));
+  if (!rawUri) return null;
 
-  let streamUri = uriMatch[1].trim().replace(/&amp;/g, "&");
+  let streamUri = rawUri.replace(/&amp;/g, "&");
+  try {
+    const parsedStream = new URL(streamUri);
+    if (
+      parsedStream.hostname === "localhost" ||
+      parsedStream.hostname === "127.0.0.1" ||
+      parsedStream.hostname === "0.0.0.0"
+    ) {
+      parsedStream.hostname = pinnedIp;
+      streamUri = parsedStream.toString();
+    }
+    await assertSafeOutboundUrl(streamUri, {
+      allowedProtocols: ["rtsp:", "rtsps:"],
+      pinHostIp: pinnedIp,
+    });
+  } catch {
+    return null;
+  }
 
-  // B-M23: If credentials provided and URL doesn't have userinfo prefix, inject them (supports rtsp:// and rtsps://)
   if (username) {
     try {
       const parsed = new URL(streamUri);
@@ -287,19 +438,13 @@ export async function getStreamUri(
         streamUri = parsed.toString();
       }
     } catch {
-      if (!streamUri.match(/^rtsp[s]?:\/\/[^@]+@/)) {
-        const safePass = password ? encodeURIComponent(password) : "";
-        streamUri = streamUri.replace(/^(rtsp[s]?:\/\/)/i, `$1${encodeURIComponent(username)}:${safePass}@`);
-      }
+      return null;
     }
   }
 
   return streamUri;
 }
 
-/**
- * Queries current ISP Imaging settings (Day/Night IrCutFilter, Brightness, Contrast, WDR).
- */
 export async function getImagingSettings(
   imagingUrl: string,
   videoSourceToken: string,
@@ -307,6 +452,10 @@ export async function getImagingSettings(
   password?: string,
   offsetMs = 0
 ): Promise<OnvifImagingSettings> {
+  const { url: safeImagingUrl } = await assertSafeOutboundUrl(imagingUrl, {
+    allowedProtocols: ["http:", "https:"],
+  });
+
   const soap = `<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">
   ${buildWsSecurityHeader(username, password, offsetMs)}
@@ -317,10 +466,11 @@ export async function getImagingSettings(
   </s:Body>
 </s:Envelope>`;
 
-  const res = await fetch(imagingUrl, {
+  const res = await fetch(safeImagingUrl.toString(), {
     method: "POST",
     headers: { "Content-Type": "application/soap+xml; charset=utf-8" },
     body: soap,
+    redirect: "error",
     signal: AbortSignal.timeout(5000),
   });
 
@@ -328,32 +478,35 @@ export async function getImagingSettings(
     throw new Error(`GetImagingSettings failed with HTTP ${res.status}`);
   }
 
-  const xml = await res.text();
+  const xml = await readResponseTextBounded(res);
+  const doc = parseSafeSoapXml(xml);
+  const imgNode = findFirstTag(doc, "imagingsettings") ?? doc;
 
-  const parseNum = (tag: string) => {
-    const m = xml.match(new RegExp(`<[^:]*:${tag}>([\\d.-]+)<\\/[^:]*:${tag}>`, "i"));
-    return m ? parseFloat(m[1]) : undefined;
+  const parseNum = (tag: string): number | undefined => {
+    const raw = textOf(findFirstTag(imgNode, tag.toLowerCase()));
+    if (raw === undefined) return undefined;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : undefined;
   };
 
-  const irMatch = xml.match(/<[^:]*:IrCutFilter>([^<]+)<\/[^:]*:IrCutFilter>/i);
-  const irCutFilter = irMatch ? (irMatch[1].trim().toUpperCase() as "AUTO" | "ON" | "OFF") : undefined;
+  const irRaw = textOf(findFirstTag(imgNode, "ircutfilter"))?.toUpperCase();
+  const irCutFilter =
+    irRaw && ALLOWED_IR_CUT_MODES.has(irRaw) ? (irRaw as "AUTO" | "ON" | "OFF") : undefined;
 
-  const wdrMatch = xml.match(/<[^:]*:WideDynamicRange>[\s\S]*?<[^:]*:Mode>([^<]+)<\/[^:]*:Mode>/i);
-  const wdr = wdrMatch ? wdrMatch[1].trim().toUpperCase() === "ON" : undefined;
+  const wdrNode = findFirstTag(imgNode, "widedynamicrange");
+  const wdrMode = textOf(findFirstTag(wdrNode, "mode"))?.toUpperCase();
+  const wdr = wdrMode ? wdrMode === "ON" : undefined;
 
   return {
-    brightness: parseNum("Brightness"),
-    colorSaturation: parseNum("ColorSaturation"),
-    contrast: parseNum("Contrast"),
-    sharpness: parseNum("Sharpness"),
+    brightness: parseNum("brightness"),
+    colorSaturation: parseNum("colorsaturation"),
+    contrast: parseNum("contrast"),
+    sharpness: parseNum("sharpness"),
     irCutFilter,
     wdr,
   };
 }
 
-/**
- * Updates ISP Imaging settings (Day/Night switch, Brightness, etc.).
- */
 export async function setImagingSettings(
   imagingUrl: string,
   videoSourceToken: string,
@@ -362,21 +515,33 @@ export async function setImagingSettings(
   password?: string,
   offsetMs = 0
 ): Promise<boolean> {
+  const { url: safeImagingUrl } = await assertSafeOutboundUrl(imagingUrl, {
+    allowedProtocols: ["http:", "https:"],
+  });
+
+  const clampFinite = (val: number | undefined): number | undefined => {
+    if (val === undefined) return undefined;
+    if (!Number.isFinite(val)) throw new Error("Invalid numeric imaging value");
+    return Math.max(0, Math.min(100, val));
+  };
+
   let settingsXml = "";
-  if (settings.brightness !== undefined) {
-    settingsXml += `<tt:Brightness>${settings.brightness}</tt:Brightness>`;
-  }
-  if (settings.colorSaturation !== undefined) {
-    settingsXml += `<tt:ColorSaturation>${settings.colorSaturation}</tt:ColorSaturation>`;
-  }
-  if (settings.contrast !== undefined) {
-    settingsXml += `<tt:Contrast>${settings.contrast}</tt:Contrast>`;
-  }
-  if (settings.sharpness !== undefined) {
-    settingsXml += `<tt:Sharpness>${settings.sharpness}</tt:Sharpness>`;
-  }
-  if (settings.irCutFilter) {
-    settingsXml += `<tt:IrCutFilter>${settings.irCutFilter}</tt:IrCutFilter>`;
+  const b = clampFinite(settings.brightness);
+  const s = clampFinite(settings.colorSaturation);
+  const c = clampFinite(settings.contrast);
+  const sh = clampFinite(settings.sharpness);
+
+  if (b !== undefined) settingsXml += `<tt:Brightness>${b}</tt:Brightness>`;
+  if (s !== undefined) settingsXml += `<tt:ColorSaturation>${s}</tt:ColorSaturation>`;
+  if (c !== undefined) settingsXml += `<tt:Contrast>${c}</tt:Contrast>`;
+  if (sh !== undefined) settingsXml += `<tt:Sharpness>${sh}</tt:Sharpness>`;
+
+  if (settings.irCutFilter !== undefined) {
+    const mode = String(settings.irCutFilter).toUpperCase();
+    if (!ALLOWED_IR_CUT_MODES.has(mode)) {
+      throw new Error(`Invalid irCutFilter mode: ${mode}`);
+    }
+    settingsXml += `<tt:IrCutFilter>${mode}</tt:IrCutFilter>`;
   }
   if (settings.wdr !== undefined) {
     settingsXml += `<tt:WideDynamicRange><tt:Mode>${settings.wdr ? "ON" : "OFF"}</tt:Mode></tt:WideDynamicRange>`;
@@ -394,19 +559,17 @@ export async function setImagingSettings(
   </s:Body>
 </s:Envelope>`;
 
-  const res = await fetch(imagingUrl, {
+  const res = await fetch(safeImagingUrl.toString(), {
     method: "POST",
     headers: { "Content-Type": "application/soap+xml; charset=utf-8" },
     body: soap,
+    redirect: "error",
     signal: AbortSignal.timeout(5000),
   });
 
   return res.ok;
 }
 
-/**
- * Continuous PTZ movement (Pan, Tilt, Zoom vectors from -1.0 to +1.0).
- */
 export async function continuousMove(
   ptzUrl: string,
   profileToken: string,
@@ -415,12 +578,22 @@ export async function continuousMove(
   password?: string,
   offsetMs = 0
 ): Promise<boolean> {
-  const panTiltXml = (velocity.x !== undefined || velocity.y !== undefined)
-    ? `<tt:PanTilt x="${velocity.x ?? 0}" y="${velocity.y ?? 0}"/>`
-    : "";
-  const zoomXml = (velocity.zoom !== undefined)
-    ? `<tt:Zoom x="${velocity.zoom}"/>`
-    : "";
+  const { url: safePtzUrl } = await assertSafeOutboundUrl(ptzUrl, {
+    allowedProtocols: ["http:", "https:"],
+  });
+
+  const safeVec = (val: number | undefined): number => {
+    if (val === undefined) return 0;
+    if (!Number.isFinite(val)) throw new Error("Invalid PTZ velocity parameter");
+    return Math.max(-1, Math.min(1, val));
+  };
+
+  const panTiltXml =
+    velocity.x !== undefined || velocity.y !== undefined
+      ? `<tt:PanTilt x="${safeVec(velocity.x)}" y="${safeVec(velocity.y)}"/>`
+      : "";
+  const zoomXml =
+    velocity.zoom !== undefined ? `<tt:Zoom x="${safeVec(velocity.zoom)}"/>` : "";
 
   const soap = `<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:tt="http://www.onvif.org/ver10/schema">
@@ -436,19 +609,17 @@ export async function continuousMove(
   </s:Body>
 </s:Envelope>`;
 
-  const res = await fetch(ptzUrl, {
+  const res = await fetch(safePtzUrl.toString(), {
     method: "POST",
     headers: { "Content-Type": "application/soap+xml; charset=utf-8" },
     body: soap,
+    redirect: "error",
     signal: AbortSignal.timeout(3000),
   });
 
   return res.ok;
 }
 
-/**
- * Stops active PTZ movement.
- */
 export async function stopMove(
   ptzUrl: string,
   profileToken: string,
@@ -456,6 +627,10 @@ export async function stopMove(
   password?: string,
   offsetMs = 0
 ): Promise<boolean> {
+  const { url: safePtzUrl } = await assertSafeOutboundUrl(ptzUrl, {
+    allowedProtocols: ["http:", "https:"],
+  });
+
   const soap = `<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">
   ${buildWsSecurityHeader(username, password, offsetMs)}
@@ -468,25 +643,27 @@ export async function stopMove(
   </s:Body>
 </s:Envelope>`;
 
-  const res = await fetch(ptzUrl, {
+  const res = await fetch(safePtzUrl.toString(), {
     method: "POST",
     headers: { "Content-Type": "application/soap+xml; charset=utf-8" },
     body: soap,
+    redirect: "error",
     signal: AbortSignal.timeout(3000),
   });
 
   return res.ok;
 }
 
-/**
- * Reboots the camera hardware.
- */
 export async function rebootCamera(
   deviceServiceUrl: string,
   username?: string,
   password?: string,
   offsetMs = 0
 ): Promise<boolean> {
+  const { url: safeDeviceUrl } = await assertSafeOutboundUrl(deviceServiceUrl, {
+    allowedProtocols: ["http:", "https:"],
+  });
+
   const soap = `<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">
   ${buildWsSecurityHeader(username, password, offsetMs)}
@@ -495,13 +672,13 @@ export async function rebootCamera(
   </s:Body>
 </s:Envelope>`;
 
-  const res = await fetch(deviceServiceUrl, {
+  const res = await fetch(safeDeviceUrl.toString(), {
     method: "POST",
     headers: { "Content-Type": "application/soap+xml; charset=utf-8" },
     body: soap,
+    redirect: "error",
     signal: AbortSignal.timeout(5000),
   });
 
   return res.ok;
 }
-

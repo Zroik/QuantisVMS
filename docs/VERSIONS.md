@@ -12,8 +12,10 @@ All versions verified against official registries (npm, PyPI, GitHub releases, D
 | `reka-ui` | `2.11.0` | `npm view reka-ui version` | Headless primitive UI |
 | `lucide-vue-next` | `1.0.0` | `npm view lucide-vue-next version` | Icon set |
 | `hls.js` | `1.6.2` | `npm view hls.js version` | Fallback video streaming |
+| `@fontsource-variable/urbanist` | `5.3.0` | `npm view @fontsource-variable/urbanist version` | Self-hosted variable UI font (`D-007`) |
+| `@fontsource-variable/geist-mono` | `5.3.0` | `npm view @fontsource-variable/geist-mono version` | Self-hosted variable tabular-nums font (`D-007`) |
 
-## Backend Stack
+## Backend & Tooling Stack
 | Package | Verified Version | Verification Command | Notes |
 |---|---|---|---|
 | `node` | `24.15.0` | `node -v` | Host runtime |
@@ -27,6 +29,12 @@ All versions verified against official registries (npm, PyPI, GitHub releases, D
 | `pino` | `10.4.0` | `npm view pino version` | Structured JSON logging |
 | `argon2` | `0.45.1` | `npm view argon2 version` | Password hashing |
 | `jsonwebtoken` | `9.0.3` | `npm view jsonwebtoken version` | JWT authentication |
+| `fast-xml-parser` | `5.12.1` | `npm view fast-xml-parser version` | Bounded entity-disabled ONVIF SOAP/WS-Discovery XML parser |
+| `eslint` | `10.15.0` | `npm view eslint version` | Workspace static analysis |
+| `typescript-eslint` | `8.73.0` | `npm view typescript-eslint version` | TypeScript ESLint rules |
+| `eslint-plugin-vue` | `10.12.1` | `npm view eslint-plugin-vue version` | Vue 3 SFC static analysis |
+| `vue-eslint-parser` | `10.4.2` | `npm view vue-eslint-parser version` | Vue template AST parser |
+| `globals` | `17.14.0` | `npm view globals version` | ESLint environment globals |
 
 ## AI Vision Worker Stack
 | Package | Verified Version | Verification Command | Notes |
@@ -48,5 +56,6 @@ All versions verified against official registries (npm, PyPI, GitHub releases, D
 | `MySQL` | `8.4.8` | Docker Hub / official release | MySQL 8.4 LTS InnoDB |
 | `Redis` | `7.4-alpine` | Docker Hub / official release | Cache, pubsub & queues |
 | `FFmpeg` (Host) | `8.1.1` (Gyan full build) | `ffmpeg -version` | NVENC (AV1, HEVC, H.264), cuvid, libvmaf |
-| `FFmpeg CUDA` (Container) | `ghcr.io/feldjaeger/ffmpeg-vmaf-cuda:latest` | GHCR tags query | FFmpeg with libvmaf_cuda + NVENC |
+| `FFmpeg CUDA` (Container) | `vms-ffmpeg-cuda:8.1` (`nvidia/cuda:12.6.3-devel-ubuntu24.04` + FFmpeg `n8.1` + `libvmaf` `v3.0.0`) | `services/media-engine/Dockerfile.ffmpeg` | Local reproducible CUDA/NVENC + `libvmaf_cuda` build |
+| `Nginx` (Web Dashboard) | `nginxinc/nginx-unprivileged:1.27-alpine` | Docker Hub manifest | Non-root UID `101:101` reverse proxy on `:8080` |
 

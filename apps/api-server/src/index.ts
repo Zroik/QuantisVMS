@@ -5,13 +5,14 @@ import dotenv from "dotenv";
 import { createApp } from "./app.js";
 import { setupSocketGateway } from "./sockets/gateway.js";
 import { migrateUp } from "./db/migrator.js";
+import { applyServiceTableGrants } from "./db/privileges.js";
 import { getDbPool, closeDbPool } from "./db/connection.js";
 import { closeRedisClients } from "./redis/client.js";
 import { assertSecureConfig } from "./config/validate.js";
 
-dotenv.config({ path: path.resolve(process.cwd(), ".env") });
-dotenv.config({ path: path.resolve(process.cwd(), "../.env") });
-dotenv.config({ path: path.resolve(process.cwd(), "../../.env") });
+dotenv.config({ path: path.resolve(process.cwd(), ".env"), quiet: true });
+dotenv.config({ path: path.resolve(process.cwd(), "../.env"), quiet: true });
+dotenv.config({ path: path.resolve(process.cwd(), "../../.env"), quiet: true });
 
 export const API_SERVER_VERSION = "1.0.0";
 
@@ -33,7 +34,6 @@ export async function startServer(port: number = Number(process.env.PORT) || 300
   const pool = getDbPool();
   const migrationsDir = path.resolve(import.meta.dirname, "db/migrations");
 
-  // Wait for MySQL to become ready (up to 30s)
   let dbConnected = false;
   for (let attempt = 1; attempt <= 15; attempt++) {
     try {
@@ -59,18 +59,22 @@ export async function startServer(port: number = Number(process.env.PORT) || 300
       if (applied.length > 0) {
         console.log(`[API Server] Applied migrations: ${applied.join(", ")}`);
       }
+      await applyServiceTableGrants(pool).catch(() => {});
 
-      // Seed default admin user if none exists
       const [userRows] = await pool.query<any[]>("SELECT id FROM users LIMIT 1");
       if (userRows.length === 0) {
-        const defaultUser = process.env.INITIAL_ADMIN_USER || process.env.ADMIN_DEFAULT_USER || "admin";
-        let defaultPass = process.env.INITIAL_ADMIN_PASSWORD || process.env.ADMIN_DEFAULT_PASSWORD;
+        const defaultUser =
+          process.env.INITIAL_ADMIN_USER || process.env.ADMIN_DEFAULT_USER || "admin";
+        let defaultPass =
+          process.env.INITIAL_ADMIN_PASSWORD || process.env.ADMIN_DEFAULT_PASSWORD;
         if (!defaultPass) {
           const cryptoMod = await import("node:crypto");
           defaultPass = cryptoMod.randomBytes(12).toString("base64url");
           if (process.env.NODE_ENV === "production") {
-            // Never write a credential to the container log; persist it 0600.
-            const secretFile = path.join(process.env.DATA_DIR || "/data", ".initial_admin_password");
+            const secretFile = path.join(
+              process.env.DATA_DIR || "/data",
+              ".initial_admin_password"
+            );
             try {
               await fs.mkdir(path.dirname(secretFile), { recursive: true });
               await fs.writeFile(secretFile, `${defaultPass}\n`, { mode: 0o600 });
@@ -78,14 +82,11 @@ export async function startServer(port: number = Number(process.env.PORT) || 300
                 `[API Server] Generated initial admin password for '${defaultUser}' and wrote it to ${secretFile} (mode 0600). Delete it after the first login.`
               );
             } catch (err: any) {
-              if (process.env.NODE_ENV === "production") {
-                throw new Error(`Cannot persist initial admin password: ${err.message}`);
-              }
-              console.warn(`[API Server] Could not persist initial admin password: ${err.message}`);
+              throw new Error(`Cannot persist initial admin password: ${err.message}`);
             }
           } else {
             console.warn(
-              `[API Server] SECURITY NOTICE: INITIAL_ADMIN_PASSWORD not set; generated random initial admin password for '${defaultUser}': ${defaultPass}`
+              `[API Server] SECURITY NOTICE: INITIAL_ADMIN_PASSWORD not set; generated random initial admin password for '${defaultUser}'.`
             );
           }
         }
@@ -98,7 +99,7 @@ export async function startServer(port: number = Number(process.env.PORT) || 300
         console.log(`[API Server] Seeded initial admin user: ${defaultUser}`);
       }
 
-      // Sync all cameras to Redis & MediaMTX (encrypted RTSP envelope only)
+      // Sync active root cameras ONLY (excluding split child slices and archived cameras)
       try {
         const { deriveCredentialKey, decryptRtspUrl, encodeEncryptedRtspForRedis } = await import(
           "./crypto/credentials.js"
@@ -107,16 +108,27 @@ export async function startServer(port: number = Number(process.env.PORT) || 300
         const { syncCameraToMediaMTX } = await import("./mediamtx/client.js");
         const redis = getRedisClient();
         const key = deriveCredentialKey();
-        const [cams] = await pool.query<any[]>("SELECT id, rtsp_url_enc FROM cameras WHERE enabled = 1");
+        const [cams] = await pool.query<any[]>(
+          `SELECT id, rtsp_url_enc
+           FROM cameras
+           WHERE enabled = 1
+             AND parent_camera_id IS NULL
+             AND archived_at IS NULL`
+        );
 
         for (const c of cams) {
           if (c.rtsp_url_enc) {
             try {
               const encBuf = Buffer.from(c.rtsp_url_enc);
-              // Validate ciphertext integrity before caching encrypted envelope in Redis
               decryptRtspUrl(encBuf, key);
               await redis.set(`cam:${c.id}:rtsp_url`, encodeEncryptedRtspForRedis(encBuf));
-              const synced = await syncCameraToMediaMTX(c.id);
+              let synced = false;
+              for (let attempt = 1; attempt <= 5 && !synced; attempt++) {
+                synced = await syncCameraToMediaMTX(c.id);
+                if (!synced && attempt < 5) {
+                  await new Promise((r) => setTimeout(r, 500 * Math.pow(2, attempt - 1)));
+                }
+              }
               if (synced) {
                 console.log(`[API Server] Synced camera ${c.id} to Redis & MediaMTX`);
               } else {
@@ -143,14 +155,11 @@ export async function startServer(port: number = Number(process.env.PORT) || 300
   const io = setupSocketGateway(server);
   app.set("io", io);
 
-  // Graceful shutdown: stop accepting connections, then drain sockets/Redis/DB.
   let shuttingDown = false;
   const shutdown = async (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[API Server] ${signal} received; shutting down gracefully...`);
-    // Close Socket.IO (and its WebSocket connections) BEFORE awaiting
-    // server.close(), otherwise the HTTP close callback never fires.
     try {
       io.close();
     } catch {}
@@ -173,15 +182,16 @@ export async function startServer(port: number = Number(process.env.PORT) || 300
   process.once("SIGINT", () => void shutdown("SIGINT"));
   process.once("SIGTERM", () => void shutdown("SIGTERM"));
 
+  const bindHost = process.env.HOST || (process.env.NODE_ENV === "test" ? "127.0.0.1" : "0.0.0.0");
+
   return new Promise<{ server: http.Server; io: any; port: number }>((resolve) => {
-    server.listen(port, () => {
-      console.log(`[API Server] Listening on port ${port} (v${API_SERVER_VERSION})`);
+    server.listen(port, bindHost, () => {
+      console.log(`[API Server] Listening on ${bindHost}:${port} (v${API_SERVER_VERSION})`);
       resolve({ server, io, port });
     });
   });
 }
 
-// Auto-start if executed directly
 if (
   process.argv[1] &&
   (process.argv[1].endsWith("index.ts") || process.argv[1].endsWith("index.js"))

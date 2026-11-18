@@ -1,6 +1,7 @@
 import { Server as SocketIOServer, Socket } from "socket.io";
 import type { Server as HttpServer } from "node:http";
-import { verifyAccessToken, type UserPayload } from "../auth/service.js";
+import { verifyAccessTokenWithClaims, type UserPayload } from "../auth/service.js";
+import { getUserSessionGen } from "../auth/media-ticket.js";
 import { getRedisClient, getRedisSubClient } from "../redis/client.js";
 import { resolveActiveClassIds } from "../yolo/classes.js";
 import { getDbPool } from "../db/connection.js";
@@ -8,18 +9,34 @@ import { getDbPool } from "../db/connection.js";
 export interface AuthenticatedSocket extends Socket {
   data: {
     user: UserPayload;
+    tokenExp?: number;
+    sessionGen?: number;
   };
+}
+
+let activeSocketServer: SocketIOServer | null = null;
+
+export function disconnectUserSockets(userId: number): void {
+  if (!activeSocketServer) return;
+  activeSocketServer.in(`user:${userId}`).disconnectSockets(true);
+}
+
+export function getActiveSocketServer(): SocketIOServer | null {
+  return activeSocketServer;
 }
 
 export function setupSocketGateway(httpServer: HttpServer): SocketIOServer {
   const io = new SocketIOServer(httpServer, {
     cors: {
-      origin: process.env.WEB_ORIGIN || "http://localhost:8080",
+      origin: (process.env.WEB_ORIGIN || "http://localhost:8080")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean),
       credentials: true,
     },
   });
+  activeSocketServer = io;
 
-  // Gate G3.5: Handshake Authentication Middleware
   io.use(async (socket, next) => {
     try {
       const authHeader =
@@ -32,22 +49,37 @@ export function setupSocketGateway(httpServer: HttpServer): SocketIOServer {
         return next(new Error("Authentication error: missing token"));
       }
 
-      const user = await verifyAccessToken(authHeader);
-      socket.data.user = user;
+      const claims = await verifyAccessTokenWithClaims(authHeader);
+      const gen = await getUserSessionGen(claims.userId);
+      socket.data.user = {
+        userId: claims.userId,
+        username: claims.username,
+        role: claims.role,
+      };
+      socket.data.tokenExp = claims.exp;
+      socket.data.sessionGen = gen;
       next();
-    } catch (err: any) {
+    } catch {
       next(new Error("Authentication error: invalid or expired token"));
     }
   });
 
   io.on("connection", (socket: AuthenticatedSocket) => {
-    // Gate G7.1 Item 2: Per-socket rate limiter (max 30 msgs / sec)
+    const uid = socket.data.user?.userId;
+    if (uid) {
+      socket.join(`user:${uid}`);
+    }
+
     const messageTimestamps: number[] = [];
     const MAX_MESSAGES_PER_SEC = 30;
 
-    socket.use(([event, ...args], next) => {
+    socket.use((_packet, next) => {
       const now = Date.now();
-      while (messageTimestamps.length > 0 && messageTimestamps[0] < now - 1000) {
+      if (socket.data.tokenExp && now / 1000 >= socket.data.tokenExp) {
+        socket.disconnect(true);
+        return next(new Error("Authentication error: token expired"));
+      }
+      while (messageTimestamps.length > 0 && messageTimestamps[0]! < now - 1000) {
         messageTimestamps.shift();
       }
       if (messageTimestamps.length >= MAX_MESSAGES_PER_SEC) {
@@ -57,15 +89,14 @@ export function setupSocketGateway(httpServer: HttpServer): SocketIOServer {
       next();
     });
 
-    // Room management per camera ([PH6-01 / P-09] authorized join with role & DB verification)
     socket.on("join:camera", async (data: any, ack?: (res: any) => void) => {
       const role = socket.data.user?.role;
-      if (!role || !["admin", "operator", "viewer"].includes(role)) {
+      if (!role || (role !== "admin" && role !== "viewer")) {
         ack?.({ ok: false, error: "Forbidden: valid role required to join camera room" });
         return;
       }
 
-      const cameraId = Number(data?.cameraId || data);
+      const cameraId = Number(data?.cameraId ?? data);
       if (!cameraId || !Number.isInteger(cameraId) || cameraId <= 0) {
         ack?.({ ok: false, error: "Invalid camera ID" });
         return;
@@ -94,36 +125,57 @@ export function setupSocketGateway(httpServer: HttpServer): SocketIOServer {
     });
 
     socket.on("leave:camera", (data: any, ack?: (res: any) => void) => {
-      const cameraId = Number(data?.cameraId || data);
+      const cameraId = Number(data?.cameraId ?? data);
       if (cameraId && Number.isInteger(cameraId) && cameraId > 0) {
         socket.leave(`camera:${cameraId}`);
         ack?.({ ok: true });
       }
     });
 
-    // Operational events (alerts, probe steps, recording status) are scoped to
-    // the `system` room instead of broadcast to every connected client.
     socket.on("join:system", (_data: any, ack?: (res: any) => void) => {
       socket.join("system");
       ack?.({ ok: true, room: "system" });
     });
 
-    // Client toggle class with ack (Spec §6.3, Gate G3.4)
     socket.on("ai:toggle_class", async (data: any, ack?: (res: any) => void) => {
       try {
         if (socket.data.user?.role !== "admin") {
-          ack?.({ ok: false, error: "Forbidden: admin role required to toggle camera detection classes" });
+          ack?.({
+            ok: false,
+            error: "Forbidden: admin role required to toggle camera detection classes",
+          });
           return;
         }
 
-        const { preset_groups, custom_class_ids = [], confidence_threshold, active_classes, active_class_ids } = data || {};
+        const {
+          preset_groups,
+          custom_class_ids = [],
+          confidence_threshold,
+          active_classes,
+          active_class_ids,
+        } = data || {};
         const id = Number(data?.cameraId || data?.camera_id);
-        if (!id) {
+        if (!id || !Number.isInteger(id) || id <= 0) {
           ack?.({ ok: false, error: "Invalid cameraId" });
           return;
         }
 
-        const explicitClasses = Array.isArray(active_classes) ? active_classes : Array.isArray(active_class_ids) ? active_class_ids : null;
+        if (
+          confidence_threshold !== undefined &&
+          (typeof confidence_threshold !== "number" ||
+            !Number.isFinite(confidence_threshold) ||
+            confidence_threshold < 0.05 ||
+            confidence_threshold > 0.95)
+        ) {
+          ack?.({ ok: false, error: "confidence_threshold must be between 0.05 and 0.95" });
+          return;
+        }
+
+        const explicitClasses = Array.isArray(active_classes)
+          ? active_classes
+          : Array.isArray(active_class_ids)
+            ? active_class_ids
+            : null;
         if (explicitClasses) {
           for (const cid of explicitClasses) {
             if (!Number.isInteger(cid) || cid < 0 || cid > 79) {
@@ -185,57 +237,54 @@ export function setupSocketGateway(httpServer: HttpServer): SocketIOServer {
           rev,
         });
 
-        ack?.({ ok: true, resolved_active_ids: resolvedActiveIds, active_classes: resolvedActiveIds, rev });
+        ack?.({
+          ok: true,
+          resolved_active_ids: resolvedActiveIds,
+          active_classes: resolvedActiveIds,
+          rev,
+        });
       } catch (err: any) {
         ack?.({ ok: false, error: err.message });
       }
     });
   });
 
-  // Subscribe to Redis channels for ai:detections, transcode:probe_step, and system:alert
   const redisSub = getRedisSubClient();
-  redisSub.subscribe("ai:detections", "transcode:probe_step", "system:alert", "recording:status", (err) => {
-    if (err) {
-      console.error("[SocketGateway] Failed to subscribe to Redis channels:", err);
+  redisSub.subscribe(
+    "ai:detections",
+    "transcode:probe_step",
+    "vmaf:progress",
+    "system:alert",
+    "recording:status",
+    "hw:stats",
+    (err) => {
+      if (err) {
+        console.error("[SocketGateway] Failed to subscribe to Redis channels:", err);
+      }
     }
-  });
+  );
 
   redisSub.on("message", (channel, message) => {
-    if (channel === "ai:detections") {
-      try {
-        const payload = JSON.parse(message);
+    try {
+      const payload = JSON.parse(message);
+      if (channel === "ai:detections") {
         const cameraId = payload.camera_id;
         if (cameraId) {
-          // Broadcast ONLY to clients in room camera:{id}
           io.to(`camera:${cameraId}`).emit("ai:detections", payload);
         }
-      } catch {
-        // Ignore unparseable message
+      } else if (
+        channel === "transcode:probe_step" ||
+        channel === "vmaf:progress" ||
+        channel === "system:alert" ||
+        channel === "recording:status" ||
+        channel === "hw:stats"
+      ) {
+        io.to("system").emit(channel, payload);
       }
-    } else if (channel === "transcode:probe_step") {
-      try {
-        const payload = JSON.parse(message);
-        io.to("system").emit("transcode:probe_step", payload);
-      } catch {
-        // Ignore unparseable message
-      }
-    } else if (channel === "system:alert") {
-      try {
-        const payload = JSON.parse(message);
-        io.to("system").emit("system:alert", payload);
-      } catch {
-        // Ignore unparseable message
-      }
-    } else if (channel === "recording:status") {
-      try {
-        const payload = JSON.parse(message);
-        io.to("system").emit("recording:status", payload);
-      } catch {
-        // Ignore unparseable message
-      }
+    } catch {
+      // Ignore malformed pub/sub message
     }
   });
 
   return io;
 }
-

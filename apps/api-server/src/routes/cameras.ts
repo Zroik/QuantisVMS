@@ -17,6 +17,8 @@ import {
   resolveActiveClassIds,
 } from "../yolo/classes.js";
 import { authenticateToken, requireRole } from "../auth/middleware.js";
+import { issueLiveStreamTicket } from "../auth/media-ticket.js";
+import { assertSafeOutboundUrl } from "../security/outbound-guard.js";
 import { syncCameraToMediaMTX, removeCameraFromMediaMTX } from "../mediamtx/client.js";
 
 export const camerasRouter = Router();
@@ -269,6 +271,15 @@ camerasRouter.post("/", requireRole("admin"), async (req: Request, res: Response
   }
 
   const data = parseResult.data;
+  try {
+    await assertSafeOutboundUrl(data.rtsp_url, { allowedProtocols: ["rtsp:", "rtsps:"] });
+    if (data.onvif_xaddr) {
+      await assertSafeOutboundUrl(data.onvif_xaddr, { allowedProtocols: ["http:", "https:"] });
+    }
+  } catch (guardErr: any) {
+    res.status(400).json({ error: `Invalid camera endpoint: ${guardErr.message}` });
+    return;
+  }
   const key = deriveCredentialKey();
   const encryptedBuf = encryptRtspUrl(data.rtsp_url, key);
   const host = extractRtspHost(data.rtsp_url);
@@ -360,6 +371,43 @@ camerasRouter.get("/:id", async (req: Request, res: Response): Promise<void> => 
   }
 
   res.json(formatCameraResponse(rows[0]));
+});
+
+// POST /api/cameras/:id/stream-ticket (Short-lived scoped WHEP / LL-HLS stream ticket)
+camerasRouter.post("/:id/stream-ticket", async (req: Request, res: Response): Promise<void> => {
+  const id = Number(req.params.id);
+  if (!id || isNaN(id) || id <= 0) {
+    res.status(400).json({ error: "Invalid camera ID" });
+    return;
+  }
+  const user = req.user;
+  if (!user?.userId) {
+    res.status(401).json({ error: "Authentication required" });
+    return;
+  }
+
+  const pool = getDbPool();
+  const [rows] = await pool.query<any[]>(
+    "SELECT id, enabled, parent_camera_id FROM cameras WHERE id = ? LIMIT 1",
+    [id]
+  );
+  if (rows.length === 0) {
+    res.status(404).json({ error: "Camera not found" });
+    return;
+  }
+  if (!rows[0].enabled) {
+    res.status(409).json({ error: "Camera is currently disabled" });
+    return;
+  }
+
+  const rootCamId = rows[0].parent_camera_id ? Number(rows[0].parent_camera_id) : id;
+  const streamPath = `cam${rootCamId}`;
+  const { ticket, expiresInSec } = await issueLiveStreamTicket(user, id, streamPath, 120);
+  res.json({
+    ticket,
+    streamPath,
+    expiresInSec,
+  });
 });
 
 // PATCH /api/cameras/:id

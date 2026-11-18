@@ -6,7 +6,7 @@ import { getDbPool } from "../db/connection.js";
 import { resolveCameraFamilyIds } from "../db/camera-family.js";
 import { getRedisClient } from "../redis/client.js";
 import { authenticateToken, authenticateMediaToken, requireRole } from "../auth/middleware.js";
-import { signMediaTicket } from "../auth/service.js";
+import { issueRecordingTicket } from "../auth/media-ticket.js";
 import { transitionRecordingStatus } from "../db/transitions.js";
 
 export const recordingsRouter = Router();
@@ -209,18 +209,22 @@ recordingsRouter.post("/:id/ticket", async (req: Request, res: Response): Promis
 
   const pool = getDbPool();
   const [durRows] = await pool.query<any[]>(
-    "SELECT duration_sec FROM recordings WHERE id = ?",
+    "SELECT id, duration_sec, status FROM recordings WHERE id = ?",
     [id]
   );
+  if (durRows.length === 0) {
+    res.status(404).json({ error: "Recording not found" });
+    return;
+  }
+  if (durRows[0].status === "RECORDING") {
+    res.status(409).json({ error: "Recording is still in progress" });
+    return;
+  }
   const durationSec = Number(durRows[0]?.duration_sec) || 0;
-  // Ticket lifetime covers the media plus a grace window (min 5 min, capped at
-  // 6 h) so a browser can seek/re-buffer a long recording without being 401'd
-  // mid-playback after the first minute.
-  const expiresIn = Math.min(21600, Math.max(300, Math.ceil(durationSec) + 300));
-  const ticket = signMediaTicket(user.userId, id, expiresIn, user.role, user.username);
+  const { ticket, expiresInSec } = await issueRecordingTicket(user, id, durationSec);
   res.json({
     ticket,
-    expiresIn,
+    expiresIn: expiresInSec,
   });
 });
 

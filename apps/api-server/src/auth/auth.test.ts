@@ -87,35 +87,55 @@ describe("Gate G3.2: Auth Matrix (Spec §6.4 & §7, Gate G3.2)", () => {
     expect(meRes.body.user.role).toBe(testUser.role);
   });
 
-  it("matrix item 5: refresh token rotation (single-use enforced, successive rotation works, reuse rejected 401)", async () => {
+  it("matrix item 5: refresh token rotation (single-use enforced, CSRF header required, successive rotation works, reuse rejected 401)", async () => {
     const agent = request.agent(app);
     const loginRes = await agent
       .post("/api/auth/login")
       .send({ username: testUser.username, password: testUser.password });
 
     expect(loginRes.status).toBe(200);
-    const cookieA = ((loginRes.headers["set-cookie"] as unknown as string[]) || []).find((c: string) => c.startsWith("refreshToken="));
+    const cookieA = ((loginRes.headers["set-cookie"] as unknown as string[]) || []).find((c: string) =>
+      c.startsWith("refreshToken=") || c.startsWith("__Secure-refreshToken=")
+    );
     expect(cookieA).toBeDefined();
 
-    const refreshRes1 = await agent.post("/api/auth/refresh");
+    // Missing X-Requested-With CSRF header must be rejected with 403
+    const csrfBlockedRes = await agent.post("/api/auth/refresh");
+    expect(csrfBlockedRes.status).toBe(403);
+
+    const refreshRes1 = await agent
+      .post("/api/auth/refresh")
+      .set("X-Requested-With", "XMLHttpRequest");
     expect(refreshRes1.status).toBe(200);
     expect(refreshRes1.body.accessToken).toBeDefined();
-    const cookieB = ((refreshRes1.headers["set-cookie"] as unknown as string[]) || []).find((c: string) => c.startsWith("refreshToken="));
+    const cookieB = ((refreshRes1.headers["set-cookie"] as unknown as string[]) || []).find((c: string) =>
+      c.startsWith("refreshToken=") || c.startsWith("__Secure-refreshToken=")
+    );
     expect(cookieB).toBeDefined();
     expect(cookieB).not.toBe(cookieA);
 
-    const refreshRes2 = await agent.post("/api/auth/refresh");
+    const refreshRes2 = await agent
+      .post("/api/auth/refresh")
+      .set("X-Requested-With", "XMLHttpRequest");
     expect(refreshRes2.status).toBe(200);
-    const cookieC = ((refreshRes2.headers["set-cookie"] as unknown as string[]) || []).find((c: string) => c.startsWith("refreshToken="));
+    const cookieC = ((refreshRes2.headers["set-cookie"] as unknown as string[]) || []).find((c: string) =>
+      c.startsWith("refreshToken=") || c.startsWith("__Secure-refreshToken=")
+    );
     expect(cookieC).toBeDefined();
     expect(cookieC).not.toBe(cookieB);
 
     // Reusing the first cookie must be rejected and revoke the family.
-    const reuseRes = await request(app).post("/api/auth/refresh").set("Cookie", cookieA!);
+    const reuseRes = await request(app)
+      .post("/api/auth/refresh")
+      .set("Cookie", cookieA!)
+      .set("X-Requested-With", "XMLHttpRequest");
     expect(reuseRes.status).toBe(401);
     expect(reuseRes.body.error).toContain("already used or revoked");
 
-    const revokedRes = await request(app).post("/api/auth/refresh").set("Cookie", cookieC!);
+    const revokedRes = await request(app)
+      .post("/api/auth/refresh")
+      .set("Cookie", cookieC!)
+      .set("X-Requested-With", "XMLHttpRequest");
     expect(revokedRes.status).toBe(401);
   });
 

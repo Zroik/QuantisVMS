@@ -3,12 +3,14 @@ import request from "supertest";
 import { createApp } from "../app.js";
 import { getDbPool, closeDbPool } from "../db/connection.js";
 import { hashPassword, generateTokens } from "../auth/service.js";
+import { issueLiveStreamTicket } from "../auth/media-ticket.js";
 
 describe("Gate G3.9: MediaMTX Auth Hook (Spec §6.4 & §9.6, Gate G3.9)", () => {
   const app = createApp();
   const pool = getDbPool();
 
   let validToken: string;
+  let testUserId: number;
   const testUser = {
     username: "mediamtx_test_user",
     password: "MediaMtxPass123!",
@@ -21,8 +23,9 @@ describe("Gate G3.9: MediaMTX Auth Hook (Spec §6.4 & §9.6, Gate G3.9)", () => 
       "INSERT INTO users (username, password_hash, role) VALUES (?, ?, 'viewer')",
       [testUser.username, hashed]
     );
+    testUserId = userRes.insertId;
     const tokens = await generateTokens({
-      userId: userRes.insertId,
+      userId: testUserId,
       username: testUser.username,
       role: "viewer",
     });
@@ -79,8 +82,8 @@ describe("Gate G3.9: MediaMTX Auth Hook (Spec §6.4 & §9.6, Gate G3.9)", () => 
     expect(res.body.ok).toBe(true);
   });
 
-  it("item 4: read request with valid JWT token in query is accepted with 200 OK", async () => {
-    const res = await request(app)
+  it("item 4: read request with scoped stream_ticket is accepted (200) while primary JWT query is rejected (401)", async () => {
+    const legacyJwtRes = await request(app)
       .post("/internal/mediamtx/auth")
       .send({
         ip: "192.168.1.50",
@@ -88,6 +91,34 @@ describe("Gate G3.9: MediaMTX Auth Hook (Spec §6.4 & §9.6, Gate G3.9)", () => 
         path: "cam1",
         protocol: "webrtc",
         query: `jwt=${validToken}`,
+      });
+    expect(legacyJwtRes.status).toBe(401);
+
+    const { ticket: streamTicket } = await issueLiveStreamTicket(
+      { userId: testUserId, username: testUser.username, role: "viewer" },
+      1,
+      "cam1"
+    );
+
+    const wrongPathRes = await request(app)
+      .post("/internal/mediamtx/auth")
+      .send({
+        ip: "192.168.1.50",
+        action: "read",
+        path: "cam2",
+        protocol: "webrtc",
+        query: `ticket=${streamTicket}`,
+      });
+    expect(wrongPathRes.status).toBe(401);
+
+    const res = await request(app)
+      .post("/internal/mediamtx/auth")
+      .send({
+        ip: "192.168.1.50",
+        action: "read",
+        path: "cam1",
+        protocol: "webrtc",
+        query: `ticket=${streamTicket}`,
       });
 
     expect(res.status).toBe(200);

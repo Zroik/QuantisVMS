@@ -6,9 +6,7 @@ import mysql, { type Pool } from "mysql2/promise";
 import { migrateUp, migrateDown } from "./migrator.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-dotenv.config({ path: path.resolve(__dirname, "../../../../.env"), override: true });
-process.env.MYSQL_HOST = "127.0.0.1";
-process.env.MYSQL_PORT = "3307";
+dotenv.config({ path: path.resolve(__dirname, "../../../../.env"), quiet: true });
 const migrationsDir = path.join(__dirname, "migrations");
 
 describe("Gate G3.1: Migrations Up/Down/Up on Live DB", () => {
@@ -18,9 +16,11 @@ describe("Gate G3.1: Migrations Up/Down/Up on Live DB", () => {
   beforeAll(async () => {
     const rootUser = process.env.MYSQL_ROOT_USER || "root";
     const rootPass = process.env.MYSQL_ROOT_PASSWORD || "vms_root_secret";
+    const dbHost = process.env.MYSQL_HOST || "127.0.0.1";
+    const dbPort = Number(process.env.MYSQL_PORT) || 3307;
     const adminPool = mysql.createPool({
-      host: process.env.MYSQL_HOST || "127.0.0.1",
-      port: Number(process.env.MYSQL_PORT) || 3306,
+      host: dbHost,
+      port: dbPort,
       user: rootUser,
       password: rootPass,
     });
@@ -28,8 +28,8 @@ describe("Gate G3.1: Migrations Up/Down/Up on Live DB", () => {
     await adminPool.end();
 
     pool = mysql.createPool({
-      host: process.env.MYSQL_HOST || "127.0.0.1",
-      port: Number(process.env.MYSQL_PORT) || 3306,
+      host: dbHost,
+      port: dbPort,
       user: rootUser,
       password: rootPass,
       database: TEST_DB,
@@ -45,13 +45,14 @@ describe("Gate G3.1: Migrations Up/Down/Up on Live DB", () => {
 
   it("performs clean migrateUp, verifies schema columns match Spec §7, migrates down, and migrates up cleanly", async () => {
     // 1. First ensure any previous test runs are cleanly rolled back or applied
-    await migrateDown(pool, migrationsDir, 10);
+    await migrateDown(pool, migrationsDir, 20);
 
     // 2. Initial migrateUp
     const appliedFirst = await migrateUp(pool, migrationsDir);
     expect(appliedFirst).toContain("001_initial_schema");
     expect(appliedFirst).toContain("002_camera_split");
     expect(appliedFirst).toContain("003_system_config");
+    expect(appliedFirst).toContain("008_camera_lifecycle_and_nullable_vmaf");
 
     // 3. Inspect columns for each table vs Spec §7
     const expectedTables: Record<string, string[]> = {
@@ -60,7 +61,7 @@ describe("Gate G3.1: Migrations Up/Down/Up on Live DB", () => {
         "id", "name", "rtsp_url_enc", "rtsp_host", "enabled",
         "active_yolo_classes", "confidence_threshold", "target_vmaf", "target_vmaf_p25",
         "preferred_encoder", "smart_ai_sampling", "split_count", "slice_index", "parent_camera_id",
-        "static_cq_cache", "static_cq_cached_at",
+        "static_cq_cache", "static_cq_cached_at", "archived_at",
         "created_at", "updated_at"
       ],
       recordings: [
@@ -93,6 +94,10 @@ describe("Gate G3.1: Migrations Up/Down/Up on Live DB", () => {
       system_config: [
         "config_key", "config_value", "updated_at"
       ],
+      system_audit_logs: [
+        "id", "timestamp", "user", "action",
+        "target", "ip", "status"
+      ],
     };
 
     for (const [tableName, expectedCols] of Object.entries(expectedTables)) {
@@ -109,11 +114,17 @@ describe("Gate G3.1: Migrations Up/Down/Up on Live DB", () => {
       }
     }
 
+    const [chunkColRows] = await pool.query<any[]>(
+      "SELECT IS_NULLABLE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'vmaf_probe_logs' AND COLUMN_NAME = 'chunk_id'"
+    );
+    expect(chunkColRows[0]?.IS_NULLABLE).toBe("YES");
+
     // 4. Migrate down
-    const rolledBack = await migrateDown(pool, migrationsDir, 10);
+    const rolledBack = await migrateDown(pool, migrationsDir, 20);
     expect(rolledBack).toContain("001_initial_schema");
     expect(rolledBack).toContain("002_camera_split");
     expect(rolledBack).toContain("003_system_config");
+    expect(rolledBack).toContain("008_camera_lifecycle_and_nullable_vmaf");
 
     // Verify tables are dropped
     const [remainingTables] = await pool.query<any[]>(
@@ -127,6 +138,7 @@ describe("Gate G3.1: Migrations Up/Down/Up on Live DB", () => {
     expect(appliedSecond).toContain("001_initial_schema");
     expect(appliedSecond).toContain("002_camera_split");
     expect(appliedSecond).toContain("003_system_config");
+    expect(appliedSecond).toContain("008_camera_lifecycle_and_nullable_vmaf");
 
     // Verify all tables recreated
     const [finalTables] = await pool.query<any[]>(

@@ -1,6 +1,11 @@
 import { describe, it, expect, vi } from "vitest";
 import { requireRole, authenticateToken, authenticateMediaToken } from "./middleware.js";
 import { generateTokens } from "./service.js";
+import {
+  issueRecordingTicket,
+  setRevocationCheckPort,
+  InMemoryRevocationCheckAdapter,
+} from "./media-ticket.js";
 import type { Request, Response, NextFunction } from "express";
 
 describe("RBAC & Auth Middleware (Spec §5.2, B-C4, B-H3)", () => {
@@ -90,22 +95,41 @@ describe("RBAC & Auth Middleware (Spec §5.2, B-C4, B-H3)", () => {
     expect(next).not.toHaveBeenCalled();
   });
 
-  it("authenticateMediaToken allows token in query parameter for video player", async () => {
-    const tokens = await generateTokens({ userId: 3, username: "stream_user", role: "viewer" });
-    const req = {
+  it("authenticateMediaToken rejects primary access JWT in ?token= and accepts scoped media_ticket in ?ticket=", async () => {
+    setRevocationCheckPort(new InMemoryRevocationCheckAdapter());
+    const user = { userId: 3, username: "stream_user", role: "viewer" as const };
+    const tokens = await generateTokens(user);
+
+    const badReq = {
       headers: {},
+      params: { id: "77" },
       query: { token: tokens.accessToken },
     } as unknown as Request;
-    const res = {
+    const badRes = {
       status: vi.fn().mockReturnThis(),
       json: vi.fn(),
     } as unknown as Response;
-    const next = vi.fn() as NextFunction;
+    const badNext = vi.fn() as NextFunction;
 
-    await authenticateMediaToken(req, res, next);
+    await authenticateMediaToken(badReq, badRes, badNext);
+    expect(badRes.status).toHaveBeenCalledWith(401);
+    expect(badNext).not.toHaveBeenCalled();
 
-    expect(next).toHaveBeenCalled();
-    expect(req.user?.username).toBe("stream_user");
+    const { ticket } = await issueRecordingTicket(user, 77, 120);
+    const okReq = {
+      headers: {},
+      params: { id: "77" },
+      query: { ticket },
+    } as unknown as Request;
+    const okRes = {
+      status: vi.fn().mockReturnThis(),
+      json: vi.fn(),
+    } as unknown as Response;
+    const okNext = vi.fn() as NextFunction;
+
+    await authenticateMediaToken(okReq, okRes, okNext);
+    expect(okNext).toHaveBeenCalled();
+    expect(okReq.user?.username).toBe("stream_user");
   });
 });
 
