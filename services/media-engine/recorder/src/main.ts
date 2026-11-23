@@ -1,9 +1,182 @@
-import mysql from "mysql2/promise";
+import mysql, { type Pool } from "mysql2/promise";
 import { Redis } from "ioredis";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import dotenv from "dotenv";
 import { RecorderService } from "./recorder.js";
+
+export interface RecorderRuntimeConfig {
+  rawDir: string;
+  segmentSec: number;
+  clockAligned?: boolean;
+  rtspTransport: "tcp" | "udp";
+  rtspTimeoutMs?: number;
+}
+
+function parseSegmentSec(raw: unknown): number | null {
+  if (typeof raw !== "number" && (typeof raw !== "string" || raw.trim() === "")) {
+    return null;
+  }
+  const mins = Number(raw);
+  if (!Number.isFinite(mins) || mins <= 0) {
+    return null;
+  }
+  return Math.max(60, Math.round(mins * 60));
+}
+
+export async function applySystemConfigRows(
+  cfgRows: Array<{ config_key?: string; config_value?: unknown }>,
+  initial: RecorderRuntimeConfig,
+  storageRootInput?: string
+): Promise<RecorderRuntimeConfig> {
+  const next: RecorderRuntimeConfig = { ...initial };
+  for (const row of cfgRows) {
+    if (!row.config_value) continue;
+    let val: any;
+    try {
+      val =
+        typeof row.config_value === "string" ? JSON.parse(row.config_value) : row.config_value;
+    } catch (err: any) {
+      console.warn(
+        `[Recorder] Ignoring malformed system_config row (${row.config_key ?? "unknown"}):`,
+        err?.message ?? err
+      );
+      continue;
+    }
+    if (!val || typeof val !== "object") continue;
+    if (row.config_key === "recording") {
+      const nextSegmentSec = parseSegmentSec(val.segmentDurationMin);
+      if (nextSegmentSec !== null) {
+        next.segmentSec = nextSegmentSec;
+      }
+      if (typeof val.clockAligned === "boolean") {
+        next.clockAligned = val.clockAligned;
+      }
+    } else if (
+      row.config_key === "camera_streaming" &&
+      (val.defaultTransport === "udp" || val.defaultTransport === "tcp")
+    ) {
+      next.rtspTransport = val.defaultTransport;
+    } else if (row.config_key === "storage" && typeof val.rawDir === "string") {
+      const contained = await resolveContainedRawDir(val.rawDir, storageRootInput).catch(() => null);
+      if (contained) next.rawDir = contained;
+    } else if (row.config_key === "network" && val.rtspReadTimeoutMs != null) {
+      const parsedMs = Number(val.rtspReadTimeoutMs);
+      if (Number.isFinite(parsedMs) && parsedMs >= 2000 && parsedMs <= 60_000) {
+        next.rtspTimeoutMs = Math.round(parsedMs);
+      }
+    }
+  }
+  return next;
+}
+
+export async function handleCameraChangedEvent(
+  message: string,
+  deps: {
+    pool: Pool;
+    recorder: RecorderService;
+    getInternalStreamUrl: (camId: number) => string;
+  }
+): Promise<void> {
+  try {
+    const payload = JSON.parse(message);
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      console.warn("[Recorder] Ignoring malformed camera:changed payload");
+      return;
+    }
+    const rawCamId = payload.camera_id;
+    const camId =
+      typeof rawCamId === "number" || (typeof rawCamId === "string" && rawCamId.trim() !== "")
+        ? Number(rawCamId)
+        : NaN;
+    if (!Number.isInteger(camId) || camId <= 0) {
+      console.warn("[Recorder] Ignoring camera:changed event with invalid camera_id:", rawCamId);
+      return;
+    }
+    const action = payload.action;
+
+    if (action === "added" || action === "updated") {
+      const [rows] = await deps.pool.query<any[]>(
+        "SELECT enabled, archived_at, parent_camera_id FROM cameras WHERE id = ?",
+        [camId]
+      );
+      const row = rows[0];
+      if (!row || !row.enabled || row.archived_at || row.parent_camera_id) {
+        await deps.recorder.unregisterCamera(camId);
+        return;
+      }
+      if (action === "updated" && !payload.rtsp_url && deps.recorder.getSupervisor(camId)) {
+        return;
+      }
+      const rtspUrl = deps.getInternalStreamUrl(camId);
+      await deps.recorder.unregisterCamera(camId);
+      await deps.recorder.registerCamera(camId, rtspUrl);
+      console.log(`[Recorder] Dynamic update: camera ${camId} registered via MediaMTX`);
+    } else if (action === "removed") {
+      await deps.recorder.unregisterCamera(camId);
+      console.log(`[Recorder] Dynamic update: camera ${camId} stopped`);
+    }
+  } catch (err: any) {
+    console.error("[Recorder] Error handling camera:changed event:", err.message);
+  }
+}
+
+export async function handleSystemConfigChangedEvent(
+  message: string,
+  recorder: RecorderService,
+  storageRootInput?: string
+): Promise<void> {
+  try {
+    const payload = JSON.parse(message);
+    if (!payload || typeof payload !== "object") return;
+    const cfg = payload?.config ?? payload;
+    if (!cfg || typeof cfg !== "object") return;
+    const nextSegmentSec = parseSegmentSec(cfg?.recording?.segmentDurationMin);
+    if (nextSegmentSec !== null) {
+      recorder.setSegmentSec(nextSegmentSec);
+      console.log(`[Recorder] Dynamic update: segment duration set to ${nextSegmentSec}s.`);
+    }
+    if (typeof cfg?.recording?.clockAligned === "boolean") {
+      recorder.setClockAligned(cfg.recording.clockAligned);
+    }
+    const nextTransport = cfg?.camera_streaming?.defaultTransport;
+    if (nextTransport === "tcp" || nextTransport === "udp") {
+      recorder.setRtspTransport(nextTransport);
+    }
+    if (cfg?.network?.rtspReadTimeoutMs != null) {
+      const parsedMs = Number(cfg.network.rtspReadTimeoutMs);
+      if (Number.isFinite(parsedMs) && parsedMs >= 2000 && parsedMs <= 60_000) {
+        recorder.setRtspTimeoutMs(parsedMs);
+      }
+    }
+    if (typeof cfg?.storage?.rawDir === "string") {
+      const contained = await resolveContainedRawDir(cfg.storage.rawDir, storageRootInput).catch(() => null);
+      if (contained) {
+        await recorder.setRawDir(contained);
+        console.log(`[Recorder] Dynamic update: raw recording directory set to ${contained}`);
+      }
+    }
+  } catch (err: any) {
+    console.error("[Recorder] Error handling system:config_changed event:", err.message);
+  }
+}
+
+export async function handleRecordingControlEvent(
+  message: string,
+  recorder: RecorderService
+): Promise<void> {
+  try {
+    const payload = JSON.parse(message);
+    if (!payload || typeof payload !== "object" || typeof payload.enabled !== "boolean") {
+      console.warn("[Recorder] Ignoring malformed recording:control payload");
+      return;
+    }
+    await recorder.setRecordingEnabled(payload.enabled);
+    console.log(`[Recorder] Recording ${payload.enabled ? "resumed" : "paused"} via control channel`);
+  } catch (err: any) {
+    console.error("[Recorder] Error handling recording:control event:", err.message);
+  }
+}
 
 export async function resolveContainedRawDir(
   configuredPath: string,
@@ -14,8 +187,8 @@ export async function resolveContainedRawDir(
   }
   const storageRoot = path.resolve(
     storageRootInput ||
-      process.env.DATA_DIR ||
-      (process.env.RAW_DIR ? path.dirname(process.env.RAW_DIR) : "/data")
+    process.env.DATA_DIR ||
+    (process.env.RAW_DIR ? path.dirname(process.env.RAW_DIR) : "/data")
   );
   const normalized = configuredPath.trim().replace(/\\/g, "/");
   let rel = normalized;
@@ -105,54 +278,39 @@ async function startRecorder() {
   });
   subRedis.on("error", (err) => console.error("[Recorder] Redis subscriber error:", err.message));
 
-  let rawDir = process.env.RAW_DIR || "data/raw";
-  let segmentSec = Number(process.env.SEGMENT_SEC) || 3600;
-  let clockAligned: boolean | undefined;
-  let rtspTransport: "tcp" | "udp" = "tcp";
-  let rtspTimeoutMs: number | undefined;
+  let runtimeCfg: RecorderRuntimeConfig = {
+    rawDir: process.env.RAW_DIR || "data/raw",
+    segmentSec: Number(process.env.SEGMENT_SEC) || 3600,
+    clockAligned: undefined,
+    rtspTransport: "tcp",
+    rtspTimeoutMs: undefined,
+  };
 
   try {
     const [cfgRows] = await pool.query<any[]>(
       "SELECT config_key, config_value FROM system_config WHERE config_key IN ('recording', 'camera_streaming', 'storage', 'network')"
     );
-    for (const row of cfgRows) {
-      if (!row.config_value) continue;
-      const val =
-        typeof row.config_value === "string" ? JSON.parse(row.config_value) : row.config_value;
-      if (row.config_key === "recording") {
-        if (val?.segmentDurationMin) {
-          segmentSec = Math.max(60, Number(val.segmentDurationMin) * 60);
-        }
-        if (typeof val?.clockAligned === "boolean") {
-          clockAligned = val.clockAligned;
-        }
-      } else if (
-        row.config_key === "camera_streaming" &&
-        (val?.defaultTransport === "udp" || val?.defaultTransport === "tcp")
-      ) {
-        rtspTransport = val.defaultTransport;
-      } else if (row.config_key === "storage" && typeof val?.rawDir === "string") {
-        const contained = await resolveContainedRawDir(val.rawDir).catch(() => null);
-        if (contained) rawDir = contained;
-      } else if (row.config_key === "network" && val?.rtspReadTimeoutMs != null) {
-        const parsedMs = Number(val.rtspReadTimeoutMs);
-        if (Number.isFinite(parsedMs) && parsedMs >= 2000 && parsedMs <= 60_000) {
-          rtspTimeoutMs = Math.round(parsedMs);
-        }
-      }
-    }
+    runtimeCfg = await applySystemConfigRows(cfgRows, runtimeCfg);
   } catch {
     // fallback to defaults
+  }
+
+  let recordingEnabled = true;
+  try {
+    recordingEnabled = (await redis.get("recording:enabled")) !== "0";
+  } catch {
+    // Default to recording on if Redis is unreachable
   }
 
   const recorder = new RecorderService({
     pool,
     redis,
-    rawDir,
-    segmentSec,
-    clockAligned,
-    rtspTransport,
-    rtspTimeoutMs,
+    rawDir: runtimeCfg.rawDir,
+    segmentSec: runtimeCfg.segmentSec,
+    clockAligned: runtimeCfg.clockAligned,
+    rtspTransport: runtimeCfg.rtspTransport,
+    rtspTimeoutMs: runtimeCfg.rtspTimeoutMs,
+    recordingEnabled,
   });
 
   await recorder.start();
@@ -180,70 +338,14 @@ async function startRecorder() {
     }
   }
 
-  await subRedis.subscribe("camera:changed", "system:config_changed");
+  await subRedis.subscribe("camera:changed", "system:config_changed", "recording:control");
   subRedis.on("message", async (channel, message) => {
     if (channel === "camera:changed") {
-      try {
-        const payload = JSON.parse(message);
-        const camId = Number(payload.camera_id);
-        const action = payload.action;
-
-        if (action === "added" || action === "updated") {
-          const [rows] = await pool.query<any[]>(
-            "SELECT enabled, archived_at, parent_camera_id FROM cameras WHERE id = ?",
-            [camId]
-          );
-          const row = rows[0];
-          if (!row || !row.enabled || row.archived_at || row.parent_camera_id) {
-            await recorder.unregisterCamera(camId);
-            return;
-          }
-          if (action === "updated" && !payload.rtsp_url && recorder.getSupervisor(camId)) {
-            return;
-          }
-          const rtspUrl = getInternalStreamUrl(camId);
-          await recorder.unregisterCamera(camId);
-          await recorder.registerCamera(camId, rtspUrl);
-          console.log(`[Recorder] Dynamic update: camera ${camId} registered via MediaMTX`);
-        } else if (action === "removed") {
-          await recorder.unregisterCamera(camId);
-          console.log(`[Recorder] Dynamic update: camera ${camId} stopped`);
-        }
-      } catch (err: any) {
-        console.error("[Recorder] Error handling camera:changed event:", err.message);
-      }
+      await handleCameraChangedEvent(message, { pool, recorder, getInternalStreamUrl });
     } else if (channel === "system:config_changed") {
-      try {
-        const payload = JSON.parse(message);
-        const cfg = payload?.config ?? payload;
-        if (cfg?.recording?.segmentDurationMin) {
-          const newSec = Math.max(60, Number(cfg.recording.segmentDurationMin) * 60);
-          recorder.setSegmentSec(newSec);
-          console.log(`[Recorder] Dynamic update: segment duration set to ${newSec}s.`);
-        }
-        if (typeof cfg?.recording?.clockAligned === "boolean") {
-          recorder.setClockAligned(cfg.recording.clockAligned);
-        }
-        const nextTransport = cfg?.camera_streaming?.defaultTransport;
-        if (nextTransport === "tcp" || nextTransport === "udp") {
-          recorder.setRtspTransport(nextTransport);
-        }
-        if (cfg?.network?.rtspReadTimeoutMs != null) {
-          const parsedMs = Number(cfg.network.rtspReadTimeoutMs);
-          if (Number.isFinite(parsedMs) && parsedMs >= 2000 && parsedMs <= 60_000) {
-            recorder.setRtspTimeoutMs(parsedMs);
-          }
-        }
-        if (typeof cfg?.storage?.rawDir === "string") {
-          const contained = await resolveContainedRawDir(cfg.storage.rawDir).catch(() => null);
-          if (contained) {
-            await recorder.setRawDir(contained);
-            console.log(`[Recorder] Dynamic update: raw recording directory set to ${contained}`);
-          }
-        }
-      } catch (err: any) {
-        console.error("[Recorder] Error handling system:config_changed event:", err.message);
-      }
+      await handleSystemConfigChangedEvent(message, recorder);
+    } else if (channel === "recording:control") {
+      await handleRecordingControlEvent(message, recorder);
     }
   });
 
@@ -252,9 +354,9 @@ async function startRecorder() {
     console.log(`[Recorder] Received ${signal}. Shutting down...`);
     if (heartbeat) clearInterval(heartbeat);
     await recorder.stop();
-    await subRedis.quit().catch(() => {});
-    await redis.quit().catch(() => {});
-    await pool.end().catch(() => {});
+    await subRedis.quit().catch(() => { });
+    await redis.quit().catch(() => { });
+    await pool.end().catch(() => { });
     process.exit(0);
   };
 
@@ -265,9 +367,13 @@ async function startRecorder() {
     void redis
       .set("recorder:heartbeat", String(Date.now()), "EX", 30)
       .catch((err) => console.error("[Recorder] Heartbeat failed:", err.message));
+    void redis
+      .get("recording:enabled")
+      .then((value) => recorder.setRecordingEnabled(value !== "0"))
+      .catch(() => { });
   }, 10000);
   heartbeat.unref?.();
-  void redis.set("recorder:heartbeat", String(Date.now()), "EX", 30).catch(() => {});
+  void redis.set("recorder:heartbeat", String(Date.now()), "EX", 30).catch(() => { });
 
   console.log("[Recorder] Service is active and monitoring streams.");
 }

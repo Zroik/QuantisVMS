@@ -210,9 +210,9 @@ export const PartialNetworkConfigSchema = FullNetworkConfigSchema.partial().stri
 
 export const FullPerformanceConfigSchema = z
   .object({
-    transcodeWorkers: z.number().int().min(1).max(16),
+    transcodeWorkers: z.number().int().min(1).max(8),
     gpuVramCapMb: z.number().int().min(1024).max(65536),
-    schedulerTickSec: z.number().int().min(1).max(60),
+    schedulerTickSec: z.number().int().min(5).max(300),
   })
   .strict();
 
@@ -282,6 +282,9 @@ export interface PublicUiConfig {
   snapshotOverlay: boolean;
   highWatermarkPct: number;
   criticalWatermarkPct: number;
+  targetVmafMean: number;
+  targetVmafP25: number;
+  vmafBackend: "cuda" | "cpu";
 }
 
 export const CONFIG_SECTION_KEYS: readonly SystemConfigSectionKey[] = [
@@ -363,7 +366,7 @@ export const DEFAULT_CONFIG: FullSystemConfig = {
   performance: {
     transcodeWorkers: 1,
     gpuVramCapMb: 6144,
-    schedulerTickSec: 5,
+    schedulerTickSec: 15,
   },
   security: {
     jwtAccessExpiryMin: 15,
@@ -410,6 +413,13 @@ export function sanitizeStoredSectionForHydration(
   } else if (sectionKey === "ai_engine") {
     if (typeof copy.confidenceThreshold === "number") {
       copy.confidenceThreshold = Math.min(0.95, Math.max(0.05, copy.confidenceThreshold));
+    }
+  } else if (sectionKey === "performance") {
+    if (typeof copy.transcodeWorkers === "number" && Number.isFinite(copy.transcodeWorkers)) {
+      copy.transcodeWorkers = Math.min(8, Math.max(1, Math.round(copy.transcodeWorkers)));
+    }
+    if (typeof copy.schedulerTickSec === "number" && Number.isFinite(copy.schedulerTickSec)) {
+      copy.schedulerTickSec = Math.min(300, Math.max(5, Math.round(copy.schedulerTickSec)));
     }
   }
 
@@ -463,5 +473,8 @@ export function extractPublicUiConfig(cfg: FullSystemConfig): PublicUiConfig {
     snapshotOverlay: cfg.recording.snapshotOverlay,
     highWatermarkPct: cfg.storage.highWatermarkPct,
     criticalWatermarkPct: cfg.storage.criticalWatermarkPct,
+    targetVmafMean: cfg.compression.targetVmafMean,
+    targetVmafP25: cfg.compression.targetVmafP25,
+    vmafBackend: cfg.compression.vmafBackend,
   };
 }

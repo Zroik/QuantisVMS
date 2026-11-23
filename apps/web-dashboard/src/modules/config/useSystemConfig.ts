@@ -1,4 +1,4 @@
-import { computed, ref } from "vue";
+import { computed, ref, toRaw } from "vue";
 import { apiClient } from "../../services/apiClient.js";
 import { onAuthCleared } from "../../stores/auth.js";
 import { coercePresetForEncoder, type EncoderId } from "./encoderPresets.js";
@@ -224,6 +224,7 @@ export function deepMergeSystemConfig(incoming?: Record<string, any> | null): Sy
     },
   };
 
+  merged.camera_streaming.defaultTransport = "tcp";
   merged.compression.pixelFormat = normalizePixelFormat(merged.compression.pixelFormat);
   merged.compression.encoderPreset = coercePresetForEncoder(
     merged.compression.preferredEncoder,
@@ -262,8 +263,10 @@ const isLoaded = ref(false);
 const isLoading = ref(false);
 const isSaving = ref(false);
 const lastError = ref<string | null>(null);
+let configOperationSeq = 0;
 
 onAuthCleared(() => {
+  configOperationSeq++;
   savedState.value = createDefaultSystemConfig();
   draftState.value = createDefaultSystemConfig();
   isLoaded.value = false;
@@ -287,6 +290,72 @@ function syncUiPublicFromConfig(cfg: SystemConfig): void {
   };
 }
 
+export function cloneConfig<T>(obj: T): T {
+  return structuredClone(toRaw(obj));
+}
+
+/** Structural deep equality for config snapshots (preserves Vue reactive property tracking). */
+export function deepEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a === "number" && typeof b === "number") {
+    return Number.isNaN(a) && Number.isNaN(b);
+  }
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
+    return false;
+  }
+
+  if (a instanceof Date || b instanceof Date) {
+    return a instanceof Date && b instanceof Date && a.getTime() === b.getTime();
+  }
+
+  const isArrA = Array.isArray(a);
+  const isArrB = Array.isArray(b);
+  if (isArrA !== isArrB) return false;
+
+  if (isArrA && isArrB) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!deepEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  const keysA = Object.keys(objA);
+  const keysB = Object.keys(objB);
+  if (keysA.length !== keysB.length) return false;
+
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(objB, key)) return false;
+    if (!deepEqual(objA[key], objB[key])) return false;
+  }
+  return true;
+}
+
+function commitHydratedConfig(
+  hydrated: SystemConfig,
+  submittedSnapshot?: SystemConfig
+): void {
+  const cloned = cloneConfig(hydrated);
+  savedState.value = cloneConfig(cloned);
+
+  if (submittedSnapshot) {
+    // Preserve edits made after the submitted snapshot for sections that changed in draftState
+    const newDraft = cloneConfig(draftState.value);
+    for (const sec of SECTION_KEYS) {
+      if (deepEqual(draftState.value[sec], submittedSnapshot[sec])) {
+        (newDraft as any)[sec] = cloneConfig(cloned[sec]);
+      }
+    }
+    draftState.value = newDraft;
+  } else {
+    draftState.value = cloneConfig(cloned);
+  }
+
+  syncUiPublicFromConfig(cloned);
+}
+
 export function validateSystemConfigDraft(cfg: SystemConfig): Record<string, string> {
   const errors: Record<string, string> = {};
   if (cfg.compression.targetVmafP25 > cfg.compression.targetVmafMean) {
@@ -303,7 +372,14 @@ export function validateSystemConfigDraft(cfg: SystemConfig): Record<string, str
   if (dirs.size < 3) {
     errors["storage.rawDir"] = "cfg.errors.distinctDirs";
   }
-  if (cfg.ai_engine.confidenceThreshold < 0.05 || cfg.ai_engine.confidenceThreshold > 0.95) {
+  const rawConf = cfg.ai_engine.confidenceThreshold;
+  if (
+    rawConf === undefined ||
+    rawConf === null ||
+    Number.isNaN(Number(rawConf)) ||
+    rawConf < 0.05 ||
+    rawConf > 0.95
+  ) {
     errors["ai_engine.confidenceThreshold"] = "cfg.errors.confidenceBounds";
   }
   return errors;
@@ -311,9 +387,7 @@ export function validateSystemConfigDraft(cfg: SystemConfig): Record<string, str
 
 export function useSystemConfig() {
   const dirtySections = computed<SystemConfigSection[]>(() => {
-    return SECTION_KEYS.filter(
-      (key) => JSON.stringify(savedState.value[key]) !== JSON.stringify(draftState.value[key])
-    );
+    return SECTION_KEYS.filter((key) => !deepEqual(savedState.value[key], draftState.value[key]));
   });
 
   const dirtyCount = computed(() => dirtySections.value.length);
@@ -334,23 +408,26 @@ export function useSystemConfig() {
   }
 
   async function loadFullConfig(): Promise<boolean> {
+    const opSeq = ++configOperationSeq;
     isLoading.value = true;
     lastError.value = null;
     try {
       const data = await apiClient.request<{ success: boolean; config?: Record<string, any> }>(
         "/api/config"
       );
+      if (opSeq !== configOperationSeq) return false;
       const hydrated = deepMergeSystemConfig(data?.config);
-      savedState.value = JSON.parse(JSON.stringify(hydrated));
-      draftState.value = JSON.parse(JSON.stringify(hydrated));
-      syncUiPublicFromConfig(hydrated);
+      commitHydratedConfig(hydrated);
       isLoaded.value = true;
       return true;
     } catch (err: any) {
+      if (opSeq !== configOperationSeq) return false;
       lastError.value = err?.message || "Failed to load configuration";
       return false;
     } finally {
-      isLoading.value = false;
+      if (opSeq === configOperationSeq) {
+        isLoading.value = false;
+      }
     }
   }
 
@@ -363,7 +440,7 @@ export function useSystemConfig() {
   }
 
   function revert(): void {
-    draftState.value = JSON.parse(JSON.stringify(savedState.value));
+    draftState.value = cloneConfig(savedState.value);
     lastError.value = null;
   }
 
@@ -376,11 +453,16 @@ export function useSystemConfig() {
       return true;
     }
 
+    const submittedSnapshot = cloneConfig(draftState.value);
+    if (submittedSnapshot.camera_streaming.defaultTransport !== "tcp") {
+      submittedSnapshot.camera_streaming.defaultTransport = "tcp";
+    }
     const partialPayload: Partial<Record<SystemConfigSection, unknown>> = {};
     for (const sec of dirtySections.value) {
-      partialPayload[sec] = draftState.value[sec];
+      partialPayload[sec] = submittedSnapshot[sec];
     }
 
+    const opSeq = ++configOperationSeq;
     isSaving.value = true;
     lastError.value = null;
     try {
@@ -391,20 +473,23 @@ export function useSystemConfig() {
           body: partialPayload,
         }
       );
+      if (opSeq !== configOperationSeq) return false;
       const hydrated = deepMergeSystemConfig(res?.config);
-      savedState.value = JSON.parse(JSON.stringify(hydrated));
-      draftState.value = JSON.parse(JSON.stringify(hydrated));
-      syncUiPublicFromConfig(hydrated);
+      commitHydratedConfig(hydrated, submittedSnapshot);
       return true;
     } catch (err: any) {
+      if (opSeq !== configOperationSeq) return false;
       lastError.value = err?.message || "Failed to save configuration";
       return false;
     } finally {
-      isSaving.value = false;
+      if (opSeq === configOperationSeq) {
+        isSaving.value = false;
+      }
     }
   }
 
   async function resetToFactory(): Promise<boolean> {
+    const opSeq = ++configOperationSeq;
     isSaving.value = true;
     lastError.value = null;
     try {
@@ -415,16 +500,18 @@ export function useSystemConfig() {
           body: { reset: true },
         }
       );
+      if (opSeq !== configOperationSeq) return false;
       const hydrated = deepMergeSystemConfig(res?.config);
-      savedState.value = JSON.parse(JSON.stringify(hydrated));
-      draftState.value = JSON.parse(JSON.stringify(hydrated));
-      syncUiPublicFromConfig(hydrated);
+      commitHydratedConfig(hydrated);
       return true;
     } catch (err: any) {
+      if (opSeq !== configOperationSeq) return false;
       lastError.value = err?.message || "Failed to reset configuration";
       return false;
     } finally {
-      isSaving.value = false;
+      if (opSeq === configOperationSeq) {
+        isSaving.value = false;
+      }
     }
   }
 

@@ -1,68 +1,66 @@
 <template>
-  <Teleport to="body">
+  <ModalDialog
+    :open="open"
+    :title-id="titleId"
+    :close-on-backdrop="true"
+    :initial-focus-selector="destructive ? '.q-cancel-btn' : (requireMatch ? '#' + inputId : '.q-confirm-btn')"
+    @close="$emit('cancel')"
+  >
     <div
-      v-if="open"
-      class="q-modal-backdrop"
-      @mousedown.self="$emit('cancel')"
+      ref="dialogRef"
+      class="q-modal-panel"
+      role="document"
     >
-      <div
-        ref="dialogRef"
-        class="q-modal-panel"
-        role="dialog"
-        aria-modal="true"
-        :aria-labelledby="titleId"
-        @keydown="onKeyDown"
-      >
-        <div class="q-modal-head">
-          <h2 :id="titleId">{{ title }}</h2>
-          <button
-            type="button"
-            class="q-icon-close"
-            :aria-label="cancelLabel"
-            @click="$emit('cancel')"
-          >
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M18 6 6 18M6 6l12 12" />
-            </svg>
-          </button>
-        </div>
+      <div class="q-modal-head">
+        <h2 :id="titleId">{{ title }}</h2>
+        <button
+          type="button"
+          class="q-icon-close"
+          :aria-label="cancelLabel"
+          @click="$emit('cancel')"
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M18 6 6 18M6 6l12 12" />
+          </svg>
+        </button>
+      </div>
 
-        <p class="q-modal-desc">{{ description }}</p>
+      <p class="q-modal-desc">{{ description }}</p>
 
-        <div v-if="requireMatch" class="q-match-box">
-          <label :for="inputId" class="q-match-label">
-            {{ matchPrompt }}
-            <code class="mono">{{ requireMatch }}</code>
-          </label>
-          <input
-            :id="inputId"
-            v-model="typedValue"
-            type="text"
-            class="q-input"
-            autocomplete="off"
-          />
-        </div>
+      <div v-if="requireMatch" class="q-match-box">
+        <label :for="inputId" class="q-match-label">
+          {{ matchPrompt }}
+          <code class="mono">{{ requireMatch }}</code>
+        </label>
+        <input
+          :id="inputId"
+          v-model="typedValue"
+          type="text"
+          class="q-input"
+          autocomplete="off"
+        />
+      </div>
 
-        <div class="q-modal-actions">
-          <button type="button" class="btn o" @click="$emit('cancel')">
-            {{ cancelLabel }}
-          </button>
-          <button
-            type="button"
-            :class="['btn', destructive ? 'danger' : 'p']"
-            :disabled="Boolean(loading) || (Boolean(requireMatch) && typedValue.trim() !== requireMatch)"
-            @click="$emit('confirm')"
-          >
-            {{ confirmLabel }}
-          </button>
-        </div>
+      <div class="q-modal-actions">
+        <button type="button" class="btn o q-cancel-btn" @click="$emit('cancel')">
+          {{ cancelLabel }}
+        </button>
+        <button
+          type="button"
+          :class="['btn', 'q-confirm-btn', destructive ? 'danger' : 'p']"
+          :disabled="Boolean(loading) || (Boolean(requireMatch) && typedValue.trim() !== requireMatch)"
+          @click="$emit('confirm')"
+        >
+          {{ confirmLabel }}
+        </button>
       </div>
     </div>
-  </Teleport>
+  </ModalDialog>
 </template>
 
 <script setup lang="ts">
-import { nextTick, ref, watch } from "vue";
+import { ref, watch } from "vue";
+import ModalDialog from "./ModalDialog.vue";
 
 const props = defineProps<{
   open: boolean;
@@ -76,7 +74,7 @@ const props = defineProps<{
   matchPrompt?: string;
 }>();
 
-const emit = defineEmits<{
+defineEmits<{
   (e: "confirm"): void;
   (e: "cancel"): void;
 }>();
@@ -89,42 +87,10 @@ const inputId = `confirm-input-${uid}`;
 
 watch(
   () => props.open,
-  async (isOpen) => {
+  (_isOpen) => {
     typedValue.value = "";
-    if (isOpen) {
-      await nextTick();
-      const focusable = dialogRef.value?.querySelector<HTMLElement>(
-        "input, button:not([disabled])"
-      );
-      focusable?.focus();
-    }
   }
 );
-
-function onKeyDown(e: KeyboardEvent): void {
-  if (e.key === "Escape") {
-    e.stopPropagation();
-    emit("cancel");
-    return;
-  }
-  if (e.key === "Tab" && dialogRef.value) {
-    const nodes = Array.from(
-      dialogRef.value.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
-      )
-    );
-    if (nodes.length === 0) return;
-    const first = nodes[0]!;
-    const last = nodes[nodes.length - 1]!;
-    if (e.shiftKey && document.activeElement === first) {
-      e.preventDefault();
-      last.focus();
-    } else if (!e.shiftKey && document.activeElement === last) {
-      e.preventDefault();
-      first.focus();
-    }
-  }
-}
 </script>
 
 <style scoped>

@@ -70,7 +70,7 @@
           type="button"
           :title="t('timeline.refreshTooltip')"
           :disabled="!hasCameras"
-          @click="fetchRecordings"
+          @click="() => fetchRecordings()"
         >
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.4-5.7M20 4v5h-5" /></svg>
           <span>{{ t('timeline.refresh') }}</span>
@@ -269,12 +269,19 @@
           :aria-valuemin="0"
           :aria-valuemax="Math.floor(videoDurationSec || 0)"
           :aria-valuenow="Math.floor(currentTimeSec || 0)"
+          :aria-valuetext="formatElapsedValueText"
           @pointerdown="onScrubPointerDown"
           @pointermove="onScrubPointerMove"
           @pointerup="onScrubPointerUp"
           @pointercancel="onScrubPointerUp"
           @keydown.left.prevent="stepSeconds(-5)"
           @keydown.right.prevent="stepSeconds(5)"
+          @keydown.down.prevent="stepSeconds(-10)"
+          @keydown.up.prevent="stepSeconds(10)"
+          @keydown.home.prevent="seekToTime(0)"
+          @keydown.end.prevent="seekToTime(effectiveDurationSec)"
+          @keydown.page-down.prevent="stepSeconds(-30)"
+          @keydown.page-up.prevent="stepSeconds(30)"
         >
           <div class="scrub-rail">
             <div
@@ -470,6 +477,26 @@
             </div>
           </button>
         </div>
+
+        <div
+          v-if="eventsTotal > detectionEvents.length"
+          class="truncation-notice"
+          data-testid="events-truncation-notice"
+          role="status"
+        >
+          <span class="mono tabular-nums">
+            {{ t('timeline.eventsTruncatedNotice', { count: detectionEvents.length, total: eventsTotal }) }}
+          </span>
+          <button
+            type="button"
+            class="btn o s pagination-btn"
+            data-testid="events-load-more-btn"
+            :disabled="isLoadingMoreEvents"
+            @click="loadMoreEvents"
+          >
+            {{ isLoadingMoreEvents ? t('timeline.loadingMoreEvents') : t('timeline.loadMoreEvents') }}
+          </button>
+        </div>
       </article>
 
       <article class="card rv" style="--i:5;">
@@ -479,7 +506,7 @@
           </span>
           <div style="flex: 1;">
             <h2>{{ t('timeline.segmentsList') }}</h2>
-            <p class="mono">{{ t('timeline.segmentsAvailable', { count: filteredRecordings.length }) }}</p>
+            <p class="mono tabular-nums">{{ recordingsRangeText }}</p>
           </div>
 
           <select class="sel mono" style="height: 34px; font-size: 12px;" v-model="recordingStatusFilter" :aria-label="t('timeline.segmentsList')">
@@ -489,7 +516,54 @@
           </select>
         </div>
 
-        <div class="segment-scroll-list">
+        <div class="segment-filters">
+          <label class="date-field">
+            <span>{{ t('timeline.dateFromLabel') }}</span>
+            <input
+              v-model="recordingsFrom"
+              type="date"
+              class="sel mono date-input"
+              data-testid="recordings-from-input"
+              :aria-label="t('timeline.dateFromLabel')"
+              :disabled="!hasCameras"
+              @change="onDateFilterChange"
+            />
+          </label>
+          <label class="date-field">
+            <span>{{ t('timeline.dateToLabel') }}</span>
+            <input
+              v-model="recordingsTo"
+              type="date"
+              class="sel mono date-input"
+              data-testid="recordings-to-input"
+              :aria-label="t('timeline.dateToLabel')"
+              :disabled="!hasCameras"
+              @change="onDateFilterChange"
+            />
+          </label>
+          <button
+            v-if="recordingsFrom || recordingsTo"
+            type="button"
+            class="btn o s pagination-btn"
+            @click="clearDateFilters"
+          >
+            {{ t('timeline.clearDateFilter') }}
+          </button>
+        </div>
+
+        <div v-if="isRecordingsLoading" class="empty-state">
+          {{ t('timeline.loadingRecordings') }}
+        </div>
+        <div v-else-if="recordingsError" class="empty-state error-state" style="text-align: center; padding: 16px;">
+          <p style="margin-bottom: 8px; color: var(--crit);">{{ recordingsError }}</p>
+          <button class="btn s o pagination-btn" type="button" @click="() => fetchRecordings()">
+            {{ t('timeline.retry') }}
+          </button>
+        </div>
+        <p v-else-if="filteredRecordings.length === 0" class="empty-state">
+          {{ t('timeline.emptyNoRecordings') }}
+        </p>
+        <div v-else class="segment-scroll-list">
           <button
             v-for="rec in filteredRecordings"
             :key="rec.id"
@@ -521,6 +595,30 @@
                 {{ rec.compressed_size_bytes ? `${t('timeline.compPrefix')}: ${formatBytes(rec.compressed_size_bytes)}` : t('timeline.notCompressed') }}
               </span>
             </div>
+          </button>
+        </div>
+
+        <div v-if="recordingsTotal > recordingsPageSize || recordingsPage > 1" class="pagination-bar">
+          <button
+            type="button"
+            class="btn o s pagination-btn"
+            data-testid="segments-prev-btn"
+            :disabled="recordingsPage <= 1 || isRecordingsLoading"
+            @click="goToRecordingsPage(recordingsPage - 1)"
+          >
+            {{ t('timeline.prevPage') }}
+          </button>
+          <span class="mono tabular-nums page-indicator">
+            {{ t('timeline.pageIndicator', { page: recordingsPage, totalPages: totalRecordingsPages }) }}
+          </span>
+          <button
+            type="button"
+            class="btn o s pagination-btn"
+            data-testid="segments-next-btn"
+            :disabled="recordingsPage >= totalRecordingsPages || isRecordingsLoading"
+            @click="goToRecordingsPage(recordingsPage + 1)"
+          >
+            {{ t('timeline.nextPage') }}
           </button>
         </div>
       </article>
@@ -830,6 +928,18 @@ const stepSeconds = (delta: number) => {
   playbackVideoRef.value.currentTime = newTime;
 };
 
+const seekToTime = (targetTime: number) => {
+  const clamped = Math.max(0, Math.min(effectiveDurationSec.value, targetTime));
+  if (playbackVideoRef.value) {
+    playbackVideoRef.value.currentTime = clamped;
+  }
+  currentTimeSec.value = clamped;
+};
+
+const formatElapsedValueText = computed(() => {
+  return `${formatSeconds(currentTimeSec.value)} / ${formatSeconds(effectiveDurationSec.value)}`;
+});
+
 const setPlaybackRate = (rate: number) => {
   playbackRate.value = rate;
   if (playbackVideoRef.value) {
@@ -959,10 +1069,14 @@ const downloadVideo = async () => {
   }
 };
 
-const loadPlaybackUrlForActive = async (recId: number, mode: "raw" | "compressed"): Promise<boolean> => {
+const loadPlaybackUrlForActive = async (
+  recId: number,
+  mode: "raw" | "compressed",
+  signal?: AbortSignal
+): Promise<boolean> => {
   isTicketLoading.value = true;
   try {
-    const result = await acquirePlaybackStream(recId, mode);
+    const result = await acquirePlaybackStream(recId, mode, signal);
     if (!result) return false;
     if (activeRecording.value?.id !== recId) return false;
     videoPlaybackUrl.value = result.streamUrl;
@@ -1070,47 +1184,187 @@ const retryPlayback = async () => {
   videoEl.load();
 };
 
-const fetchRecordings = async () => {
-  if (!selectedCamId.value) {
+let recordingsAbortController: AbortController | null = null;
+let recordingDetailAbortController: AbortController | null = null;
+let recordingsFetchSeq = 0;
+let selectRecordingSeq = 0;
+
+const isRecordingsLoading = ref(false);
+const recordingsError = ref<string | null>(null);
+const recordingsTotal = ref<number>(0);
+const recordingsPage = ref<number>(1);
+const recordingsPageSize = ref<number>(100);
+const recordingsFrom = ref<string>("");
+const recordingsTo = ref<string>("");
+const eventsTotal = ref<number>(0);
+const eventsPage = ref<number>(1);
+const isLoadingMoreEvents = ref<boolean>(false);
+
+const totalRecordingsPages = computed(() =>
+  Math.max(1, Math.ceil(recordingsTotal.value / Math.max(1, recordingsPageSize.value)))
+);
+
+const recordingsStartIndex = computed(() => {
+  if (recordings.value.length === 0 || recordingsTotal.value === 0) return 0;
+  return (recordingsPage.value - 1) * recordingsPageSize.value + 1;
+});
+
+const recordingsEndIndex = computed(() => {
+  if (recordings.value.length === 0 || recordingsTotal.value === 0) return 0;
+  return Math.min(recordingsTotal.value, recordingsStartIndex.value + recordings.value.length - 1);
+});
+
+const recordingsRangeText = computed(() => {
+  if (recordingsTotal.value > 0 && recordings.value.length > 0) {
+    return t("timeline.segmentsRange", {
+      start: recordingsStartIndex.value,
+      end: recordingsEndIndex.value,
+      total: recordingsTotal.value,
+    });
+  }
+  return t("timeline.segmentsAvailable", { count: filteredRecordings.value.length });
+});
+
+function toIsoBoundary(dateStr: string, endOfDay: boolean): string | null {
+  const trimmed = dateStr.trim();
+  if (!trimmed) return null;
+  const suffix = endOfDay ? "T23:59:59.999Z" : "T00:00:00.000Z";
+  const parsed = new Date(`${trimmed}${suffix}`);
+  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+}
+
+const fetchRecordings = async (targetPage?: number) => {
+  if (recordingsAbortController) {
+    recordingsAbortController.abort();
+  }
+  const abortCtrl = new AbortController();
+  recordingsAbortController = abortCtrl;
+  const currentSeq = ++recordingsFetchSeq;
+  const camId = selectedCamId.value;
+  const pageToFetch =
+    typeof targetPage === "number" && Number.isInteger(targetPage) && targetPage >= 1
+      ? targetPage
+      : recordingsPage.value;
+
+  if (!camId) {
     cancelPendingPlayback();
+    if (recordingDetailAbortController) {
+      recordingDetailAbortController.abort();
+      recordingDetailAbortController = null;
+    }
     videoPlaybackUrl.value = "";
     recordings.value = [];
+    recordingsTotal.value = 0;
+    recordingsPage.value = 1;
     activeRecording.value = null;
     activityWindows.value = [];
     detectionEvents.value = [];
+    eventsTotal.value = 0;
+    eventsPage.value = 1;
+    isRecordingsLoading.value = false;
+    recordingsError.value = null;
     return;
   }
+
+  isRecordingsLoading.value = true;
+  recordingsError.value = null;
+
   try {
-    const res = await apiFetch(`/api/recordings?camera_id=${selectedCamId.value}&limit=100`);
+    const params = new URLSearchParams({
+      camera_id: String(camId),
+      page: String(pageToFetch),
+      limit: String(recordingsPageSize.value),
+    });
+    const fromIso = toIsoBoundary(recordingsFrom.value, false);
+    const toIso = toIsoBoundary(recordingsTo.value, true);
+    if (fromIso) params.set("from", fromIso);
+    if (toIso) params.set("to", toIso);
+
+    const res = await apiFetch(`/api/recordings?${params.toString()}`, {
+      signal: abortCtrl.signal,
+    });
+    if (currentSeq !== recordingsFetchSeq || selectedCamId.value !== camId) return;
+
     if (res.ok) {
       const data = await res.json();
+      if (currentSeq !== recordingsFetchSeq || selectedCamId.value !== camId) return;
       recordings.value = data.recordings || [];
+      recordingsTotal.value = Number(data.total ?? recordings.value.length);
+      recordingsPage.value = Number(data.page ?? pageToFetch);
+      if (data.limit) recordingsPageSize.value = Number(data.limit);
 
-      if (recordings.value.length > 0 && !activeRecording.value) {
-        const healthySegment =
-          recordings.value.find(
-            (r: any) =>
-              isRecordingPlayable(r) &&
-              ((r.raw_size_bytes || 0) > 200000 || (r.compressed_size_bytes || 0) > 200000)
-          ) || recordings.value.find((r: any) => isRecordingPlayable(r));
+      if (recordings.value.length > 0) {
+        if (!activeRecording.value || activeRecording.value.camera_id !== camId) {
+          const healthySegment =
+            recordings.value.find(
+              (r: any) =>
+                isRecordingPlayable(r) &&
+                ((r.raw_size_bytes || 0) > 200000 || (r.compressed_size_bytes || 0) > 200000)
+            ) || recordings.value.find((r: any) => isRecordingPlayable(r));
 
-        if (healthySegment) {
-          await selectRecording(healthySegment);
-        } else {
-          videoError.value = t("timeline.noPlayableSegments");
+          if (healthySegment) {
+            await selectRecording(healthySegment);
+          } else {
+            videoError.value = t("timeline.noPlayableSegments");
+          }
         }
+      } else {
+        activeRecording.value = null;
+        videoPlaybackUrl.value = "";
+        activityWindows.value = [];
+        detectionEvents.value = [];
+        eventsTotal.value = 0;
+        eventsPage.value = 1;
       }
+    } else {
+      recordingsError.value = t("timeline.fetchRecordingsFailed");
     }
-  } catch {}
+  } catch (err: any) {
+    if (err?.name === "AbortError" || currentSeq !== recordingsFetchSeq) return;
+    recordingsError.value = t("timeline.fetchRecordingsFailed");
+  } finally {
+    if (currentSeq === recordingsFetchSeq) {
+      isRecordingsLoading.value = false;
+    }
+  }
+};
+
+const goToRecordingsPage = (page: number) => {
+  const clamped = Math.max(1, Math.min(totalRecordingsPages.value, page));
+  recordingsPage.value = clamped;
+  void fetchRecordings(clamped);
+};
+
+const onDateFilterChange = () => {
+  recordingsPage.value = 1;
+  void fetchRecordings(1);
+};
+
+const clearDateFilters = () => {
+  recordingsFrom.value = "";
+  recordingsTo.value = "";
+  recordingsPage.value = 1;
+  void fetchRecordings(1);
 };
 
 const selectRecording = async (rec: any) => {
+  if (recordingDetailAbortController) {
+    recordingDetailAbortController.abort();
+  }
+  const detailAbortCtrl = new AbortController();
+  recordingDetailAbortController = detailAbortCtrl;
+  const currentSelectSeq = ++selectRecordingSeq;
+
   cancelPendingPlayback();
   videoPlaybackUrl.value = "";
   activeRecording.value = rec;
   videoError.value = null;
   currentTimeSec.value = 0;
   videoDurationSec.value = rec.duration_sec || 60;
+  detectionEvents.value = [];
+  eventsTotal.value = 0;
+  eventsPage.value = 1;
+  isLoadingMoreEvents.value = false;
 
   if (!isRecordingPlayable(rec)) {
     videoError.value =
@@ -1136,21 +1390,27 @@ const selectRecording = async (rec: any) => {
   }
   streamMode.value = desiredMode;
 
-  await loadPlaybackUrlForActive(rec.id, desiredMode);
-  if (activeRecording.value?.id !== rec.id) return;
+  const playbackOk = await loadPlaybackUrlForActive(rec.id, desiredMode, detailAbortCtrl.signal);
+  if (!playbackOk || currentSelectSeq !== selectRecordingSeq || activeRecording.value?.id !== rec.id) return;
 
   try {
-    const res = await apiFetch(`/api/recordings/${rec.id}/activity-windows`);
-    if (res.ok && activeRecording.value?.id === rec.id) {
+    const res = await apiFetch(`/api/recordings/${rec.id}/activity-windows`, {
+      signal: detailAbortCtrl.signal,
+    });
+    if (currentSelectSeq !== selectRecordingSeq || activeRecording.value?.id !== rec.id) return;
+
+    if (res.ok) {
       const data = await res.json();
+      if (currentSelectSeq !== selectRecordingSeq || activeRecording.value?.id !== rec.id) return;
       activityWindows.value = data.windows || [];
       activityWindowsSource.value =
         data.windows_source || (activityWindows.value.length > 0 ? "indexed" : "unavailable");
-    } else if (activeRecording.value?.id === rec.id) {
+    } else {
       activityWindows.value = [];
       activityWindowsSource.value = "unavailable";
     }
-  } catch {
+  } catch (err: any) {
+    if (err?.name === "AbortError" || currentSelectSeq !== selectRecordingSeq) return;
     if (activeRecording.value?.id === rec.id) {
       activityWindows.value = [];
       activityWindowsSource.value = "unavailable";
@@ -1161,17 +1421,64 @@ const selectRecording = async (rec: any) => {
     const fromTime = encodeURIComponent(rec.started_at);
     const toTime = encodeURIComponent(rec.ended_at || new Date().toISOString());
     const resEvents = await apiFetch(
-      `/api/events?camera_id=${rec.camera_id}&from=${fromTime}&to=${toTime}&limit=100`
+      `/api/events?camera_id=${rec.camera_id}&from=${fromTime}&to=${toTime}&limit=100&page=1`,
+      { signal: detailAbortCtrl.signal }
     );
-    if (resEvents.ok && activeRecording.value?.id === rec.id) {
+    if (currentSelectSeq !== selectRecordingSeq || activeRecording.value?.id !== rec.id) return;
+
+    if (resEvents.ok) {
       const data = await resEvents.json();
+      if (currentSelectSeq !== selectRecordingSeq || activeRecording.value?.id !== rec.id) return;
       detectionEvents.value = data.events || [];
-    } else if (activeRecording.value?.id === rec.id) {
+      eventsTotal.value = Number(data.total ?? detectionEvents.value.length);
+      eventsPage.value = Number(data.page ?? 1);
+    } else {
       detectionEvents.value = [];
+      eventsTotal.value = 0;
     }
-  } catch {
+  } catch (err: any) {
+    if (err?.name === "AbortError" || currentSelectSeq !== selectRecordingSeq) return;
     if (activeRecording.value?.id === rec.id) {
       detectionEvents.value = [];
+      eventsTotal.value = 0;
+    }
+  }
+};
+
+const loadMoreEvents = async () => {
+  const rec = activeRecording.value;
+  if (!rec || isLoadingMoreEvents.value) return;
+  const currentSelectSeq = selectRecordingSeq;
+  const nextPage = eventsPage.value + 1;
+  const signal = recordingDetailAbortController?.signal;
+  isLoadingMoreEvents.value = true;
+  try {
+    const fromTime = encodeURIComponent(rec.started_at);
+    const toTime = encodeURIComponent(rec.ended_at || new Date().toISOString());
+    const resEvents = await apiFetch(
+      `/api/events?camera_id=${rec.camera_id}&from=${fromTime}&to=${toTime}&limit=100&page=${nextPage}`,
+      { signal }
+    );
+    if (currentSelectSeq !== selectRecordingSeq || activeRecording.value?.id !== rec.id) return;
+    if (resEvents.ok) {
+      const data = await resEvents.json();
+      if (currentSelectSeq !== selectRecordingSeq || activeRecording.value?.id !== rec.id) return;
+      const incoming: any[] = data.events || [];
+      const seen = new Set(detectionEvents.value.map((e) => e.id));
+      for (const ev of incoming) {
+        if (!seen.has(ev.id)) {
+          detectionEvents.value.push(ev);
+          seen.add(ev.id);
+        }
+      }
+      eventsTotal.value = Number(data.total ?? eventsTotal.value);
+      eventsPage.value = Number(data.page ?? nextPage);
+    }
+  } catch (err: any) {
+    if (err?.name === "AbortError" || currentSelectSeq !== selectRecordingSeq) return;
+  } finally {
+    if (currentSelectSeq === selectRecordingSeq) {
+      isLoadingMoreEvents.value = false;
     }
   }
 };
@@ -1186,21 +1493,33 @@ const seekToEvent = (ev: any) => {
 
 const onCameraChange = () => {
   cancelPendingPlayback();
+  if (recordingDetailAbortController) {
+    recordingDetailAbortController.abort();
+    recordingDetailAbortController = null;
+  }
   videoPlaybackUrl.value = "";
   activeRecording.value = null;
   videoError.value = null;
-  void fetchRecordings();
+  recordingsPage.value = 1;
+  recordingsTotal.value = 0;
+  detectionEvents.value = [];
+  eventsTotal.value = 0;
+  eventsPage.value = 1;
+  void fetchRecordings(1);
 };
 
 const onGlobalKeydown = (e: KeyboardEvent) => {
   const el = e.target as HTMLElement | null;
-  if (
+  const isEditable = Boolean(
     el &&
-    (el.tagName === "INPUT" ||
-      el.tagName === "SELECT" ||
-      el.tagName === "TEXTAREA" ||
-      el.isContentEditable)
-  ) {
+      (el.tagName === "INPUT" ||
+        el.tagName === "SELECT" ||
+        el.tagName === "TEXTAREA" ||
+        el.isContentEditable ||
+        el.closest("input, select, textarea, [contenteditable='true']"))
+  );
+  const hasOpenDialog = Boolean(document.querySelector("dialog[open], [role='dialog']"));
+  if (isEditable || hasOpenDialog) {
     return;
   }
   if ((e.key === "f" || e.key === "F") && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -1234,6 +1553,14 @@ onMounted(() => {
 
 onUnmounted(() => {
   cancelPendingPlayback();
+  if (recordingsAbortController) {
+    recordingsAbortController.abort();
+    recordingsAbortController = null;
+  }
+  if (recordingDetailAbortController) {
+    recordingDetailAbortController.abort();
+    recordingDetailAbortController = null;
+  }
   window.removeEventListener("keydown", onGlobalKeydown);
 });
 </script>
@@ -1627,5 +1954,64 @@ onUnmounted(() => {
   font-weight: 700;
   text-decoration: underline;
   text-underline-offset: 2px;
+}
+
+.truncation-notice {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--raised);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: var(--fs-xs);
+  color: var(--mu);
+}
+
+.segment-filters {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.date-field {
+  display: grid;
+  gap: 4px;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--mu);
+}
+
+.date-input {
+  min-height: 44px;
+  border-radius: 12px;
+  padding: 0 10px;
+  font-size: var(--fs-xs);
+}
+
+.pagination-bar {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.page-indicator {
+  font-size: var(--fs-xs);
+  color: var(--mu);
+}
+
+.pagination-btn {
+  min-height: 44px;
+  min-width: 44px;
 }
 </style>

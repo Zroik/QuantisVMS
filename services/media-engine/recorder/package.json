@@ -15,10 +15,7 @@
   "dependencies": {
     "dotenv": "^17.4.2",
     "ioredis": "^6.0.0",
-    "mysql2": "^3.24.6",
-    "pino": "^10.4.0",
-    "pino-pretty": "^13.0.0",
-    "zod": "^4.6.7"
+    "mysql2": "^3.24.6"
   },
   "devDependencies": {
     "@types/node": "^24.15.0",
@@ -26,4 +23,3 @@
     "vitest": "^4.0.0"
   }
 }
-

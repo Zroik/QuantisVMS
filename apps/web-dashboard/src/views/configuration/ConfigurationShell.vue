@@ -23,21 +23,26 @@
     </div>
 
     <div v-else class="cfg-grid">
-      <nav class="cfg-left" :aria-label="i18n.t('cfg.shell.sectionsAria')">
+      <nav class="cfg-left" role="tablist" :aria-label="i18n.t('cfg.shell.sectionsAria')">
         <button
-          v-for="tab in tabs"
+          v-for="(tab, idx) in tabs"
+          :id="'tab-' + tab.id"
           :key="tab.id"
           type="button"
+          role="tab"
+          :aria-selected="activeTab === tab.id"
+          :aria-controls="'panel-' + tab.id"
+          :tabindex="activeTab === tab.id ? 0 : -1"
           :class="['cfg-tab', activeTab === tab.id ? 'active' : '']"
-          :aria-current="activeTab === tab.id ? 'true' : undefined"
           @click="activeTab = tab.id"
+          @keydown="onTabKeydown($event, idx)"
         >
           <span>{{ i18n.t(tab.labelKey) }}</span>
           <i v-if="tabDirty(tab.sections)" class="dirty-dot" :aria-label="i18n.t('cfg.shell.modifiedBadge')"></i>
         </button>
       </nav>
 
-      <div class="cfg-right">
+      <div :id="'panel-' + activeTab" class="cfg-right" role="tabpanel" :aria-labelledby="'tab-' + activeTab">
         <p v-if="bannerMsg" class="q-banner" role="status">{{ bannerMsg }}</p>
         <p v-if="lastError" class="q-banner err" role="alert">{{ resolveErrorText(lastError) }}</p>
 
@@ -58,9 +63,23 @@
         />
 
         <div v-if="dirtyCount > 0" class="sv" role="region" :aria-label="i18n.t('cfg.shell.saveBarAria')">
-          <span class="sv-text">
-            {{ i18n.t("cfg.shell.unsavedChanges", { count: dirtyCount }) }}
-          </span>
+          <div class="sv-info">
+            <span class="sv-text">
+              {{ i18n.t("cfg.shell.unsavedChanges", { count: dirtyCount }) }}
+            </span>
+            <div v-if="!isValid" class="sv-invalid-list">
+              <span class="sv-invalid-title">{{ i18n.t('cfg.shell.invalidTitle') }}:</span>
+              <button
+                v-for="(errKey, field) in validationErrors"
+                :key="field"
+                type="button"
+                class="sv-err-link"
+                @click="goToInvalidField(String(field))"
+              >
+                {{ i18n.t(errKey) }}
+              </button>
+            </div>
+          </div>
           <div class="sv-actions">
             <button type="button" class="btn o" :disabled="isSaving" @click="isConfirmDiscardOpen = true">
               {{ i18n.t("cfg.actions.discard") }}
@@ -100,7 +119,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref, watch } from "vue";
+import { nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { onBeforeRouteLeave, useRoute } from "vue-router";
 import ConfirmDialog from "../../components/ui/ConfirmDialog.vue";
 import { useI18n } from "../../i18n/index.js";
@@ -128,6 +147,7 @@ const {
   lastError,
   dirtySections,
   dirtyCount,
+  validationErrors,
   isValid,
   loadFullConfig,
   save,
@@ -191,6 +211,56 @@ function showBanner(msg: string): void {
   setTimeout(() => {
     if (bannerMsg.value === msg) bannerMsg.value = "";
   }, 4000);
+}
+
+function onTabKeydown(e: KeyboardEvent, currentIndex: number): void {
+  let targetIndex = -1;
+  if (e.key === "ArrowDown" || e.key === "ArrowRight") {
+    e.preventDefault();
+    targetIndex = (currentIndex + 1) % tabs.length;
+  } else if (e.key === "ArrowUp" || e.key === "ArrowLeft") {
+    e.preventDefault();
+    targetIndex = (currentIndex - 1 + tabs.length) % tabs.length;
+  } else if (e.key === "Home") {
+    e.preventDefault();
+    targetIndex = 0;
+  } else if (e.key === "End") {
+    e.preventDefault();
+    targetIndex = tabs.length - 1;
+  }
+  if (targetIndex >= 0) {
+    const nextTab = tabs[targetIndex]!;
+    activeTab.value = nextTab.id;
+    nextTick(() => {
+      document.getElementById(`tab-${nextTab.id}`)?.focus();
+    });
+  }
+}
+
+function getFieldTab(field: string): TabId {
+  if (field.startsWith("compression") || field.startsWith("ai_engine") || field.startsWith("performance")) {
+    return "ai_compression";
+  }
+  if (field.startsWith("storage")) {
+    return "storage";
+  }
+  if (field.startsWith("recording") || field.startsWith("camera_streaming") || field.startsWith("network")) {
+    return "recording";
+  }
+  if (field.startsWith("security")) {
+    return "security";
+  }
+  return "general";
+}
+
+function goToInvalidField(field: string): void {
+  const tab = getFieldTab(field);
+  activeTab.value = tab;
+  nextTick(() => {
+    const invalidEl = document.querySelector<HTMLElement>("[aria-invalid='true']");
+    invalidEl?.focus();
+    invalidEl?.scrollIntoView({ behavior: "smooth", block: "center" });
+  });
 }
 
 function openCameraModal(camera: any | null): void {
@@ -288,6 +358,11 @@ onUnmounted(() => {
 .q-banner { padding: 12px 16px; border-radius: 14px; border: 1px solid var(--line); background: var(--raised); color: var(--good); font-weight: 600; font-size: var(--fs-sm); }
 .q-banner.err { color: var(--crit); }
 .sv { position: sticky; bottom: 20px; margin-inline: auto; width: min(680px, 100%); z-index: 20; display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; padding: 12px 18px; border-radius: 999px; background: var(--dock); color: var(--on-dock); border: 1px solid var(--rim); box-shadow: var(--sh); }
+.sv-info { display: flex; flex-direction: column; gap: 4px; }
+.sv-invalid-list { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: var(--fs-xs); }
+.sv-invalid-title { color: var(--crit); font-weight: 700; }
+.sv-err-link { background: none; border: none; padding: 0; color: var(--crit); text-decoration: underline; cursor: pointer; font: inherit; font-size: var(--fs-xs); }
+.sv-err-link:hover { opacity: 0.8; }
 .sv-text { font-weight: 600; font-size: var(--fs-sm); }
 .sv-actions { display: flex; gap: 8px; }
 .btn { min-height: 44px; }
@@ -296,6 +371,6 @@ onUnmounted(() => {
   .cfg-grid { grid-template-columns: 1fr; }
   .cfg-left { position: static; display: flex; overflow-x: auto; gap: 6px; }
   .cfg-tab { white-space: nowrap; flex-shrink: 0; }
-  .sv { bottom: 82px; border-radius: 20px; }
+  .sv { bottom: 84px; border-radius: 20px; }
 }
 </style>

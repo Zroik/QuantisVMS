@@ -12,8 +12,6 @@ All versions verified against official registries (npm, PyPI, GitHub releases, D
 | `reka-ui` | `2.11.0` | `npm view reka-ui version` | Headless primitive UI |
 | `lucide-vue-next` | `1.0.0` | `npm view lucide-vue-next version` | Icon set |
 | `hls.js` | `1.6.2` | `npm view hls.js version` | Fallback video streaming |
-| `@fontsource-variable/urbanist` | `5.3.0` | `npm view @fontsource-variable/urbanist version` | Self-hosted variable UI font (`D-007`) |
-| `@fontsource-variable/geist-mono` | `5.3.0` | `npm view @fontsource-variable/geist-mono version` | Self-hosted variable tabular-nums font (`D-007`) |
 
 ## Backend & Tooling Stack
 | Package | Verified Version | Verification Command | Notes |
@@ -26,7 +24,6 @@ All versions verified against official registries (npm, PyPI, GitHub releases, D
 | `ioredis` | `6.0.0` | `npm view ioredis version` | Redis client |
 | `mysql2` | `3.24.6` | `npm view mysql2 version` | MySQL parameterized client |
 | `zod` | `4.6.7` | `npm view zod version` | Schema validation |
-| `pino` | `10.4.0` | `npm view pino version` | Structured JSON logging |
 | `argon2` | `0.45.1` | `npm view argon2 version` | Password hashing |
 | `jsonwebtoken` | `9.0.3` | `npm view jsonwebtoken version` | JWT authentication |
 | `fast-xml-parser` | `5.12.1` | `npm view fast-xml-parser version` | Bounded entity-disabled ONVIF SOAP/WS-Discovery XML parser |
@@ -41,7 +38,7 @@ All versions verified against official registries (npm, PyPI, GitHub releases, D
 |---|---|---|---|
 | `python` | `3.12.9` / `3.14.4` (host) | `python --version` / `uv python list` | Python 3.12 pinned for worker (E4) |
 | `uv` | `0.12.12` | `uv --version` | Python packaging & venv manager |
-| `ultralytics` | `8.4.191` | `python -m pip index versions ultralytics` | YOLO26n inference & engine export |
+| `ultralytics` | `8.4.191` | `python -m pip index versions ultralytics` | Default shipped weights: `yolov8n.pt` (configurable via `AI_MODEL_NAME` / `MODEL_PATH`); inference & optional TensorRT `.engine` export |
 | `av` (PyAV) | `19.0.2` | `python -m pip index versions av` | FFmpeg video frame decoding |
 | `redis` | `8.1.0` | `python -m pip index versions redis` | Python Redis client |
 | `pymysql` | `1.2.3` | `python -m pip index versions pymysql` | MySQL connector |
@@ -56,6 +53,10 @@ All versions verified against official registries (npm, PyPI, GitHub releases, D
 | `MySQL` | `8.4.8` | Docker Hub / official release | MySQL 8.4 LTS InnoDB |
 | `Redis` | `7.4-alpine` | Docker Hub / official release | Cache, pubsub & queues |
 | `FFmpeg` (Host) | `8.1.1` (Gyan full build) | `ffmpeg -version` | NVENC (AV1, HEVC, H.264), cuvid, libvmaf |
-| `FFmpeg CUDA` (Container) | `vms-ffmpeg-cuda:8.1` (`nvidia/cuda:12.6.3-devel-ubuntu24.04` + FFmpeg `n8.1` + `libvmaf` `v3.0.0`) | `services/media-engine/Dockerfile.ffmpeg` | Local reproducible CUDA/NVENC + `libvmaf_cuda` build |
+| `FFmpeg CUDA` (Container) | `vms-ffmpeg-cuda:9.1` (`nvidia/cuda:12.8.1-devel-ubuntu24.04` + FFmpeg `9.1` + `libvmaf` `v3.2.1` + `nv-codec-headers` `13.1.15.0`) | `apps/api-server/Dockerfile.worker` (`ffmpeg-cli` / `worker` targets) | Local reproducible CUDA/NVENC + `libvmaf_cuda` build |
 | `Nginx` (Web Dashboard) | `nginxinc/nginx-unprivileged:1.27-alpine` | Docker Hub manifest | Non-root UID `101:101` reverse proxy on `:8080` |
+
+## Active Dashboard Routes & Default AI Weights
+- **Active Dashboard Routes** (`apps/web-dashboard/src/router/index.ts`): `/login` (public guest-only), `/live`, `/playback`, `/monitor`, `/vmaf`, and `/configuration` (admin-only), with legacy aliases (`/`, `/matrix`, `/timeline`, `/hardware`, `/settings`, and catch-all) redirecting to their canonical targets.
+- **Default AI Model Weights**: Ultralytics `yolov8n.pt` (provisioned with SHA-256 verification via `scripts/fetch-yolo-model.mjs` to `/data/models/yolov8n.pt`; configurable via `AI_MODEL_NAME` / `MODEL_PATH` in `docker-compose.yml` and `services/ai-vision-worker/src/main.py`).
 

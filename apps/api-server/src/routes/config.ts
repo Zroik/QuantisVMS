@@ -7,11 +7,13 @@ import {
   DEFAULT_CONFIG,
   FactoryResetPayloadSchema,
   PutConfigSectionsSchema,
+  extractPublicUiConfig,
 } from "../config/schemas.js";
 import { ConfigValidationError, systemConfigStore } from "../config/store.js";
 import {
   StorageContainmentError,
   getStorageBreakdown,
+  invalidateStorageBreakdownCache,
   listStorageSubdirectories,
   resolveContainedSubdir,
 } from "../config/storage-dirs.js";
@@ -71,18 +73,7 @@ configRouter.get("/ui-public", async (_req: Request, res: Response): Promise<voi
   } catch {
     res.json({
       success: true,
-      uiPublic: {
-        timezone: DEFAULT_CONFIG.general.timezone,
-        language: DEFAULT_CONFIG.general.language,
-        theme: DEFAULT_CONFIG.general.theme,
-        instanceName: DEFAULT_CONFIG.general.instanceName,
-        stunServer: DEFAULT_CONFIG.camera_streaming.stunServer,
-        snapshotFormat: DEFAULT_CONFIG.recording.snapshotFormat,
-        snapshotQuality: DEFAULT_CONFIG.recording.snapshotQuality,
-        snapshotOverlay: DEFAULT_CONFIG.recording.snapshotOverlay,
-        highWatermarkPct: DEFAULT_CONFIG.storage.highWatermarkPct,
-        criticalWatermarkPct: DEFAULT_CONFIG.storage.criticalWatermarkPct,
-      },
+      uiPublic: extractPublicUiConfig(DEFAULT_CONFIG),
     });
   }
 });
@@ -243,6 +234,9 @@ configRouter.post(
       const resolved = await resolveContainedSubdir(parsed.data.path, undefined, {
         createIfMissing: parsed.data.createIfMissing,
       });
+      if (parsed.data.createIfMissing) {
+        invalidateStorageBreakdownCache();
+      }
       res.json({
         success: true,
         valid: true,
@@ -294,6 +288,8 @@ async function handleTestNtp(req: Request, res: Response): Promise<void> {
     res.status(400).json({
       success: false,
       reachable: false,
+      mode: "diagnostic_probe",
+      clockAdjusted: false,
       server,
       error: `Blocked NTP server target: ${guardErr.message}`,
     });
@@ -307,6 +303,8 @@ async function handleTestNtp(req: Request, res: Response): Promise<void> {
     });
     res.json({
       success: true,
+      mode: "diagnostic_probe",
+      clockAdjusted: false,
       ...probe,
       server: probe.host,
       latencyMs: probe.rttMs,
@@ -315,6 +313,8 @@ async function handleTestNtp(req: Request, res: Response): Promise<void> {
     res.status(502).json({
       success: false,
       reachable: false,
+      mode: "diagnostic_probe",
+      clockAdjusted: false,
       server,
       error: `SNTP probe to ${server} failed: ${err?.message || "Unreachable"}`,
     });

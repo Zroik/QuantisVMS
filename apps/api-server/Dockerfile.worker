@@ -1,68 +1,97 @@
+# syntax=docker/dockerfile:1
 # Transcode Worker Multi-Stage Dockerfile
-# Stage 1 builds FFmpeg 8.1 + libvmaf 3.0 CUDA locally (Spec §2 E19: never redistribute nonfree build)
-# Stage 2 compiles @vms/api-server TypeScript worker
-# Stage 3 creates rootless UID 10001 CUDA runtime image
+# Builds FFmpeg 9.1 + libvmaf v3.2.1 (CUDA) + nv-codec-headers n13.1.15.0 locally
+# Targets:
+#   - ffmpeg-cli: standalone rootless FFmpeg/ffprobe 9.1 CUDA CLI image
+#   - worker (default): rootless UID 10001 Node 22 transcode worker
 
-FROM nvidia/cuda:12.4.1-devel-ubuntu22.04 AS ffmpeg-builder
-
+FROM nvidia/cuda:12.8.1-devel-ubuntu24.04@sha256:520292dbb4f755fd360766059e62956e9379485d9e073bbd2f6e3c20c270ed66 AS ffmpeg-builder
 ENV DEBIAN_FRONTEND=noninteractive
+ENV PATH="/usr/local/cuda/bin:$PATH"
+ENV PKG_CONFIG_PATH=/usr/local/lib/pkgconfig
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
-    cmake \
-    git \
-    meson \
-    ninja-build \
-    nasm \
-    yasm \
-    pkg-config \
-    libtool \
-    ca-certificates \
-    wget \
-    zlib1g-dev \
-    libssl-dev \
-    libx264-dev \
-    libx265-dev \
-    libnuma-dev \
-    libsvtav1-dev \
+    build-essential ca-certificates clang llvm curl git meson ninja-build \
+    nasm pkg-config python3 xxd xz-utils \
+    libdav1d-dev libgnutls28-dev libnuma-dev libopus-dev \
+    libsvtav1enc-dev libx264-dev libx265-dev zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /workspace
+WORKDIR /build
 
-RUN git clone --depth 1 -b n12.2.72.0 https://github.com/FFmpeg/nv-codec-headers.git && \
-    cd nv-codec-headers && make && make install
+RUN curl -fsSL --retry 3 -o headers.tar.gz \
+      https://github.com/FFmpeg/nv-codec-headers/releases/download/n13.1.15.0/nv-codec-headers-13.1.15.0.tar.gz \
+    && echo '52532ceade3d5c1af62624986f13cf01b63c910576b08c0c278756c5e4b41ad0  headers.tar.gz' | sha256sum -c - \
+    && mkdir headers && tar -xzf headers.tar.gz -C headers --strip-components=1 \
+    && make -C headers PREFIX=/usr/local install \
+    && pkg-config --exact-version=13.1.15.0.1 ffnvcodec \
+    && test -f /usr/local/include/ffnvcodec/dynlink_cuda.h \
+    && test -f /usr/local/include/ffnvcodec/dynlink_loader.h
 
-RUN git clone --depth 1 -b v3.0.0 https://github.com/Netflix/vmaf.git && \
-    cd vmaf/libvmaf && \
-    meson setup build \
-      --buildtype release \
-      -Denable_cuda=true \
-      -Denable_float=true \
-      -Dbuilt_in_models=true && \
-    ninja -vC build install && \
-    ldconfig
+RUN command -v nvcc && command -v bin2c && command -v xxd \
+    && git clone --depth 1 --branch v3.2.1 https://github.com/Netflix/vmaf.git \
+    && test "$(git -C vmaf rev-parse HEAD)" = f85a853692a8c730d0270cd733c8bb30b5b93b7c \
+    && cd vmaf/libvmaf \
+    && meson setup build --prefix=/usr/local --libdir=lib \
+         --default-library=shared --buildtype=release \
+         -Denable_cuda=true -Denable_nvcc=true -Denable_float=true \
+         -Dbuilt_in_models=true -Denable_tests=false -Denable_docs=false \
+    && ninja -C build && ninja -C build install \
+    && ldconfig \
+    && pkg-config --modversion libvmaf \
+    && test -f /usr/local/include/libvmaf/libvmaf_cuda.h
 
-RUN git clone --depth 1 -b release/8.1 https://github.com/FFmpeg/FFmpeg.git && \
-    cd FFmpeg && \
-    ./configure \
-      --prefix=/usr/local \
-      --enable-gpl \
-      --enable-version3 \
-      --enable-nonfree \
-      --enable-cuda-nvcc \
-      --enable-libnpp \
-      --enable-nvenc \
-      --enable-nvdec \
-      --enable-cuvid \
-      --enable-ffnvcodec \
-      --enable-libvmaf \
-      --enable-libx264 \
-      --enable-libx265 \
-      --enable-libsvtav1 \
-      --extra-cflags="-I/usr/local/cuda/include" \
-      --extra-ldflags="-L/usr/local/cuda/lib64" && \
-    make -j$(nproc) && \
-    make install
+RUN curl -fsSL --retry 3 -o ffmpeg.tar.xz \
+      https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz \
+    && echo '1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433  ffmpeg.tar.xz' | sha256sum -c - \
+    && tar -xJf ffmpeg.tar.xz \
+    && cd ffmpeg-9.1 \
+    && (./configure --prefix=/usr/local \
+         --enable-gpl --enable-version3 \
+         --enable-cuda-llvm --disable-cuda-nvcc \
+         --nvccflags='--cuda-path=/usr/local/cuda --cuda-gpu-arch=sm_75 -O2' \
+         --enable-ffnvcodec --enable-nvenc --enable-nvdec --enable-cuvid \
+         --enable-libvmaf --enable-libx264 --enable-libx265 --enable-libsvtav1 \
+         --enable-libdav1d --enable-libopus --enable-gnutls \
+         --disable-doc --disable-debug --disable-ffplay \
+         || { tail -n 100 ffbuild/config.log; exit 1; }) \
+    && for component in LIBVMAF_FILTER LIBVMAF_CUDA_FILTER SCALE_CUDA_FILTER \
+         HWUPLOAD_CUDA_FILTER AV1_NVENC_ENCODER HEVC_NVENC_ENCODER; do \
+         grep -Fx "#define CONFIG_$component 1" config_components.h || exit 1; \
+       done \
+    && make -j"$(nproc)" && make install
+
+FROM nvidia/cuda:12.8.1-runtime-ubuntu24.04@sha256:ebef3c171eeef0298e4eb2e4be843105edf3b8b0ac45e0b43acee358e8046867 AS media-runtime
+ENV DEBIAN_FRONTEND=noninteractive
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
+LABEL org.opencontainers.image.description="Quantis FFmpeg 9.1 CUDA media runtime" \
+      org.quantis.ffmpeg.version="9.1" \
+      org.quantis.libvmaf.tag="v3.2.1" \
+      org.quantis.libvmaf.commit="f85a853692a8c730d0270cd733c8bb30b5b93b7c" \
+      org.quantis.nv-codec-headers.tag="n13.1.15.0"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates libdav1d7 libgnutls30t64 libnuma1 libopus0 \
+    libsvtav1enc1d1 libx264-164 libx265-199 zlib1g \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 10001 appuser \
+    && useradd -u 10001 -g 10001 -m -s /usr/sbin/nologin appuser
+
+COPY --from=ffmpeg-builder /usr/local/bin/ffmpeg /usr/local/bin/ffprobe /usr/local/bin/
+COPY --from=ffmpeg-builder /usr/local/lib/libvmaf.so* /usr/local/lib/
+COPY scripts/check-ffmpeg.sh /usr/local/bin/check-ffmpeg.sh
+
+RUN chmod +x /usr/local/bin/check-ffmpeg.sh \
+    && ldconfig \
+    && ldd /usr/local/bin/ffmpeg /usr/local/bin/ffprobe /usr/local/lib/libvmaf.so.3 > /tmp/media-ldd \
+    && cat /tmp/media-ldd \
+    && ! grep -F 'not found' /tmp/media-ldd \
+    && rm /tmp/media-ldd \
+    && /usr/local/bin/check-ffmpeg.sh
+
+FROM media-runtime AS ffmpeg-cli
+USER 10001:10001
+ENTRYPOINT ["ffmpeg"]
 
 FROM node:22-bookworm-slim AS app-builder
 
@@ -81,41 +110,20 @@ COPY apps/api-server ./apps/api-server
 RUN pnpm --filter @vms/api-server run build \
     && pnpm --filter @vms/api-server deploy --prod --legacy /prod/api-server
 
-FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04
-
-ENV DEBIAN_FRONTEND=noninteractive
+FROM media-runtime AS worker
 ENV NODE_ENV=production
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl \
-    ca-certificates \
-    gnupg \
-    libx264-163 \
-    libx265-199 \
-    libnuma1 \
-    libsvtav1enc0 \
-    libnpp-12-4 \
+RUN apt-get update && apt-get install -y --no-install-recommends curl gnupg \
     && mkdir -p /etc/apt/keyrings \
-    && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg \
-    && echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" > /etc/apt/sources.list.d/nodesource.list \
+    && curl -fsSL -o /tmp/nodesource.asc https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
+    && gpg --batch --dearmor -o /etc/apt/keyrings/nodesource.gpg /tmp/nodesource.asc \
+    && rm /tmp/nodesource.asc \
+    && echo 'deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main' > /etc/apt/sources.list.d/nodesource.list \
     && apt-get update && apt-get install -y --no-install-recommends nodejs \
-    && rm -rf /var/lib/apt/lists/* \
-    && groupadd -g 10001 appuser \
-    && useradd -u 10001 -g 10001 -m -s /usr/sbin/nologin appuser
-
-COPY --from=ffmpeg-builder /usr/local /usr/local
-RUN ldconfig
-
-COPY scripts/check-ffmpeg.sh /usr/local/bin/check-ffmpeg.sh
-RUN chmod +x /usr/local/bin/check-ffmpeg.sh
-
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /app/apps/api-server
-COPY --from=app-builder /prod/api-server ./
-
-RUN mkdir -p /data/raw /data/compressed /data/tmp /data/models \
-    && chown -R 10001:10001 /app /data
-
+COPY --from=app-builder --chown=10001:10001 /prod/api-server ./
+RUN mkdir -p /data/raw /data/compressed /data/tmp /data/models /scratch \
+    && chown -R 10001:10001 /app /data /scratch
 USER 10001:10001
-
 ENTRYPOINT []
 CMD ["node", "dist/worker.js"]

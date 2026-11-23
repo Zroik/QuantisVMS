@@ -160,5 +160,37 @@ describe("Gate G4.3: Status Transition State Machine (Spec §7, Gate G4.3)", () 
 
     await pool.query("DELETE FROM recordings WHERE id = ?", [rec4Id]);
   });
+
+  it("item 5: supports RAW -> SKIPPED and QUEUED -> SKIPPED for missing source files on healthy mount (BACKEND-004)", async () => {
+    const [recRawRes] = await pool.query<any>(
+      `INSERT INTO recordings (camera_id, started_at, raw_path, status)
+       VALUES (?, NOW(3), 'data/raw/transition_test_raw_skip.mp4', 'RAW')`,
+      [testCamId]
+    );
+    const rawId = recRawRes.insertId;
+
+    const [recQueuedRes] = await pool.query<any>(
+      `INSERT INTO recordings (camera_id, started_at, raw_path, status)
+       VALUES (?, NOW(3), 'data/raw/transition_test_queued_skip.mp4', 'QUEUED')`,
+      [testCamId]
+    );
+    const queuedId = recQueuedRes.insertId;
+
+    try {
+      const tRawSkip = await transitionRecordingStatus(pool, rawId, "SKIPPED", {
+        failure_reason: "Source raw file missing on healthy storage mount (ENOENT)",
+      });
+      expect(tRawSkip.previousStatus).toBe("RAW");
+      expect(tRawSkip.currentStatus).toBe("SKIPPED");
+
+      const tQueuedSkip = await transitionRecordingStatus(pool, queuedId, "SKIPPED", {
+        failure_reason: "Source raw file missing on healthy storage mount (ENOENT)",
+      });
+      expect(tQueuedSkip.previousStatus).toBe("QUEUED");
+      expect(tQueuedSkip.currentStatus).toBe("SKIPPED");
+    } finally {
+      await pool.query("DELETE FROM recordings WHERE id IN (?, ?)", [rawId, queuedId]);
+    }
+  });
 });
 

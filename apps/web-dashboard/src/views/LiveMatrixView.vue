@@ -36,18 +36,43 @@
         </div>
       </div>
 
-      <button
-        type="button"
-        @click="showTogglePanel = !showTogglePanel"
-        class="btn o"
-        :class="{ active: showTogglePanel }"
-        :title="t('matrix.aiFilterTooltip')"
-      >
-        <svg viewBox="0 0 24 24">
-          <path d="M3 4a1 1 0 011-1h16a1 1 0 011 1v2.586a1 1 0 01-.293.707l-6.414 6.414a1 1 0 00-.293.707V17l-4 4v-6.586a1 1 0 00-.293-.707L3.293 7.293A1 1 0 013 6.586V4z" />
-        </svg>
-        <span>{{ t('matrix.aiFilter') }}</span>
-      </button>
+      <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+        <button
+          v-if="authStore.isAdmin"
+          type="button"
+          class="btn o rec-btn"
+          :class="{ on: recordingEnabled === true }"
+          :aria-pressed="recordingEnabled === true"
+          :disabled="recordingBusy"
+          :title="recordingEnabled ? t('matrix.stopRecordingTooltip') : t('matrix.startRecordingTooltip')"
+          @click="requestRecordingToggle"
+        >
+          <svg
+            viewBox="0 0 24 24"
+            aria-hidden="true"
+            style="width: 18px; height: 18px"
+            :fill="recordingEnabled === true ? 'currentColor' : 'none'"
+            stroke="currentColor"
+            stroke-width="2"
+          >
+            <circle cx="12" cy="12" r="7" />
+          </svg>
+          <span>{{ recordingEnabled === true ? t('matrix.recordingOn') : t('matrix.recordingOff') }}</span>
+        </button>
+        <span v-if="recordingError" class="rec-error" role="alert">{{ recordingError }}</span>
+        <button
+          type="button"
+          @click="showTogglePanel = !showTogglePanel"
+          class="btn o"
+          :class="{ active: showTogglePanel }"
+          :title="t('matrix.aiFilterTooltip')"
+        >
+          <svg viewBox="0 0 24 24">
+            <path d="M3 4a1 1 0 011-1h16a1 1 0 011 1v2.586a1 1 0 01-.293.707l-6.414 6.414a1 1 0 00-.293.707V17l-4 4v-6.586a1 1 0 00-.293-.707L3.293 7.293A1 1 0 013 6.586V4z" />
+          </svg>
+          <span>{{ t('matrix.aiFilter') }}</span>
+        </button>
+      </div>
     </div>
 
     <div class="matrix-layout" :class="{ 'with-panel': showTogglePanel && activeCamera }">
@@ -106,6 +131,13 @@
                   </svg>
                   <span class="mono" style="font-size:10px">ONVIF</span>
                 </button>
+                <span
+                  v-if="recordingEnabled === true && isCameraEnabled(camera)"
+                  class="rec-pill mono"
+                  aria-label="REC"
+                >
+                  <i class="rec-dot" aria-hidden="true"></i>REC
+                </span>
                 <span
                   v-if="isCameraEnabled(camera) && tileStates[camera.id] === 'streaming'"
                   class="pill"
@@ -200,6 +232,18 @@
         </article>
       </div>
     </div>
+
+    <ConfirmDialog
+      :open="showStopRecordingDialog"
+      :title="t('matrix.stopRecordingTitle')"
+      :description="t('matrix.stopRecordingDesc')"
+      :confirm-label="t('matrix.stopRecordingConfirm')"
+      :cancel-label="t('common.cancel')"
+      destructive
+      :loading="recordingBusy"
+      @confirm="applyRecordingToggle(false)"
+      @cancel="showStopRecordingDialog = false"
+    />
   </div>
 </template>
 
@@ -207,9 +251,11 @@
 import { ref, computed, onMounted, onUnmounted, watch } from "vue";
 import { Camera as CameraIcon, X as XIcon } from "lucide-vue-next";
 import Skeleton from "../components/ui/Skeleton.vue";
+import ConfirmDialog from "../components/ui/ConfirmDialog.vue";
 import VideoPlayer from "../components/VideoPlayer.vue";
 import ClassTogglePanel from "../components/ClassTogglePanel.vue";
 import CameraControlPanel from "../components/CameraControlPanel.vue";
+import { apiClient } from "../services/apiClient.js";
 import { useAuthStore } from "../stores/auth.js";
 import { useCamerasStore, type Camera } from "../stores/cameras.js";
 import { useSocketStore } from "../stores/socket.js";
@@ -233,6 +279,111 @@ const setTileState = (camId: number, state: "connecting" | "streaming" | "offlin
 
 const streamingTileCount = computed(
   () => Object.values(tileStates.value).filter((st) => st === "streaming").length
+);
+
+const recordingEnabled = ref<boolean | null>(null);
+const recordingBusy = ref<boolean>(false);
+const showStopRecordingDialog = ref<boolean>(false);
+const recordingError = ref<string | null>(null);
+let recordingReqSeq = 0;
+
+const fetchRecordingState = async () => {
+  const seq = ++recordingReqSeq;
+  recordingBusy.value = true;
+  try {
+    const res = await apiClient.rawFetch("/api/recordings/recording-state");
+    if (seq !== recordingReqSeq) return;
+    if (!res.ok) {
+      recordingError.value = t("matrix.recordingUpdateFailed");
+      return;
+    }
+    const data = await res.json();
+    if (seq !== recordingReqSeq) return;
+    recordingEnabled.value = Boolean(data.enabled);
+    recordingError.value = null;
+  } catch {
+    if (seq === recordingReqSeq) {
+      recordingError.value = t("matrix.recordingUpdateFailed");
+    }
+  } finally {
+    if (seq === recordingReqSeq) {
+      recordingBusy.value = false;
+    }
+  }
+};
+
+const applyRecordingToggle = async (enabled: boolean) => {
+  const seq = ++recordingReqSeq;
+  showStopRecordingDialog.value = false;
+  recordingBusy.value = true;
+  recordingError.value = null;
+  try {
+    const res = await apiClient.rawFetch("/api/recordings/recording-state", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled }),
+    });
+    if (seq !== recordingReqSeq) return;
+    if (!res.ok) {
+      recordingError.value = t("matrix.recordingUpdateFailed");
+      return;
+    }
+    const data = await res.json();
+    if (seq !== recordingReqSeq) return;
+    recordingEnabled.value = Boolean(data.enabled);
+    if (data.recorder_acknowledged === false) {
+      recordingError.value = t("matrix.recordingUpdateFailed");
+    }
+  } catch {
+    if (seq === recordingReqSeq) {
+      recordingError.value = t("matrix.recordingUpdateFailed");
+    }
+  } finally {
+    if (seq === recordingReqSeq) {
+      recordingBusy.value = false;
+    }
+  }
+};
+
+const requestRecordingToggle = () => {
+  if (recordingBusy.value) return;
+  if (recordingEnabled.value === null) {
+    void fetchRecordingState();
+    return;
+  }
+  if (recordingEnabled.value) {
+    showStopRecordingDialog.value = true;
+    return;
+  }
+  void applyRecordingToggle(true);
+};
+
+watch(
+  () => authStore.isAdmin,
+  (isAdmin) => {
+    if (isAdmin && recordingEnabled.value === null && !recordingBusy.value) {
+      void fetchRecordingState();
+    }
+  }
+);
+
+watch(
+  () => socketStore.recordingEnabled,
+  (enabled) => {
+    if (typeof enabled === "boolean") {
+      recordingEnabled.value = enabled;
+      recordingError.value = null;
+    }
+  }
+);
+
+watch(
+  () => socketStore.isConnected,
+  (connected) => {
+    if (connected && authStore.isAdmin && !recordingBusy.value) {
+      void fetchRecordingState();
+    }
+  }
 );
 
 const resolveCameraBoxes = (camera: Camera) => {
@@ -310,6 +461,7 @@ watch(
 );
 
 onMounted(async () => {
+  if (authStore.isAdmin) void fetchRecordingState();
   await camerasStore.fetchCameras();
   if (camerasStore.cameras.length === 3) {
     gridCols.value = 3;
@@ -529,5 +681,52 @@ onUnmounted(() => {
   color: var(--text);
   font-weight: 600;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.rec-btn.on {
+  background: var(--crit);
+  color: var(--oi);
+  box-shadow: inset 0 0 0 1px transparent;
+}
+
+.rec-btn.on:hover {
+  background: var(--crit);
+  opacity: 0.9;
+}
+
+.rec-btn:disabled {
+  opacity: 0.55;
+  cursor: progress;
+}
+
+@media (pointer: coarse) {
+  .rec-btn {
+    min-height: 44px;
+  }
+}
+
+.rec-error {
+  font-size: 12px;
+  color: var(--warn);
+}
+
+.rec-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  background: var(--crit);
+  color: var(--oi);
+}
+
+.rec-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
 }
 </style>

@@ -2,6 +2,8 @@
 setlocal
 cd /d "%~dp0"
 title Quantis Starter
+set "BUILD_FLAG="
+if /I "%~1"=="--build" set "BUILD_FLAG=--build"
 echo ========================================================
 echo                  QUANTIS - STARTER
 echo ========================================================
@@ -38,9 +40,9 @@ if %ERRORLEVEL% EQU 0 (
 echo [3/3] Starting Quantis Docker Compose services...
 where docker >nul 2>nul
 if %ERRORLEVEL% EQU 0 (
-    docker compose up -d
+    docker compose up -d %BUILD_FLAG%
 ) else (
-    wsl bash -c "docker compose up -d"
+    wsl bash -c "docker compose up -d %BUILD_FLAG%"
 )
 
 echo.

@@ -1,6 +1,14 @@
 /**
- * Centralized MediaMTX API client with timeouts and unified secret management (Spec §6.4, B-M18).
+ * Centralized MediaMTX API client with timeouts, configurable RTSP transport,
+ * and unified secret management (Spec §6.4, B-M18, HIGH-18).
  */
+
+export type RtspTransportMode = "tcp" | "udp";
+
+export interface SyncMediaMtxOptions {
+  customSource?: string;
+  rtspTransport?: RtspTransportMode;
+}
 
 export function getMediaMtxAuthHeader(): string | null {
   const mediamtxSecret = process.env.MEDIAMTX_AUTH_SECRET;
@@ -20,16 +28,50 @@ export function getMediaMtxApiBaseUrl(): string {
   return `http://${host}:${port}`;
 }
 
-export async function syncCameraToMediaMTX(camId: number, customSource?: string): Promise<boolean> {
+async function resolveDefaultRtspTransport(): Promise<RtspTransportMode> {
+  try {
+    const { systemConfigStore } = await import("../config/store.js");
+    const streaming = await systemConfigStore.getSection("camera_streaming");
+    return streaming.defaultTransport === "udp" ? "udp" : "tcp";
+  } catch {
+    return "tcp";
+  }
+}
+
+function isRtspProxySource(source: string): boolean {
+  try {
+    const host = new URL(source).hostname.toLowerCase();
+    return host === "rtsp-proxy" || host === "vms-rtsp-proxy";
+  } catch {
+    return true;
+  }
+}
+
+export async function syncCameraToMediaMTX(
+  camId: number,
+  options?: string | SyncMediaMtxOptions
+): Promise<boolean> {
+  if (!Number.isInteger(camId) || camId <= 0) return false;
+
   const baseUrl = getMediaMtxApiBaseUrl();
   const authHeader = getMediaMtxAuthHeader();
   if (!authHeader && process.env.NODE_ENV === "production") return false;
-  const source = customSource || `rtsp://rtsp-proxy:8555/cam${camId}`;
+
+  const customSource = typeof options === "string" ? options : options?.customSource;
+  const explicitTransport = typeof options === "object" ? options?.rtspTransport : undefined;
+  const source = customSource?.trim() || `rtsp://rtsp-proxy:8555/cam${camId}`;
+
+  // rtsp-proxy only frames RTP over TCP interleaved channels; never negotiate UDP on that hop.
+  const resolvedTransport: RtspTransportMode = isRtspProxySource(source)
+    ? "tcp"
+    : explicitTransport === "udp" || explicitTransport === "tcp"
+      ? explicitTransport
+      : await resolveDefaultRtspTransport();
 
   const body = JSON.stringify({
     source,
     sourceOnDemand: false,
-    rtspTransport: "tcp",
+    rtspTransport: resolvedTransport,
   });
 
   const headers: Record<string, string> = { "Content-Type": "application/json" };

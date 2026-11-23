@@ -20,6 +20,7 @@ export const useAuthStore = defineStore("auth", () => {
   const user = ref<User | null>(null);
   const isLoading = ref<boolean>(false);
   const error = ref<string | null>(null);
+  let authEpoch = 0;
 
   const isAuthenticated = computed(() => Boolean(token.value));
   const isAdmin = computed(() => user.value?.role === "admin");
@@ -29,8 +30,11 @@ export const useAuthStore = defineStore("auth", () => {
   };
 
   const clearAuth = () => {
+    authEpoch++;
+    refreshPromise = null;
     token.value = null;
     user.value = null;
+    error.value = null;
     for (const fn of sessionCleanupListeners) {
       try {
         fn();
@@ -39,6 +43,7 @@ export const useAuthStore = defineStore("auth", () => {
   };
 
   const login = async (username: string, password: string): Promise<boolean> => {
+    const opEpoch = ++authEpoch;
     isLoading.value = true;
     error.value = null;
     try {
@@ -54,19 +59,26 @@ export const useAuthStore = defineStore("auth", () => {
 
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
-        error.value = data.error || data.message || "Authentication failed";
+        if (opEpoch === authEpoch) {
+          error.value = data.error || data.message || "Authentication failed";
+        }
         return false;
       }
 
       const data = await res.json();
+      if (opEpoch !== authEpoch) return false;
       setTokens(data.accessToken);
       user.value = data.user;
       return true;
     } catch (err: any) {
-      error.value = err.message || "Network error during login";
+      if (opEpoch === authEpoch) {
+        error.value = err.message || "Network error during login";
+      }
       return false;
     } finally {
-      isLoading.value = false;
+      if (opEpoch === authEpoch) {
+        isLoading.value = false;
+      }
     }
   };
 
@@ -74,7 +86,8 @@ export const useAuthStore = defineStore("auth", () => {
 
   const refreshAccessToken = async (transport: HttpTransportPort = fetch): Promise<boolean> => {
     if (refreshPromise) return refreshPromise;
-    refreshPromise = (async () => {
+    const opEpoch = authEpoch;
+    const pending = (async () => {
       try {
         const res = await transport("/api/auth/refresh", {
           method: "POST",
@@ -86,26 +99,39 @@ export const useAuthStore = defineStore("auth", () => {
         });
 
         if (!res.ok) {
-          clearAuth();
+          if (opEpoch === authEpoch) {
+            clearAuth();
+          }
           return false;
         }
 
         const data = await res.json();
+        if (opEpoch !== authEpoch) {
+          return false;
+        }
+        if (typeof data?.accessToken !== "string" || data.accessToken.length === 0) {
+          clearAuth();
+          return false;
+        }
         setTokens(data.accessToken);
         return true;
       } catch {
         return false;
       }
     })();
+    refreshPromise = pending;
     try {
-      return await refreshPromise;
+      return await pending;
     } finally {
-      refreshPromise = null;
+      if (refreshPromise === pending) {
+        refreshPromise = null;
+      }
     }
   };
 
   const fetchCurrentUser = async (): Promise<boolean> => {
     if (!token.value) return false;
+    const opEpoch = authEpoch;
     try {
       let res = await fetch("/api/auth/me", {
         headers: {
@@ -115,8 +141,9 @@ export const useAuthStore = defineStore("auth", () => {
       });
 
       if (res.status === 401) {
+        if (opEpoch !== authEpoch) return false;
         const refreshed = await refreshAccessToken();
-        if (!refreshed) return false;
+        if (!refreshed || opEpoch !== authEpoch || !token.value) return false;
         res = await fetch("/api/auth/me", {
           headers: {
             Authorization: `Bearer ${token.value}`,
@@ -127,6 +154,7 @@ export const useAuthStore = defineStore("auth", () => {
 
       if (!res.ok) return false;
       const data = await res.json();
+      if (opEpoch !== authEpoch || !token.value || !data?.user) return false;
       user.value = data.user;
       return true;
     } catch {
@@ -135,6 +163,7 @@ export const useAuthStore = defineStore("auth", () => {
   };
 
   const logout = async () => {
+    clearAuth();
     await fetch("/api/auth/logout", {
       method: "POST",
       credentials: "include",
@@ -143,7 +172,6 @@ export const useAuthStore = defineStore("auth", () => {
         "X-Requested-With": "XMLHttpRequest",
       },
     }).catch(() => {});
-    clearAuth();
   };
 
   return {

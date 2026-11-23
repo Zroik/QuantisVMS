@@ -11,7 +11,8 @@ import {
 import { migrateUp } from "./db/migrator.js";
 import { applyServiceTableGrants } from "./db/privileges.js";
 import { getDbPool, closeDbPool } from "./db/connection.js";
-import { closeRedisClients } from "./redis/client.js";
+import { getRedisSubClient, closeRedisClients } from "./redis/client.js";
+import { subscribeConfigInvalidation, systemConfigStore } from "./config/store.js";
 import { assertSecureConfig } from "./config/validate.js";
 
 dotenv.config({ path: path.resolve(process.cwd(), ".env"), quiet: true });
@@ -19,6 +20,37 @@ dotenv.config({ path: path.resolve(process.cwd(), "../.env"), quiet: true });
 dotenv.config({ path: path.resolve(process.cwd(), "../../.env"), quiet: true });
 
 export const API_SERVER_VERSION = "1.0.0";
+
+let projectionReconcilerTimer: ReturnType<typeof setInterval> | null = null;
+let projectionReconcileInFlight = false;
+
+export function startCameraProjectionReconciler(intervalMs: number = 60_000): void {
+  if (projectionReconcilerTimer) return;
+  projectionReconcilerTimer = setInterval(async () => {
+    if (projectionReconcileInFlight) return;
+    projectionReconcileInFlight = true;
+    try {
+      const { getRedisClient } = await import("./redis/client.js");
+      const { CameraProvisioningService } = await import("./cameras/provisioning.service.js");
+      const provisioning = new CameraProvisioningService(getDbPool(), getRedisClient());
+      await provisioning.reconcileCameraProjections({ maxAttempts: 1, retryBaseDelayMs: 0 });
+    } catch (err: any) {
+      console.warn(
+        `[API Server] Periodic camera projection reconciliation skipped: ${err?.message || "unknown error"}`
+      );
+    } finally {
+      projectionReconcileInFlight = false;
+    }
+  }, intervalMs);
+  projectionReconcilerTimer.unref?.();
+}
+
+export function stopCameraProjectionReconciler(): void {
+  if (projectionReconcilerTimer) {
+    clearInterval(projectionReconcilerTimer);
+    projectionReconcilerTimer = null;
+  }
+}
 
 export function getHealthStatus(): { status: string; timestamp: string } {
   return {
@@ -64,8 +96,7 @@ export async function startServer(port: number = Number(process.env.PORT) || 300
         console.log(`[API Server] Applied migrations: ${applied.join(", ")}`);
       }
       await applyServiceTableGrants(pool).catch(() => {});
-      const { systemConfigStore } = await import("./config/store.js");
-      await systemConfigStore.syncRuntimeSettings().catch(() => {});
+      await systemConfigStore.syncRuntimeSettings().catch(() => null);
 
       const [userRows] = await pool.query<any[]>("SELECT id FROM users LIMIT 1");
       if (userRows.length === 0) {
@@ -105,49 +136,7 @@ export async function startServer(port: number = Number(process.env.PORT) || 300
         console.log(`[API Server] Seeded initial admin user: ${defaultUser}`);
       }
 
-      // Sync active root cameras ONLY (excluding split child slices and archived cameras)
-      try {
-        const { deriveCredentialKey, decryptRtspUrl, encodeEncryptedRtspForRedis } = await import(
-          "./crypto/credentials.js"
-        );
-        const { getRedisClient } = await import("./redis/client.js");
-        const { syncCameraToMediaMTX } = await import("./mediamtx/client.js");
-        const redis = getRedisClient();
-        const key = deriveCredentialKey();
-        const [cams] = await pool.query<any[]>(
-          `SELECT id, rtsp_url_enc
-           FROM cameras
-           WHERE enabled = 1
-             AND parent_camera_id IS NULL
-             AND archived_at IS NULL`
-        );
-
-        for (const c of cams) {
-          if (c.rtsp_url_enc) {
-            try {
-              const encBuf = Buffer.from(c.rtsp_url_enc);
-              decryptRtspUrl(encBuf, key);
-              await redis.set(`cam:${c.id}:rtsp_url`, encodeEncryptedRtspForRedis(encBuf));
-              let synced = false;
-              for (let attempt = 1; attempt <= 5 && !synced; attempt++) {
-                synced = await syncCameraToMediaMTX(c.id);
-                if (!synced && attempt < 5) {
-                  await new Promise((r) => setTimeout(r, 500 * Math.pow(2, attempt - 1)));
-                }
-              }
-              if (synced) {
-                console.log(`[API Server] Synced camera ${c.id} to Redis & MediaMTX`);
-              } else {
-                console.warn(`[API Server] Camera ${c.id} saved to Redis, but MediaMTX sync failed`);
-              }
-            } catch (e: any) {
-              console.warn(`[API Server] Error syncing camera ${c.id}:`, e.message);
-            }
-          }
-        }
-      } catch (e) {
-        console.warn("[API Server] Warning syncing cameras to Redis / MediaMTX:", e);
-      }
+      // Defer MediaMTX sync until after server.listen() so /internal/mediamtx/auth is reachable
     } catch (err) {
       console.error(`[API Server] Migration / seed error:`, err);
       if (process.env.NODE_ENV === "production") {
@@ -160,6 +149,13 @@ export async function startServer(port: number = Number(process.env.PORT) || 300
   const server = http.createServer(app);
   const io = setupSocketGateway(server);
   app.set("io", io);
+  const unsubscribeConfigInvalidation = subscribeConfigInvalidation(
+    systemConfigStore,
+    getRedisSubClient(),
+    () => {
+      void systemConfigStore.syncRuntimeSettings().catch(() => null);
+    }
+  );
   startHardwareTelemetryBroadcaster(2000);
 
   let shuttingDown = false;
@@ -168,6 +164,8 @@ export async function startServer(port: number = Number(process.env.PORT) || 300
     shuttingDown = true;
     console.log(`[API Server] ${signal} received; shutting down gracefully...`);
     stopHardwareTelemetryBroadcaster();
+    stopCameraProjectionReconciler();
+    unsubscribeConfigInvalidation();
     try {
       io.close();
     } catch {}
@@ -197,6 +195,23 @@ export async function startServer(port: number = Number(process.env.PORT) || 300
   return new Promise<{ server: http.Server; io: any; port: number }>((resolve) => {
     server.listen(port, bindHost, () => {
       console.log(`[API Server] Listening on ${bindHost}:${port} (v${API_SERVER_VERSION})`);
+      if (dbConnected) {
+        void (async () => {
+          try {
+            const { getRedisClient } = await import("./redis/client.js");
+            const { CameraProvisioningService } = await import("./cameras/provisioning.service.js");
+            const bootStreaming = await systemConfigStore.getSection("camera_streaming").catch(() => null);
+            const provisioning = new CameraProvisioningService(pool, getRedisClient());
+            await provisioning.syncActiveRootCamerasOnBoot({
+              rtspTransport: bootStreaming?.defaultTransport,
+            });
+          } catch (e) {
+            console.warn("[API Server] Warning syncing cameras to Redis / MediaMTX:", e);
+          } finally {
+            startCameraProjectionReconciler(60_000);
+          }
+        })();
+      }
       resolve({ server, io, port });
     });
   });

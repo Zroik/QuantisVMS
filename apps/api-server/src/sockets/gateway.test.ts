@@ -214,5 +214,80 @@ describe("Gate G3.5: Socket.IO Gateway Authentication & Room-based Detections", 
 
     socket.disconnect();
   });
+
+  it("SEC-001: enforces archived/disabled RBAC on join:camera and delegates ai:toggle_class cleanly", async () => {
+    const [archCamRes] = await pool.query<any>(
+      `INSERT INTO cameras (name, rtsp_url_enc, rtsp_host, enabled, archived_at, active_yolo_classes)
+       VALUES ('Archived Socket Cam', 0x1234, '127.0.0.1:554', 0, UTC_TIMESTAMP(3), '[]')`
+    );
+    const archivedCamId = Number(archCamRes.insertId);
+
+    const [disabledCamRes] = await pool.query<any>(
+      `INSERT INTO cameras (name, rtsp_url_enc, rtsp_host, enabled, active_yolo_classes)
+       VALUES ('Disabled Socket Cam', 0x1234, '127.0.0.1:554', 0, '[]')`
+    );
+    const disabledCamId = Number(disabledCamRes.insertId);
+
+    const viewerSocket: ClientSocketType = ClientSocket(`http://127.0.0.1:${serverPort}`, {
+      auth: { token: validToken },
+      transports: ["websocket"],
+      reconnection: false,
+    });
+    const adminSocket: ClientSocketType = ClientSocket(`http://127.0.0.1:${serverPort}`, {
+      auth: { token: adminToken },
+      transports: ["websocket"],
+      reconnection: false,
+    });
+
+    try {
+      await Promise.all([
+        new Promise<void>((resolve) => viewerSocket.on("connect", () => resolve())),
+        new Promise<void>((resolve) => adminSocket.on("connect", () => resolve())),
+      ]);
+
+      const joinRoom = (socket: ClientSocketType, cameraId: number) =>
+        new Promise<any>((resolve) => socket.emit("join:camera", { cameraId }, resolve));
+
+      expect(await joinRoom(viewerSocket, archivedCamId)).toEqual({
+        ok: false,
+        error: `Camera ${archivedCamId} not found`,
+      });
+      expect(await joinRoom(adminSocket, archivedCamId)).toEqual({
+        ok: false,
+        error: `Camera ${archivedCamId} is archived`,
+      });
+      expect(await joinRoom(viewerSocket, disabledCamId)).toEqual({
+        ok: false,
+        error: `Camera ${disabledCamId} is disabled`,
+      });
+      expect(await joinRoom(adminSocket, disabledCamId)).toEqual({
+        ok: true,
+        room: `camera:${disabledCamId}`,
+      });
+
+      const toggleWith = (socket: ClientSocketType, payload: any) =>
+        new Promise<any>((resolve) => socket.emit("ai:toggle_class", payload, resolve));
+
+      const viewerToggle = await toggleWith(viewerSocket, {
+        cameraId: testCamId,
+        preset_groups: { person: true },
+      });
+      expect(viewerToggle.ok).toBe(false);
+      expect(viewerToggle.error).toContain("Forbidden");
+
+      const archivedToggle = await toggleWith(adminSocket, {
+        cameraId: archivedCamId,
+        preset_groups: { person: true },
+      });
+      expect(archivedToggle).toEqual({
+        ok: false,
+        error: `Camera ${archivedCamId} is archived`,
+      });
+    } finally {
+      viewerSocket.disconnect();
+      adminSocket.disconnect();
+      await pool.query("DELETE FROM cameras WHERE id IN (?, ?)", [archivedCamId, disabledCamId]);
+    }
+  });
 });
 

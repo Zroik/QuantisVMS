@@ -5,6 +5,7 @@ import logging
 import re
 import threading
 import time
+from collections.abc import Callable
 from urllib.parse import urlsplit, urlunsplit
 
 import numpy as np
@@ -102,6 +103,11 @@ class FrameQueue:
         with self._lock:
             return len(self._queue)
 
+    def full(self) -> bool:
+        """Return True if queue is at capacity."""
+        with self._lock:
+            return len(self._queue) >= self.maxsize
+
 
 class CameraStreamReader:
     """
@@ -116,6 +122,7 @@ class CameraStreamReader:
         target_fps: float = 10.0,
         max_reconnect_backoff_sec: float = 30.0,
         rtsp_transport: str = "tcp",
+        is_active_fn: Callable[[], bool] | None = None,
     ) -> None:
         self.camera_id = camera_id
         self.rtsp_url = rtsp_url
@@ -123,10 +130,12 @@ class CameraStreamReader:
         self.sample_interval_sec = 1.0 / max(0.1, target_fps)
         self.max_reconnect_backoff_sec = max_reconnect_backoff_sec
         self.rtsp_transport = "udp" if str(rtsp_transport).lower() == "udp" else "tcp"
+        self.is_active_fn = is_active_fn
 
         self._last_sample_ts: float = -float("inf")
         self.last_frame_ts: float = 0.0
         self.is_connected: bool = False
+        self.dropped_frames: int = 0
 
     def set_target_fps(self, target_fps: float) -> None:
         """Dynamically update target sampling FPS."""
@@ -228,23 +237,41 @@ class CameraStreamReader:
                     video_stream.height or 0,
                 )
 
-                for frame in container.decode(video_stream):
-                    activity["last"] = time.monotonic()
+                suspended = False
+                for packet in container.demux(video_stream):
+                    mono_now = time.monotonic()
+                    activity["last"] = mono_now
                     if stop_event.is_set():
                         break
 
                     now = time.time()
-                    mono_now = time.monotonic()
                     self.last_frame_ts = now
 
                     # Reset reconnect backoff if connection has survived over 60 seconds
                     if (mono_now - conn_start_time) > 60.0:
                         reconnect_attempt = 0
 
-                    if self.should_sample_frame(now):
-                        # Convert frame to numpy BGR array for YOLO
-                        img = frame.to_ndarray(format="bgr24")
-                        queue.put((now, img))
+                    if self.is_active_fn is not None and not self.is_active_fn():
+                        suspended = True
+                        continue
+
+                    if suspended:
+                        if not packet.is_keyframe:
+                            continue
+                        # Discard stale pre-suspend decoder state before resuming on IDR.
+                        if hasattr(video_stream.codec_context, "flush_buffers"):
+                            video_stream.codec_context.flush_buffers()
+                        suspended = False
+
+                    for frame in packet.decode():
+                        if self.should_sample_frame(now):
+                            if queue.full():
+                                self.dropped_frames += 1
+                                continue
+                            # Convert frame to numpy BGR array for YOLO
+                            img = frame.to_ndarray(format="bgr24")
+                            if queue.put((now, img)):
+                                self.dropped_frames += 1
 
                 if not stop_event.is_set():
                     # A clean EOF is a disconnect too: without this the loop

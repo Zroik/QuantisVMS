@@ -228,6 +228,7 @@ onvifRouter.post(
     const provisioning = new CameraProvisioningService(getDbPool(), getRedisClient());
     const addedIds: number[] = [];
     const errors: Array<{ name: string; error: string }> = [];
+    const warnings: string[] = [];
 
     for (const cam of parseResult.data.cameras) {
       try {
@@ -260,7 +261,11 @@ onvifRouter.post(
         const targetVmaf = cam.target_vmaf ?? null;
         const targetVmafP25 = targetVmaf !== null ? Math.max(40, targetVmaf - 4) : null;
 
-        const { camera } = await provisioning.createCamera({
+        const {
+          camera,
+          synced,
+          warnings: camWarnings,
+        } = await provisioning.createCamera({
           name: cam.name,
           rtsp_url: streamUri,
           enabled: true,
@@ -280,6 +285,11 @@ onvifRouter.post(
           },
         });
         addedIds.push(camera.id);
+        const effectiveWarnings =
+          camWarnings.length > 0 ? camWarnings : synced ? [] : ["MediaMTX path was not synced"];
+        if (effectiveWarnings.length > 0) {
+          warnings.push(`${cam.name}: ${effectiveWarnings.join("; ")}`);
+        }
       } catch (err: any) {
         errors.push({ name: cam.name, error: err?.message || "Failed to provision camera" });
       }
@@ -290,7 +300,15 @@ onvifRouter.post(
       return;
     }
 
-    res.json({ success: true, count: addedIds.length, addedIds, errors });
+    res.json({
+      success: true,
+      count: addedIds.length,
+      addedIds,
+      errors,
+      ...(warnings.length > 0
+        ? { warning: warnings.join("; "), projection_synced: false }
+        : {}),
+    });
   }
 );
 

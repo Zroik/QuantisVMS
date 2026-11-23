@@ -263,13 +263,13 @@ async function runAudit() {
     results["Sec.4"] =
       offenders.length === 0
         ? {
-            status: "PASS",
-            evidence: `Scanned ${tsFiles.length} production TypeScript files: 0 template-interpolated SQL queries`,
-          }
+          status: "PASS",
+          evidence: `Scanned ${tsFiles.length} production TypeScript files: 0 template-interpolated SQL queries`,
+        }
         : {
-            status: "FAIL",
-            evidence: `Interpolated SQL found in: ${offenders.join(", ")}`,
-          };
+          status: "FAIL",
+          evidence: `Interpolated SQL found in: ${offenders.join(", ")}`,
+        };
   } catch (err) {
     results["Sec.4"] = { status: "FAIL", evidence: err.message };
   }

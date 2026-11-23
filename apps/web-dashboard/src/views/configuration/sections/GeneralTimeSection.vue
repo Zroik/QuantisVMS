@@ -9,6 +9,7 @@
           <h2>{{ i18n.t("cfg.general.cardTitle") }}</h2>
           <p>{{ i18n.t("cfg.general.cardDesc") }}</p>
         </div>
+        <Badge variant="success">{{ i18n.t("cfg.ownership.liveRuntime") }}</Badge>
       </div>
 
       <div class="q-two-col">
@@ -81,22 +82,25 @@
         </button>
       </div>
 
-      <div v-if="ntpResult" class="q-probe-res ok">
-        <div class="q-stat">
-          <small>{{ i18n.t("cfg.general.stratum") }}</small>
-          <b class="mono">{{ ntpResult.stratum }}</b>
-        </div>
-        <div class="q-stat">
-          <small>{{ i18n.t("cfg.general.clockOffset") }}</small>
-          <b class="mono">{{ ntpResult.offsetMs >= 0 ? `+${ntpResult.offsetMs}` : ntpResult.offsetMs }} ms</b>
-        </div>
-        <div class="q-stat">
-          <small>{{ i18n.t("cfg.general.rtt") }}</small>
-          <b class="mono">{{ ntpResult.rttMs }} ms</b>
-        </div>
-        <div class="q-stat">
-          <small>{{ i18n.t("cfg.general.ntpUtc") }}</small>
-          <b class="mono">{{ formatDateTime(ntpResult.serverUtcIso) }}</b>
+      <div v-if="ntpResult" class="q-probe-wrap">
+        <p class="q-probe-banner" role="status">{{ i18n.t("cfg.general.ntpProbeReadOnlyBanner") }}</p>
+        <div class="q-probe-res ok">
+          <div class="q-stat">
+            <small>{{ i18n.t("cfg.general.stratum") }}</small>
+            <b class="mono">{{ ntpResult.stratum }}</b>
+          </div>
+          <div class="q-stat">
+            <small>{{ i18n.t("cfg.general.clockOffset") }}</small>
+            <b class="mono">{{ ntpResult.offsetMs >= 0 ? `+${ntpResult.offsetMs}` : ntpResult.offsetMs }} ms</b>
+          </div>
+          <div class="q-stat">
+            <small>{{ i18n.t("cfg.general.rtt") }}</small>
+            <b class="mono">{{ ntpResult.rttMs }} ms</b>
+          </div>
+          <div class="q-stat">
+            <small>{{ i18n.t("cfg.general.ntpUtc") }}</small>
+            <b class="mono">{{ formatDateTime(ntpResult.serverUtcIso) }}</b>
+          </div>
         </div>
       </div>
       <p v-if="ntpError" class="q-probe-err" role="alert">{{ ntpError }}</p>
@@ -105,7 +109,8 @@
 </template>
 
 <script setup lang="ts">
-import { ref } from "vue";
+import { ref, watch } from "vue";
+import Badge from "../../../components/ui/Badge.vue";
 import { useI18n, type SupportedLocale } from "../../../i18n/index.js";
 import { useSystemConfig } from "../../../modules/config/useSystemConfig.js";
 import { useDateTimeFormat } from "../../../modules/datetime/useDateTimeFormat.js";
@@ -120,11 +125,21 @@ const { liveServerClock, formatDateTime } = useDateTimeFormat();
 const probing = ref(false);
 const ntpError = ref("");
 const ntpResult = ref<{
+  mode?: string;
+  clockAdjusted?: boolean;
   stratum: number;
   offsetMs: number;
   rttMs: number;
   serverUtcIso: string;
 } | null>(null);
+
+watch(
+  () => draft.value.general.ntpServer,
+  () => {
+    ntpResult.value = null;
+    ntpError.value = "";
+  }
+);
 
 function onLocaleChange(): void {
   const loc = draft.value.general.language as SupportedLocale;
@@ -146,6 +161,8 @@ async function runNtpProbe(): Promise<void> {
   ntpResult.value = null;
   try {
     const res = await apiClient.request<{
+      mode?: string;
+      clockAdjusted?: boolean;
       stratum: number;
       offsetMs: number;
       rttMs: number;
@@ -154,7 +171,11 @@ async function runNtpProbe(): Promise<void> {
       method: "POST",
       body: { server: draft.value.general.ntpServer },
     });
-    ntpResult.value = res;
+    ntpResult.value = {
+      ...res,
+      mode: res.mode ?? "diagnostic_probe",
+      clockAdjusted: res.clockAdjusted ?? false,
+    };
   } catch (err: any) {
     ntpError.value = err?.message || i18n.t("cfg.general.ntpFailed");
   } finally {
@@ -172,7 +193,9 @@ async function runNtpProbe(): Promise<void> {
 .q-action-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 12px 14px; border-radius: 14px; border: 1px solid var(--line); background: var(--raised); }
 .q-action-meta { display: grid; gap: 2px; }
 .q-action-meta small { font-size: var(--fs-xs); color: var(--mu); }
-.q-probe-res { margin-top: 12px; display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; padding: 12px 14px; border-radius: 14px; border: 1px solid var(--line); background: var(--raised); }
+.q-probe-wrap { margin-top: 12px; display: grid; gap: 8px; }
+.q-probe-banner { font-size: var(--fs-xs); font-weight: 600; color: var(--mu); padding: 8px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--well); }
+.q-probe-res { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; padding: 12px 14px; border-radius: 14px; border: 1px solid var(--line); background: var(--raised); }
 .q-stat { display: grid; gap: 2px; }
 .q-stat small { font-size: var(--fs-xs); color: var(--mu); }
 .q-probe-err { margin-top: 10px; color: var(--crit); font-size: var(--fs-sm); font-weight: 600; }

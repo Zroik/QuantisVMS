@@ -9,9 +9,12 @@
           <h2>{{ i18n.t("cfg.compression.cardTitle") }}</h2>
           <p>{{ i18n.t("cfg.compression.cardDesc") }}</p>
         </div>
-        <span :class="['pill', gpuEncoderSelected ? '' : 'warn']">
-          {{ gpuEncoderSelected ? i18n.t("cfg.compression.nvencActiveBadge") : i18n.t("cfg.compression.cpuModeBadge") }}
-        </span>
+        <div class="q-own-group">
+          <Badge variant="default">{{ i18n.t("cfg.ownership.nextJob") }}</Badge>
+          <span :class="['pill', gpuEncoderSelected ? '' : 'warn']">
+            {{ gpuEncoderSelected ? i18n.t("cfg.compression.nvencActiveBadge") : i18n.t("cfg.compression.cpuModeBadge") }}
+          </span>
+        </div>
       </div>
 
       <div class="q-two-col">
@@ -89,6 +92,8 @@
               max="99"
               step="0.5"
               class="q-num-box mono"
+              :aria-invalid="Boolean(validationErrors['compression.targetVmafP25'])"
+              :aria-describedby="validationErrors['compression.targetVmafP25'] ? 'comp-vmaf-err' : undefined"
             />
           </div>
           <Slider
@@ -127,13 +132,21 @@
         </div>
       </div>
 
-      <p v-if="validationErrors['compression.targetVmafP25']" class="q-err" role="alert">
+      <p v-if="validationErrors['compression.targetVmafP25']" id="comp-vmaf-err" class="q-err" role="alert">
         {{ i18n.t(validationErrors["compression.targetVmafP25"]) }}
       </p>
 
       <div class="q-policy-banner">
         <b>{{ i18n.t("cfg.compression.queuePolicyTitle") }}</b>
         <span>{{ i18n.t("cfg.compression.queuePolicyDesc") }}</span>
+      </div>
+
+      <div class="q-deploy-strip">
+        <div class="q-deploy-head">
+          <span>{{ i18n.t("cfg.ownership.gpuCapLabel") }}: <b class="mono tabular-nums">{{ draft.performance.gpuVramCapMb }} MB</b></span>
+          <Badge variant="secondary">{{ i18n.t("cfg.ownership.deploymentManaged") }}</Badge>
+        </div>
+        <small>{{ i18n.t("cfg.ownership.gpuCapHint") }}</small>
       </div>
     </article>
 
@@ -146,6 +159,7 @@
           <h2>{{ i18n.t("cfg.ai.cardTitle") }}</h2>
           <p>{{ i18n.t("cfg.ai.cardDesc") }}</p>
         </div>
+        <Badge variant="success">{{ i18n.t("cfg.ownership.liveRuntime") }}</Badge>
       </div>
 
       <div class="q-two-col">
@@ -168,6 +182,8 @@
               max="0.95"
               step="0.05"
               class="q-num-box mono"
+              :aria-invalid="Boolean(validationErrors['ai_engine.confidenceThreshold'])"
+              :aria-describedby="validationErrors['ai_engine.confidenceThreshold'] ? 'ai-conf-err' : undefined"
             />
           </div>
           <Slider
@@ -177,6 +193,14 @@
             :step="0.05"
             :aria-label="i18n.t('cfg.ai.confidenceThreshold')"
           />
+          <p
+            v-if="validationErrors['ai_engine.confidenceThreshold']"
+            id="ai-conf-err"
+            class="q-err"
+            role="alert"
+          >
+            {{ i18n.t(validationErrors['ai_engine.confidenceThreshold']) }}
+          </p>
         </div>
       </div>
 
@@ -200,6 +224,7 @@
 
 <script setup lang="ts">
 import { computed } from "vue";
+import Badge from "../../../components/ui/Badge.vue";
 import Slider from "../../../components/ui/Slider.vue";
 import { useI18n } from "../../../i18n/index.js";
 import {
@@ -231,5 +256,9 @@ const presetOptions = computed(() => {
 .q-hint { font-size: var(--fs-xs); color: var(--mu); }
 .q-policy-banner { margin-top: 14px; padding: 12px 14px; border-radius: 14px; border: 1px solid var(--line); background: var(--raised); display: grid; gap: 3px; font-size: var(--fs-sm); }
 .q-policy-banner span { color: var(--mu); }
+.q-own-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.q-deploy-strip { margin-top: 10px; padding: 12px 14px; border-radius: 14px; border: 1px solid var(--line); background: var(--raised); display: grid; gap: 4px; font-size: var(--fs-sm); }
+.q-deploy-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.q-deploy-strip small { font-size: var(--fs-xs); color: var(--mu); }
 .q-err { margin-top: 10px; color: var(--crit); font-size: var(--fs-sm); font-weight: 600; }
 </style>

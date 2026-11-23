@@ -2,29 +2,34 @@ FROM python:3.12-slim
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV PYTHONUNBUFFERED=1
-ENV UV_COMPILE_BYTECODE=1
+ENV UV_COMPILE_BYTECODE=0
+ENV UV_PYTHON_PREFERENCE=only-system
+ENV UV_CACHE_DIR=/tmp/uv-cache
 ENV PATH="/app/.venv/bin:$PATH"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg \
     libgl1 \
     libglib2.0-0 \
     curl \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 10001 appuser \
-    && useradd -u 10001 -g 10001 -m -s /usr/sbin/nologin appuser
+    && useradd -u 10001 -g 10001 -m -s /usr/sbin/nologin appuser \
+    && mkdir -p /app /data/models \
+    && chown -R 10001:10001 /app /data
 
 WORKDIR /app
 
 RUN pip install --no-cache-dir uv==0.12.12
 
-COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --python 3.12 --no-install-project
-
-COPY src/ ./src/
-RUN mkdir -p /data/models \
-    && chown -R 10001:10001 /app /data
+COPY --chown=10001:10001 pyproject.toml uv.lock ./
 
 USER 10001:10001
+
+# triton (701 MB) only serves torch.compile, which nothing here uses; torch does not link it.
+RUN uv sync --frozen --no-dev --no-cache --python 3.12 --no-install-project \
+    && rm -rf /app/.venv/lib/python3.12/site-packages/triton
+
+COPY --chown=10001:10001 src/ ./src/
+
 CMD ["python", "-m", "src.main"]

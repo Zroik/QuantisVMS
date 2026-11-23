@@ -89,45 +89,121 @@ describe("VMAF JSON Parser (Spec §2 E5)", () => {
 });
 
 describe("VMAF Command Arguments (Spec §2 E7)", () => {
-  it("places distorted video as input 0 [dist] and reference as input 1 [ref]", () => {
+  it("places distorted video as input 0 [dist] and reference as input 1 [ref] with settb/setpts alignment", () => {
     const args = buildVmafArgs("dist.mp4", "ref.mp4", "log.json", "cuda");
     expect(args[args.indexOf("-i") + 1]).toBe("dist.mp4");
     expect(args[args.lastIndexOf("-i") + 1]).toBe("ref.mp4");
 
     const filterIdx = args.indexOf("-filter_complex");
     const filter = args[filterIdx + 1];
-    expect(filter).toContain("[0:v]format=yuv420p,hwupload_cuda[dist]");
-    expect(filter).toContain("[1:v]format=yuv420p,hwupload_cuda[ref]");
-    expect(filter).toContain("[dist][ref]libvmaf_cuda");
+    expect(filter).toContain("[0:v]settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p,hwupload_cuda[dist]");
+    expect(filter).toContain("[1:v]settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p,hwupload_cuda[ref]");
+    expect(filter).toContain("[dist][ref]libvmaf_cuda=model=version=vmaf_v0.6.1:");
+    expect(filter).not.toContain(":n_threads=");
   });
 
-  it("builds CPU fallback filter with n_threads=16 and n_subsample=2", () => {
+  it("builds CPU fallback filter with settb/setpts, model pin, n_threads=16, and n_subsample=2", () => {
     const args = buildVmafArgs("dist.mp4", "ref.mp4", "log.json", "cpu");
     const filterIdx = args.indexOf("-filter_complex");
     const filter = args[filterIdx + 1];
+    expect(filter).toContain("[0:v]settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p[dist]");
+    expect(filter).toContain("[1:v]settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p[ref]");
     expect(filter).toContain("n_threads=16");
     expect(filter).toContain("n_subsample=2");
-    expect(filter).toContain("libvmaf=");
+    expect(filter).toContain("libvmaf=model=version=vmaf_v0.6.1:");
   });
 
-  it("quotes log_path, adds n_threads=8 on libvmaf_cuda, and downscales >1080p streams to 1920x1080 (HIGH-07)", () => {
-    const cuda4k = buildVmafArgs("dist.mp4", "ref.mp4", "D:/tmp/my log.json", "cuda", {
-      width: 2560,
-      height: 1440,
-    });
-    const cudaFilter = cuda4k[cuda4k.indexOf("-filter_complex") + 1]!;
-    expect(cudaFilter).toContain("hwupload_cuda,scale_cuda=1920:1080[dist]");
-    expect(cudaFilter).toContain("hwupload_cuda,scale_cuda=1920:1080[ref]");
-    expect(cudaFilter).toContain("log_path='D\\:/tmp/my log.json'");
-    expect(cudaFilter).toContain(":n_threads=8");
+  it("quotes log_path, omits n_threads on libvmaf_cuda by default, respects valid VMAF_CUDA_THREADS, and downscales >1080p streams (HIGH-07)", () => {
+    const prevCudaThreads = process.env.VMAF_CUDA_THREADS;
+    try {
+      delete process.env.VMAF_CUDA_THREADS;
+      const cuda4k = buildVmafArgs("dist.mp4", "ref.mp4", "D:/tmp/my log.json", "cuda", {
+        width: 2560,
+        height: 1440,
+      });
+      const cudaFilter = cuda4k[cuda4k.indexOf("-filter_complex") + 1]!;
+      expect(cudaFilter).toContain(
+        "[0:v]settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p,hwupload_cuda,scale_cuda=1920:1080[dist]"
+      );
+      expect(cudaFilter).toContain(
+        "[1:v]settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p,hwupload_cuda,scale_cuda=1920:1080[ref]"
+      );
+      expect(cudaFilter).toContain("log_path='D\\:/tmp/my log.json'");
+      expect(cudaFilter).not.toContain(":n_threads=");
 
-    const cpu4k = buildVmafArgs("dist.mp4", "ref.mp4", "log.json", "cpu", {
-      width: 3840,
-      height: 2160,
+      process.env.VMAF_CUDA_THREADS = "4";
+      const explicitThreadsFilter = buildVmafArgs("dist.mp4", "ref.mp4", "log.json", "cuda")[
+        cuda4k.indexOf("-filter_complex") + 1
+      ]!;
+      expect(explicitThreadsFilter).toContain(":n_threads=4");
+
+      for (const bad of ["0", "-2", "2.5", "abc", " "]) {
+        process.env.VMAF_CUDA_THREADS = bad;
+        const badFilter = buildVmafArgs("dist.mp4", "ref.mp4", "log.json", "cuda")[
+          cuda4k.indexOf("-filter_complex") + 1
+        ]!;
+        expect(badFilter).not.toContain(":n_threads=");
+      }
+
+      const cpu4k = buildVmafArgs("dist.mp4", "ref.mp4", "log.json", "cpu", {
+        width: 3840,
+        height: 2160,
+      });
+      const cpuFilter = cpu4k[cpu4k.indexOf("-filter_complex") + 1]!;
+      expect(cpuFilter).toContain(
+        "[0:v]settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p,scale=1920:1080:flags=bicubic[dist]"
+      );
+      expect(cpuFilter).toContain(
+        "[1:v]settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p,scale=1920:1080:flags=bicubic[ref]"
+      );
+    } finally {
+      if (prevCudaThreads === undefined) delete process.env.VMAF_CUDA_THREADS;
+      else process.env.VMAF_CUDA_THREADS = prevCudaThreads;
+    }
+  });
+
+  it("emits -ss and -t before the respective -i inputs for distortedSeek and referenceSeek", () => {
+    const cudaArgs = buildVmafArgs("dist.mp4", "ref.mp4", "log.json", "cuda", undefined, {
+      distortedSeek: { startOffsetSec: 12.5, durationSec: 10 },
+      referenceSeek: { startOffsetSec: 12.5, durationSec: 10 },
     });
-    const cpuFilter = cpu4k[cpu4k.indexOf("-filter_complex") + 1]!;
-    expect(cpuFilter).toContain("[0:v]format=yuv420p,scale=1920:1080:flags=bicubic[dist]");
-    expect(cpuFilter).toContain("[1:v]format=yuv420p,scale=1920:1080:flags=bicubic[ref]");
+    const firstInputIdx = cudaArgs.indexOf("-i");
+    const secondInputIdx = cudaArgs.lastIndexOf("-i");
+    expect(cudaArgs.slice(firstInputIdx - 4, firstInputIdx + 2)).toEqual([
+      "-ss",
+      "12.5",
+      "-t",
+      "10",
+      "-i",
+      "dist.mp4",
+    ]);
+    expect(cudaArgs.slice(secondInputIdx - 4, secondInputIdx + 2)).toEqual([
+      "-ss",
+      "12.5",
+      "-t",
+      "10",
+      "-i",
+      "ref.mp4",
+    ]);
+
+    const refOnlyCpuArgs = buildVmafArgs("dist_sample.mp4", "raw.mp4", "log.json", "cpu", undefined, {
+      referenceSeek: { startOffsetSec: 0, durationSec: 8 },
+    });
+    const cpuFirstI = refOnlyCpuArgs.indexOf("-i");
+    const cpuSecondI = refOnlyCpuArgs.lastIndexOf("-i");
+    expect(refOnlyCpuArgs.slice(cpuFirstI - 1, cpuFirstI + 2)).toEqual([
+      "warning",
+      "-i",
+      "dist_sample.mp4",
+    ]);
+    expect(refOnlyCpuArgs.slice(cpuSecondI - 4, cpuSecondI + 2)).toEqual([
+      "-ss",
+      "0",
+      "-t",
+      "8",
+      "-i",
+      "raw.mp4",
+    ]);
   });
 });
 
@@ -197,5 +273,73 @@ describe("VMAF Runner, Watchdog & Fallback (Gate G1.4, G1.5)", () => {
     expect(result.mean).toBe(86.5);
     // CUDA attempt 1 (failed) -> CUDA retry (failed) -> CPU fallback (passed)
     expect(callCount).toBe(3);
+  });
+
+  it("logs rejected CUDA attempt 1 (frame mismatch) and succeeds on CUDA attempt 2", async () => {
+    let cudaCall = 0;
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const executor: ProcessExecutor = async (_cmd, args) => {
+        const isCuda = args.some((a) => a.includes("libvmaf_cuda="));
+        expect(isCuda).toBe(true);
+        cudaCall++;
+        const logArg = args.find((a) => a.includes("log_path="));
+        const rawLogPath = logArg?.split("log_path='")[1]?.split("'")[0] || "";
+        const logPath = rawLogPath.replace(/\\:/g, ":");
+        if (logPath) {
+          // Attempt 1: short frame count; Attempt 2: exact 100 frames
+          await fs.writeFile(logPath, createMockVmafJson(cudaCall === 1 ? 98 : 100, 91.2));
+        }
+        return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+      };
+
+      const result = await runVmafWithFallback("dist.mp4", "ref.mp4", {
+        referenceFrames: 100,
+        executor,
+      });
+
+      expect(result.backend).toBe("cuda");
+      expect(result.framesScored).toBe(100);
+      expect(cudaCall).toBe(2);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(String(warnSpy.mock.calls[0]?.[0])).toContain("attempt=1");
+      expect(String(warnSpy.mock.calls[0]?.[0])).toContain("reason=frame_count_mismatch");
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("logs rejected CUDA attempt on unreadable/invalid JSON", async () => {
+    let call = 0;
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const executor: ProcessExecutor = async (_cmd, args) => {
+        call++;
+        const logArg = args.find((a) => a.includes("log_path="));
+        const rawLogPath = logArg?.split("log_path='")[1]?.split("'")[0] || "";
+        const logPath = rawLogPath.replace(/\\:/g, ":");
+        if (logPath) {
+          if (call === 1) {
+            await fs.writeFile(logPath, "{not valid json");
+          } else {
+            await fs.writeFile(logPath, createMockVmafJson(100, 92.0));
+          }
+        }
+        return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+      };
+
+      const result = await runVmafWithFallback("dist.mp4", "ref.mp4", {
+        referenceFrames: 100,
+        executor,
+      });
+
+      expect(result.backend).toBe("cuda");
+      expect(call).toBe(2);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(String(warnSpy.mock.calls[0]?.[0])).toContain("attempt=1");
+      expect(String(warnSpy.mock.calls[0]?.[0])).toContain("reason=json_parse_error");
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });

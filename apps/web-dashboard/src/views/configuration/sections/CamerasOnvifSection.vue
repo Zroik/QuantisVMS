@@ -10,6 +10,8 @@
           <p>{{ i18n.t("cfg.cameras.sectionDesc") }}</p>
         </div>
         <div class="q-head-btns">
+          <Badge variant="success">{{ i18n.t("cfg.ownership.liveRuntime") }}</Badge>
+          <Badge variant="default">{{ i18n.t("cfg.ownership.nextJob") }}</Badge>
           <button type="button" class="btn o" @click="$emit('open-discovery')">
             {{ i18n.t("cfg.onvif.discoverBtn") }}
           </button>
@@ -33,11 +35,11 @@
         <table class="q-table">
           <thead>
             <tr>
-              <th>{{ i18n.t("cfg.cameras.colName") }}</th>
-              <th>{{ i18n.t("cfg.cameras.colHost") }}</th>
-              <th>{{ i18n.t("cfg.cameras.colPolicy") }}</th>
-              <th>{{ i18n.t("cfg.cameras.colEnabled") }}</th>
-              <th>{{ i18n.t("cfg.cameras.colActions") }}</th>
+              <th scope="col">{{ i18n.t("cfg.cameras.colName") }}</th>
+              <th scope="col">{{ i18n.t("cfg.cameras.colHost") }}</th>
+              <th scope="col">{{ i18n.t("cfg.cameras.colPolicy") }}</th>
+              <th scope="col">{{ i18n.t("cfg.cameras.colEnabled") }}</th>
+              <th scope="col">{{ i18n.t("cfg.cameras.colActions") }}</th>
             </tr>
           </thead>
           <tbody>
@@ -87,6 +89,7 @@
         </table>
       </div>
       <p v-if="actionError" class="q-err" role="alert">{{ actionError }}</p>
+      <p v-if="actionWarning" class="q-warn" role="status">{{ actionWarning }}</p>
     </article>
 
     <article class="card">
@@ -143,6 +146,7 @@
 
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
+import Badge from "../../../components/ui/Badge.vue";
 import ConfirmDialog from "../../../components/ui/ConfirmDialog.vue";
 import Switch from "../../../components/ui/Switch.vue";
 import { useI18n } from "../../../i18n/index.js";
@@ -160,6 +164,7 @@ const cameras = ref<any[]>([]);
 const loading = ref(false);
 const showArchived = ref(false);
 const actionError = ref("");
+const actionWarning = ref("");
 const archiveTarget = ref<any | null>(null);
 const purgeTarget = ref<any | null>(null);
 
@@ -169,9 +174,12 @@ const pinging = ref(false);
 const pingReachable = ref(false);
 const pingStatus = ref("");
 
-async function loadCameras(): Promise<void> {
+async function loadCameras(preserveWarning = false): Promise<void> {
   loading.value = true;
   actionError.value = "";
+  if (!preserveWarning) {
+    actionWarning.value = "";
+  }
   try {
     const query = showArchived.value ? "?include_archived=true" : "";
     cameras.value = await apiClient.request<any[]>(`/api/cameras${query}`);
@@ -183,14 +191,22 @@ async function loadCameras(): Promise<void> {
   }
 }
 
+function captureWarning(res: { warning?: string; projection_synced?: boolean } | undefined): void {
+  if (res?.warning || res?.projection_synced === false) {
+    actionWarning.value = res?.warning || i18n.t("cfg.cameras.projectionPendingWarning");
+  }
+}
+
 async function toggleEnabled(cam: any, nextVal: boolean): Promise<void> {
   actionError.value = "";
+  actionWarning.value = "";
   try {
-    await apiClient.request(`/api/cameras/${cam.id}`, {
+    const res = await apiClient.request<{ warning?: string; projection_synced?: boolean }>(`/api/cameras/${cam.id}`, {
       method: "PATCH",
       body: { enabled: nextVal },
     });
-    await loadCameras();
+    captureWarning(res);
+    await loadCameras(true);
   } catch (err: any) {
     actionError.value = err?.message || i18n.t("cfg.cameras.saveFailed");
   }
@@ -198,19 +214,31 @@ async function toggleEnabled(cam: any, nextVal: boolean): Promise<void> {
 
 async function confirmArchive(): Promise<void> {
   if (!archiveTarget.value) return;
+  actionError.value = "";
+  actionWarning.value = "";
   try {
-    await apiClient.request(`/api/cameras/${archiveTarget.value.id}/archive`, { method: "POST" });
+    const res = await apiClient.request<{ warning?: string; projection_synced?: boolean }>(
+      `/api/cameras/${archiveTarget.value.id}/archive`,
+      { method: "POST" }
+    );
     archiveTarget.value = null;
-    await loadCameras();
+    captureWarning(res);
+    await loadCameras(true);
   } catch (err: any) {
     actionError.value = err?.message || i18n.t("cfg.cameras.saveFailed");
   }
 }
 
 async function restoreCam(cam: any): Promise<void> {
+  actionError.value = "";
+  actionWarning.value = "";
   try {
-    await apiClient.request(`/api/cameras/${cam.id}/restore`, { method: "POST" });
-    await loadCameras();
+    const res = await apiClient.request<{ warning?: string; projection_synced?: boolean }>(
+      `/api/cameras/${cam.id}/restore`,
+      { method: "POST" }
+    );
+    captureWarning(res);
+    await loadCameras(true);
   } catch (err: any) {
     actionError.value = err?.message || i18n.t("cfg.cameras.saveFailed");
   }
@@ -218,12 +246,16 @@ async function restoreCam(cam: any): Promise<void> {
 
 async function confirmPurge(): Promise<void> {
   if (!purgeTarget.value) return;
+  actionError.value = "";
+  actionWarning.value = "";
   try {
-    await apiClient.request(`/api/cameras/${purgeTarget.value.id}?purgeMedia=true`, {
-      method: "DELETE",
-    });
+    const res = await apiClient.request<{ warning?: string; projection_synced?: boolean }>(
+      `/api/cameras/${purgeTarget.value.id}?purgeMedia=true`,
+      { method: "DELETE" }
+    );
     purgeTarget.value = null;
-    await loadCameras();
+    captureWarning(res);
+    await loadCameras(true);
   } catch (err: any) {
     actionError.value = err?.message || i18n.t("cfg.cameras.saveFailed");
   }
@@ -262,7 +294,7 @@ onMounted(() => void loadCameras());
 
 <style scoped>
 .cfg-sec { display: grid; gap: 16px; }
-.q-head-btns { display: flex; gap: 8px; flex-wrap: wrap; }
+.q-head-btns { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .q-filter-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
 .q-arch-toggle { display: inline-flex; align-items: center; gap: 8px; font-size: var(--fs-sm); font-weight: 600; cursor: pointer; min-height: 44px; }
 .q-count { font-size: var(--fs-xs); color: var(--mu); }
@@ -283,6 +315,7 @@ onMounted(() => void loadCameras());
 .q-ping-msg { margin-top: 10px; font-size: var(--fs-sm); font-weight: 600; }
 .q-ping-msg.ok { color: var(--good); }
 .q-ping-msg.err, .q-err { color: var(--crit); margin-top: 10px; font-size: var(--fs-sm); font-weight: 600; }
+.q-warn { color: var(--warn); margin-top: 10px; font-size: var(--fs-sm); font-weight: 600; }
 .btn { min-height: 44px; }
 .btn.s { min-height: 40px; padding: 0 12px; }
 .btn.danger { background: #c42b23; color: #ffffff; }

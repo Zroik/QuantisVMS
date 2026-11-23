@@ -137,6 +137,49 @@ Format: `ID | Date | Context | Options Considered | Choice | Evidence | Reversib
 - **Evidence**: Preserves hardware compatibility while closing every security and state-corruption vector uncovered in the audit.
 - **Reversible?**: Yes.
 
+---
+
+### D-013 | 2026-11-20 | Node-Wide Two-Tier RBAC Boundary & Future Per-Camera ACL Contract
+- **Context**: `users.role` (`001_initial_schema.up.sql`) defines two global roles (`admin` and `viewer`), where any authenticated `viewer` can read active cameras, recordings, and AI detection events across the node (`Q-11`), while `GET /api/cameras/:id` previously returned archived cameras to `viewer` users (`Q-16`). Quantis needs an explicit access-control contract documenting v1.0 role boundaries and the required extension points if per-camera multi-tenancy is introduced later.
+- **Options Considered**:
+  1. Add per-camera ACL tables and multi-tenant user administration to v1.0 (exceeds Spec §1 single-node offline LAN scope).
+  2. Enforce and document node-wide two-tier RBAC for v1.0 (`admin` vs `viewer` with uniform archived-camera isolation) and specify the exact schema and enforcement surface for a future per-camera ACL upgrade.
+- **Choice**: Option 2. Quantis v1.0 enforces **node-wide two-tier RBAC**:
+  - **`admin`**: Authorized for all camera lifecycle mutations (`POST`/`PATCH`/`PUT`/`DELETE /api/cameras`, split, archive, restore, purge, class toggles, compression policy), ONVIF discovery and PTZ/imaging/reboot control (`/api/onvif/*`), system configuration (`/api/config/*`), manual probe/requeue actions (`POST /api/stats/trigger-probe`, `POST /api/recordings/:id/requeue`), Socket.IO `ai:toggle_class`, and archived-camera inspection (`GET /api/cameras?include_archived=true`, `GET /api/cameras/:id` on archived rows).
+  - **`viewer`**: Authorized for read-only live monitoring and forensic playback across all **active** (`archived_at IS NULL`) cameras on the node (`GET /api/cameras`, `GET /api/cameras/:id` returning `404` when `archived_at` is set, `POST /api/cameras/:id/stream-ticket`, `GET /api/recordings`, `GET /api/recordings/:id`, `GET /api/recordings/:id/activity-windows`, `POST /api/recordings/:id/ticket`, `GET /api/recordings/:id/stream|download`, `GET /api/events`, `GET /api/vmaf/probes`, `GET /api/stats/*`, `GET /api/config/ui-public`, and Socket.IO `join:camera` / `join:system`).
+  - **Future Multi-Tenant Per-Camera ACL Contract**: Introducing per-camera isolation in a future version requires adding `user_camera_grants(user_id BIGINT UNSIGNED NOT NULL, camera_id INT UNSIGNED NOT NULL, granted_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3), PRIMARY KEY (user_id, camera_id))` (with `ON DELETE CASCADE` FKs to `users(id)` and `cameras(id)`) and enforcing the grant predicate uniformly across all camera-scoped entry points:
+    1. `GET /api/cameras` and `GET /api/cameras/:id` (`apps/api-server/src/routes/cameras.ts`)
+    2. `POST /api/cameras/:id/stream-ticket` (`apps/api-server/src/routes/cameras.ts`)
+    3. `GET /api/recordings`, `GET /api/recordings/:id`, `GET /api/recordings/:id/activity-windows`, `POST /api/recordings/:id/ticket`, and `/api/recordings/:id/(stream|download)` (`apps/api-server/src/routes/recordings.ts`)
+    4. `GET /api/events` (`apps/api-server/src/routes/events.ts`)
+    5. Socket.IO `join:camera` room authorization in `apps/api-server/src/sockets/gateway.ts`
+- **Evidence**: Enforced via `requireRole("admin")` in `apps/api-server/src/auth/middleware.ts`, route handlers (`cameras.ts`, `recordings.ts`, `events.ts`, `onvif.ts`, `config.ts`, `stats.ts`), and `gateway.ts`; verified by `apps/api-server/src/auth/rbac.test.ts` and `apps/api-server/src/security-verification.integration.test.ts`.
+- **Reversible?**: Yes (additive schema migration and shared authorization helper).
 
 
 
+
+
+
+
+---
+
+### D-014 | 2026-11-21 | Removal of `/vmaf` Web View; Offline VMAF CQ Bisection Preserved
+- **Context**: The `/vmaf` Telemetry Center page duplicated data available from transcode job records and was a maintenance and RBAC surface that served no live-operations need. The quality-targeting logic it visualised (VMAF-driven CQ bisection in the transcode worker) is core to compression and must remain.
+- **Options Considered**:
+  1. Keep the `/vmaf` web view and its API routes.
+  2. Remove the web view and its legacy route (now `404`), keeping the offline VMAF CQ bisection pipeline, `libvmaf_cuda` path with CPU fallback, and persisted per-segment scores unchanged.
+- **Choice**: Option 2. Only the UI surface was removed; the transcode pipeline, scoring, and fixtures (`tests/fixtures/hikvision_vmaf.json`) are untouched.
+- **Evidence**: `apps/api-server/src/routes/stats.test.ts` asserts the legacy VMAF route returns `404`; transcode tests still cover bisection.
+- **Reversible?**: Yes (re-add the page; data is still stored).
+
+---
+
+### D-015 | 2026-11-21 | Shared WHEP Stream Pool for Split Multi-Sensor Cameras, Mount-Aware Recovery & Storage Caching
+- **Context**: Split multi-sensor cameras opened one WHEP/WebRTC session per sensor slice, multiplying decoder load and ICE sessions. Recovery after a bind-mount loss and slow WSL2 9P directory walks also caused stale state and slow storage stats.
+- **Options Considered**:
+  1. Keep one session per slice and raise limits.
+  2. Share one WHEP stream per physical source across slices (`apps/web-dashboard/src/modules/whep/sharedWhepPool.ts`), make recovery mount-aware, and cache the storage breakdown for a fixed TTL.
+- **Choice**: Option 2. Slices crop from a pooled stream; recovery re-checks the data mount before resuming; `getStorageBreakdown` results are cached for `STORAGE_CACHE_TTL_MS` (60 s, a constant in `storage-dirs.ts`) with bounded stat concurrency (`MAX_STAT_CONCURRENCY`).
+- **Evidence**: `sharedWhepPool.test.ts`, `apps/api-server/src/config/storage-dirs.ts`, `store.cache.test.ts`, `stats.test.ts`.
+- **Reversible?**: Yes (configuration and code-level, no schema change).

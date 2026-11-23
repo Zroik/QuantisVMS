@@ -1,46 +1,61 @@
 <template>
-  <Teleport to="body">
-    <div v-if="open" class="q-modal-backdrop" @mousedown.self="$emit('close')">
-      <form
-        ref="dialogRef"
-        class="q-modal-panel"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="camera-form-title"
-        @keydown="onKeyDown"
-        @submit.prevent="submitForm"
-      >
-        <div class="q-modal-head">
-          <h2 id="camera-form-title">
-            {{ isEdit ? i18n.t("cfg.cameras.editTitle") : i18n.t("cfg.cameras.addTitle") }}
-          </h2>
-          <button
-            type="button"
-            class="q-icon-close"
-            :aria-label="i18n.t('cfg.actions.close')"
-            @click="$emit('close')"
-          >
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
-          </button>
+  <ModalDialog
+    :open="open"
+    title-id="camera-form-title"
+    :close-on-backdrop="true"
+    initial-focus-selector="#cam-name"
+    @close="$emit('close')"
+  >
+    <form
+      ref="dialogRef"
+      class="q-modal-panel"
+      role="document"
+      @submit.prevent="submitForm"
+    >
+      <div class="q-modal-head">
+        <h2 id="camera-form-title">
+          {{ isEdit ? i18n.t("cfg.cameras.editTitle") : i18n.t("cfg.cameras.addTitle") }}
+        </h2>
+        <button
+          type="button"
+          class="q-icon-close"
+          :aria-label="i18n.t('cfg.actions.close')"
+          @click="$emit('close')"
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
+        </button>
+      </div>
+
+      <div class="q-grid">
+        <div class="q-field">
+          <label for="cam-name">{{ i18n.t("cfg.cameras.nameLabel") }}</label>
+          <input
+            id="cam-name"
+            v-model="form.name"
+            type="text"
+            class="q-input"
+            required
+            maxlength="100"
+            :aria-invalid="Boolean(fieldErrors.name)"
+            :aria-describedby="fieldErrors.name ? 'cam-name-err' : undefined"
+          />
+          <small v-if="fieldErrors.name" id="cam-name-err" class="q-field-err">{{ fieldErrors.name }}</small>
         </div>
 
-        <div class="q-grid">
-          <div class="q-field">
-            <label for="cam-name">{{ i18n.t("cfg.cameras.nameLabel") }}</label>
-            <input id="cam-name" v-model="form.name" type="text" class="q-input" required maxlength="100" />
-          </div>
-
-          <div v-if="!isChildSlice" class="q-field">
-            <label for="cam-rtsp">{{ i18n.t("cfg.cameras.rtspLabel") }}</label>
-            <input
-              id="cam-rtsp"
-              v-model="form.rtsp_url"
-              type="text"
-              class="q-input mono"
-              :required="!isEdit"
-              :placeholder="isEdit ? i18n.t('cfg.cameras.rtspUnchangedPlaceholder') : 'rtsp://user:pass@192.168.1.50:554/stream1'"
-            />
-          </div>
+        <div v-if="!isChildSlice" class="q-field">
+          <label for="cam-rtsp">{{ i18n.t("cfg.cameras.rtspLabel") }}</label>
+          <input
+            id="cam-rtsp"
+            v-model="form.rtsp_url"
+            type="text"
+            class="q-input mono"
+            :required="!isEdit"
+            :placeholder="isEdit ? i18n.t('cfg.cameras.rtspUnchangedPlaceholder') : 'rtsp://user:pass@192.168.1.50:554/stream1'"
+            :aria-invalid="Boolean(fieldErrors.rtsp_url)"
+            :aria-describedby="fieldErrors.rtsp_url ? 'cam-rtsp-err' : undefined"
+          />
+          <small v-if="fieldErrors.rtsp_url" id="cam-rtsp-err" class="q-field-err">{{ fieldErrors.rtsp_url }}</small>
+        </div>
 
           <div v-if="!isChildSlice" class="q-row-inline">
             <div>
@@ -135,23 +150,31 @@
           </details>
         </div>
 
-        <p v-if="errorMsg" class="q-err" role="alert">{{ errorMsg }}</p>
+      <p v-if="requestError" class="q-err" role="alert">{{ requestError }}</p>
+      <p v-if="requestWarning" class="q-warn" role="status">{{ requestWarning }}</p>
 
-        <div class="q-modal-actions">
+      <div class="q-modal-actions">
+        <template v-if="requestWarning">
+          <button type="button" class="btn p" @click="$emit('close')">
+            {{ i18n.t("cfg.actions.close") }}
+          </button>
+        </template>
+        <template v-else>
           <button type="button" class="btn o" @click="$emit('close')">
             {{ i18n.t("cfg.actions.cancel") }}
           </button>
           <button type="submit" class="btn p" :disabled="saving">
             {{ saving ? i18n.t("cfg.actions.saving") : i18n.t("cfg.actions.save") }}
           </button>
-        </div>
-      </form>
-    </div>
-  </Teleport>
+        </template>
+      </div>
+    </form>
+  </ModalDialog>
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, reactive, ref, watch } from "vue";
+import { computed, reactive, ref, watch } from "vue";
+import ModalDialog from "../../../components/ui/ModalDialog.vue";
 import Switch from "../../../components/ui/Switch.vue";
 import { useI18n } from "../../../i18n/index.js";
 import { apiClient } from "../../../services/apiClient.js";
@@ -169,7 +192,9 @@ const emit = defineEmits<{
 const i18n = useI18n();
 const dialogRef = ref<HTMLElement | null>(null);
 const saving = ref(false);
-const errorMsg = ref("");
+const requestError = ref<string | null>(null);
+const requestWarning = ref<string | null>(null);
+const fieldErrors = reactive<Record<string, string>>({});
 
 const isEdit = computed(() => Boolean(props.camera?.id));
 const isChildSlice = computed(() => Boolean(props.camera?.parent_camera_id));
@@ -189,8 +214,10 @@ const form = reactive({
 
 watch(
   () => props.open,
-  async (isOpen) => {
-    errorMsg.value = "";
+  (_isOpen) => {
+    requestError.value = null;
+    requestWarning.value = null;
+    Object.keys(fieldErrors).forEach((k) => delete fieldErrors[k]);
     const c = props.camera;
     form.name = c?.name || "";
     form.rtsp_url = "";
@@ -202,20 +229,23 @@ watch(
     form.onvif_xaddr = c?.onvif_xaddr || "";
     form.onvif_user = c?.onvif_user || "";
     form.onvif_pass = "";
-
-    if (isOpen) {
-      await nextTick();
-      dialogRef.value?.querySelector<HTMLElement>("input")?.focus();
-    }
   }
 );
 
 async function submitForm(): Promise<void> {
-  errorMsg.value = "";
+  requestError.value = null;
+  requestWarning.value = null;
+  Object.keys(fieldErrors).forEach((k) => delete fieldErrors[k]);
+
+  if (!form.name.trim()) {
+    fieldErrors.name = i18n.t("cfg.cameras.nameLabel") + " is required";
+    return;
+  }
+
   const vMean = form.target_vmaf === "" || form.target_vmaf === null ? null : Number(form.target_vmaf);
   const vP25 = form.target_vmaf_p25 === "" || form.target_vmaf_p25 === null ? null : Number(form.target_vmaf_p25);
   if (vMean !== null && vP25 !== null && vP25 > vMean) {
-    errorMsg.value = i18n.t("cfg.errors.vmafOrder");
+    requestError.value = i18n.t("cfg.errors.vmafOrder");
     return;
   }
 
@@ -232,7 +262,7 @@ async function submitForm(): Promise<void> {
     if (form.rtsp_url.trim()) {
       payload.rtsp_url = form.rtsp_url.trim();
     } else if (!isEdit.value) {
-      errorMsg.value = i18n.t("cfg.cameras.rtspRequired");
+      fieldErrors.rtsp_url = i18n.t("cfg.cameras.rtspRequired");
       return;
     }
     payload.onvif_xaddr = form.onvif_xaddr.trim() || null;
@@ -244,48 +274,26 @@ async function submitForm(): Promise<void> {
 
   saving.value = true;
   try {
-    if (isEdit.value) {
-      await apiClient.request(`/api/cameras/${props.camera.id}`, {
-        method: "PATCH",
-        body: payload,
-      });
-    } else {
-      await apiClient.request("/api/cameras", {
-        method: "POST",
-        body: payload,
-      });
-    }
+    const res = isEdit.value
+      ? await apiClient.request<{ warning?: string; projection_synced?: boolean }>(`/api/cameras/${props.camera.id}`, {
+          method: "PATCH",
+          body: payload,
+        })
+      : await apiClient.request<{ warning?: string; projection_synced?: boolean }>("/api/cameras", {
+          method: "POST",
+          body: payload,
+        });
+    form.onvif_pass = "";
     emit("saved");
+    if (res?.warning || res?.projection_synced === false) {
+      requestWarning.value = res?.warning || i18n.t("cfg.cameras.projectionPendingWarning");
+      return;
+    }
     emit("close");
   } catch (err: any) {
-    errorMsg.value = err?.message || i18n.t("cfg.cameras.saveFailed");
+    requestError.value = err?.message || i18n.t("cfg.cameras.saveFailed");
   } finally {
     saving.value = false;
-  }
-}
-
-function onKeyDown(e: KeyboardEvent): void {
-  if (e.key === "Escape") {
-    e.stopPropagation();
-    emit("close");
-    return;
-  }
-  if (e.key === "Tab" && dialogRef.value) {
-    const nodes = Array.from(
-      dialogRef.value.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), input:not([disabled]), select:not([disabled]), summary'
-      )
-    );
-    if (!nodes.length) return;
-    const first = nodes[0]!;
-    const last = nodes[nodes.length - 1]!;
-    if (e.shiftKey && document.activeElement === first) {
-      e.preventDefault();
-      last.focus();
-    } else if (!e.shiftKey && document.activeElement === last) {
-      e.preventDefault();
-      first.focus();
-    }
   }
 }
 </script>
@@ -309,6 +317,7 @@ function onKeyDown(e: KeyboardEvent): void {
 .q-details summary { cursor: pointer; font-weight: 600; font-size: var(--fs-sm); min-height: 32px; display: flex; align-items: center; }
 .q-details-body { margin-top: 10px; display: grid; gap: 10px; }
 .q-err { color: var(--crit); font-size: var(--fs-sm); font-weight: 600; }
+.q-warn { color: var(--warn); font-size: var(--fs-sm); font-weight: 600; }
 .q-modal-actions { display: flex; justify-content: flex-end; gap: 10px; }
 .btn { min-height: 44px; }
 </style>

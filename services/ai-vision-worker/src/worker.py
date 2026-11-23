@@ -4,8 +4,8 @@ import json
 import logging
 import threading
 import time
-from collections.abc import Sequence
-from typing import Any
+from collections.abc import Callable, Sequence
+from typing import Any, TypeVar
 
 import numpy as np
 import pymysql
@@ -19,6 +19,7 @@ from src.stream_reader import CameraStreamReader, FrameQueue
 from src.toggle_sync import ToggleSynchronizer
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 
 def partition_boxes_for_slice(
@@ -77,6 +78,8 @@ class CameraWorkerPipeline:
     Redis publication, forensic activity indexing, and event deduplication for a camera.
     """
 
+    _DB_STALE_PING_SEC = 60.0
+
     def __init__(
         self,
         camera_id: int,
@@ -106,7 +109,12 @@ class CameraWorkerPipeline:
                 db_connection._lock = self._db_lock
             except (AttributeError, TypeError) as exc:
                 logger.warning("Could not attach shared DB lock to connection: %s", exc)
+        self._last_db_ok_ts: float = time.monotonic()
         self.window_duration_sec = window_duration_sec
+
+        self._slices_lock = threading.Lock()
+        self._split_count = max(1, int(split_count))
+        self._child_slices: list[dict[str, Any]] = list(child_slices or [])
 
         self.activity_indexer = ActivityIndexer(window_duration_sec=window_duration_sec)
         self.stream_reader = CameraStreamReader(
@@ -114,12 +122,9 @@ class CameraWorkerPipeline:
             rtsp_url=rtsp_url,
             target_fps=target_fps,
             rtsp_transport=rtsp_transport,
+            is_active_fn=self._has_active_classes,
         )
         self.frame_queue = FrameQueue(maxsize=2)
-
-        self._slices_lock = threading.Lock()
-        self._split_count = max(1, int(split_count))
-        self._child_slices: list[dict[str, Any]] = list(child_slices or [])
 
         self._stop_event = threading.Event()
         self._reader_thread: threading.Thread | None = None
@@ -129,6 +134,9 @@ class CameraWorkerPipeline:
         self.consumer_errors: int = 0
         self.dropped_activity_windows: int = 0
         self._buffered_windows: list[ActivityWindow] = []
+        self._was_active: bool = False
+        self._active_overlay_targets: set[int] = set()
+        self._last_seq: int = 0
 
     def set_slices(self, split_count: int, child_slices: Sequence[dict[str, Any]]) -> None:
         with self._slices_lock:
@@ -138,6 +146,15 @@ class CameraWorkerPipeline:
     def get_slice_ids(self) -> list[int]:
         with self._slices_lock:
             return [int(s["id"]) for s in self._child_slices if "id" in s]
+
+    def _has_active_classes(self) -> bool:
+        """Return True when the parent camera or any child slice has active classes enabled."""
+        if self.toggle_sync.get_state(self.camera_id).active_classes:
+            return True
+        for slice_id in self.get_slice_ids():
+            if self.toggle_sync.get_state(slice_id).active_classes:
+                return True
+        return False
 
     def notify_recording_status(self, recording_id: int, status: str) -> None:
         if status == "RECORDING":
@@ -153,12 +170,44 @@ class CameraWorkerPipeline:
     def is_consumer_alive(self) -> bool:
         return bool(self._consumer_thread and self._consumer_thread.is_alive())
 
-    def _reconnect_db_safely(self) -> None:
+    def _reconnect_db_safely(self) -> bool:
         if self.db_connection is not None and hasattr(self.db_connection, "ping"):
             try:
                 self.db_connection.ping(reconnect=True)
+                self._last_db_ok_ts = time.monotonic()
+                return True
             except (pymysql.MySQLError, OSError) as exc:
                 logger.warning("DB reconnect failed for camera %d: %s", self.camera_id, exc)
+                return False
+        return False
+
+    def _ensure_db_open(self) -> None:
+        if self.db_connection is None or not hasattr(self.db_connection, "ping"):
+            return
+        is_closed = getattr(self.db_connection, "open", True) is False
+        is_stale = (time.monotonic() - self._last_db_ok_ts) >= self._DB_STALE_PING_SEC
+        if is_closed or is_stale:
+            self._reconnect_db_safely()
+
+    def _run_db_with_retry(self, op_name: str, fn: Callable[[], _T]) -> _T:
+        lock = self._db_lock or threading.Lock()
+        with lock:
+            self._ensure_db_open()
+            try:
+                result = fn()
+                self._last_db_ok_ts = time.monotonic()
+                return result
+            except (pymysql.OperationalError, pymysql.InterfaceError) as exc:
+                logger.warning(
+                    "MySQL connection error during %s for camera %d (%s); reconnecting and retrying once",
+                    op_name,
+                    self.camera_id,
+                    exc,
+                )
+                self._reconnect_db_safely()
+                result = fn()
+                self._last_db_ok_ts = time.monotonic()
+                return result
 
     def _resolve_active_recording_id(self, timestamp: float) -> int | None:
         """Resolve active RECORDING row immediately so early detections never write recording_id=NULL."""
@@ -167,30 +216,31 @@ class CameraWorkerPipeline:
         if self.current_recording_id is not None and (timestamp - self._recording_lookup_ts) < 5.0:
             return self.current_recording_id
 
-        lock = self._db_lock or threading.Lock()
+        def _query() -> int | None:
+            with self.db_connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT id, UNIX_TIMESTAMP(started_at) AS start_ts
+                    FROM recordings
+                    WHERE camera_id = %s
+                      AND status = 'RECORDING'
+                    ORDER BY started_at DESC, id DESC
+                    LIMIT 1
+                    """,
+                    (self.camera_id,),
+                )
+                row = cursor.fetchone()
+                if isinstance(row, dict) and row.get("id"):
+                    self.current_recording_id = int(row["id"])
+                    if row.get("start_ts") is not None:
+                        self.activity_indexer.set_recording_start_ts(float(row["start_ts"]))
+                elif isinstance(row, (list, tuple)) and len(row) > 0 and row[0]:
+                    self.current_recording_id = int(row[0])
+            self._recording_lookup_ts = timestamp
+            return self.current_recording_id
+
         try:
-            with lock:
-                self._reconnect_db_safely()
-                with self.db_connection.cursor() as cursor:
-                    cursor.execute(
-                        """
-                        SELECT id, UNIX_TIMESTAMP(started_at) AS start_ts
-                        FROM recordings
-                        WHERE camera_id = %s
-                          AND status = 'RECORDING'
-                        ORDER BY started_at DESC, id DESC
-                        LIMIT 1
-                        """,
-                        (self.camera_id,),
-                    )
-                    row = cursor.fetchone()
-                    if isinstance(row, dict) and row.get("id"):
-                        self.current_recording_id = int(row["id"])
-                        if row.get("start_ts") is not None:
-                            self.activity_indexer.set_recording_start_ts(float(row["start_ts"]))
-                    elif isinstance(row, (list, tuple)) and len(row) > 0 and row[0]:
-                        self.current_recording_id = int(row[0])
-                self._recording_lookup_ts = timestamp
+            return self._run_db_with_retry("active recording lookup", _query)
         except (pymysql.MySQLError, OSError, ValueError, TypeError, KeyError, IndexError) as exc:
             logger.debug("Active recording lookup skipped for camera %d: %s", self.camera_id, exc)
         return self.current_recording_id
@@ -290,37 +340,34 @@ class CameraWorkerPipeline:
         if self.db_connection is None:
             return
 
-        lock = self._db_lock or threading.Lock()
+        def _flush() -> None:
+            while self._buffered_windows:
+                buf_win = self._buffered_windows[0]
+                persisted = self._persist_single_window(buf_win, is_retry=True)
+                self._buffered_windows.pop(0)
+                if not persisted:
+                    self.dropped_activity_windows += 1
+                    logger.warning(
+                        "Dropping buffered activity window (ts=%.1f) for camera %d: no time-contained recording found",
+                        getattr(buf_win, "window_start_ts", buf_win.start_offset_sec),
+                        self.camera_id,
+                    )
+
+            if not self._persist_single_window(window, is_retry=False):
+                if len(self._buffered_windows) < 5:
+                    self._buffered_windows.append(window)
+                else:
+                    self.dropped_activity_windows += 1
+                    logger.warning(
+                        "Dropping activity window (ts=%.1f) for camera %d: buffer full and no matching recording",
+                        getattr(window, "window_start_ts", window.start_offset_sec),
+                        self.camera_id,
+                    )
+
         try:
-            with lock:
-                self._reconnect_db_safely()
-
-                if self._buffered_windows:
-                    pending = list(self._buffered_windows)
-                    self._buffered_windows.clear()
-                    for buf_win in pending:
-                        if not self._persist_single_window(buf_win, is_retry=True):
-                            self.dropped_activity_windows += 1
-                            logger.warning(
-                                "Dropping buffered activity window (ts=%.1f) for camera %d: no time-contained recording found",
-                                getattr(buf_win, "window_start_ts", buf_win.start_offset_sec),
-                                self.camera_id,
-                            )
-
-                if not self._persist_single_window(window, is_retry=False):
-                    if len(self._buffered_windows) < 5:
-                        self._buffered_windows.append(window)
-                    else:
-                        self.dropped_activity_windows += 1
-                        logger.warning(
-                            "Dropping activity window (ts=%.1f) for camera %d: buffer full and no matching recording",
-                            getattr(window, "window_start_ts", window.start_offset_sec),
-                            self.camera_id,
-                        )
+            self._run_db_with_retry("flush activity window", _flush)
         except (pymysql.OperationalError, pymysql.InterfaceError) as exc:
             logger.error("MySQL operational/interface error flushing activity window: %s", exc)
-            with lock:
-                self._reconnect_db_safely()
         except (pymysql.MySQLError, RuntimeError, OSError, ValueError, KeyError) as exc:
             logger.error("Failed to flush activity window to MySQL: %s", exc)
 
@@ -328,41 +375,40 @@ class CameraWorkerPipeline:
         if self.db_connection is None:
             return True
 
-        lock = self._db_lock or threading.Lock()
+        def _insert() -> bool:
+            with self.db_connection.cursor() as cursor:
+                sql = """
+                INSERT INTO ai_detection_events
+                (camera_id, recording_id, class_id, class_name, confidence, bbox_json, snapshot_path, detected_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                """
+                cursor.execute(
+                    sql,
+                    (
+                        event["camera_id"],
+                        event["recording_id"],
+                        event["class_id"],
+                        event["class_name"],
+                        event["confidence"],
+                        json.dumps(event["bbox_json"]),
+                        event.get("snapshot_path"),
+                        event["detected_at"],
+                    ),
+                )
+            self.db_connection.commit()
+            return True
+
         try:
-            with lock:
-                self._reconnect_db_safely()
-                with self.db_connection.cursor() as cursor:
-                    sql = """
-                    INSERT INTO ai_detection_events
-                    (camera_id, recording_id, class_id, class_name, confidence, bbox_json, snapshot_path, detected_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                    """
-                    cursor.execute(
-                        sql,
-                        (
-                            event["camera_id"],
-                            event["recording_id"],
-                            event["class_id"],
-                            event["class_name"],
-                            event["confidence"],
-                            json.dumps(event["bbox_json"]),
-                            event.get("snapshot_path"),
-                            event["detected_at"],
-                        ),
-                    )
-                self.db_connection.commit()
-                return True
+            return self._run_db_with_retry("flush detection event", _insert)
         except (pymysql.OperationalError, pymysql.InterfaceError) as exc:
             logger.error("MySQL operational/interface error flushing detection event: %s", exc)
-            with lock:
-                self._reconnect_db_safely()
             return False
         except (pymysql.MySQLError, AttributeError, OSError, ValueError) as exc:
             logger.error("Failed to flush detection event to MySQL: %s", exc)
             return False
 
     def _publish_detections(self, target_camera_id: int, seq: int, frame_ts_ms: int, boxes: Sequence[dict[str, Any]]) -> None:
+        self._last_seq = max(self._last_seq, int(seq))
         if self.redis_client is None:
             return
         try:
@@ -384,8 +430,41 @@ class CameraWorkerPipeline:
                 ],
             }
             self.redis_client.publish("ai:detections", json.dumps(publish_payload))
+            if boxes:
+                self._active_overlay_targets.add(target_camera_id)
+            else:
+                self._active_overlay_targets.discard(target_camera_id)
         except (redis.RedisError, OSError, TypeError, ValueError) as exc:
             logger.error("Failed to publish ai:detections to Redis: %s", exc)
+
+    def _next_idle_seq(self) -> int:
+        lock = getattr(self.detector, "_inference_lock", None)
+        seq_map = getattr(self.detector, "_seq_by_camera", None)
+        if lock is not None and isinstance(seq_map, dict):
+            with lock:
+                next_seq = int(seq_map.get(self.camera_id, self._last_seq)) + 1
+                seq_map[self.camera_id] = next_seq
+                return next_seq
+        self._last_seq += 1
+        return self._last_seq
+
+    def _flush_inactive_overlay_if_needed(self, now: float) -> None:
+        """Emit a single empty detection message per target on active->inactive transition."""
+        if not self._was_active and not self._active_overlay_targets:
+            return
+        if self._has_active_classes():
+            return
+        targets = [self.camera_id]
+        with self._slices_lock:
+            if self._split_count > 1 and self._child_slices:
+                targets.extend(int(s["id"]) for s in self._child_slices if "id" in s)
+        all_targets = list(dict.fromkeys([*targets, *sorted(self._active_overlay_targets)]))
+        next_seq = self._next_idle_seq()
+        frame_ts_ms = int(now * 1000)
+        for target_id in all_targets:
+            self._publish_detections(target_id, next_seq, frame_ts_ms, [])
+        self._was_active = False
+        self._active_overlay_targets.clear()
 
     def process_single_frame(
         self,
@@ -408,6 +487,7 @@ class CameraWorkerPipeline:
                 capture_ts_ms=capture_ts_ms,
             )
             self._publish_detections(self.camera_id, dets["seq"], dets["frame_ts_ms"], dets["boxes"])
+            self._was_active = bool(parent_state.active_classes)
 
             closed_windows = self.activity_indexer.add_frame(timestamp, dets["boxes"])
             for win in closed_windows:
@@ -482,6 +562,7 @@ class CameraWorkerPipeline:
                     if not committed:
                         self.event_dedup.revert_cooldown(slice_cam_id, event["class_id"])
 
+        self._was_active = bool(union_classes)
         return dets
 
     def _consumer_loop(self) -> None:
@@ -493,6 +574,7 @@ class CameraWorkerPipeline:
                     now = time.time()
                     for win in self.activity_indexer.check_closed_windows(now):
                         self.flush_activity_window(win)
+                    self._flush_inactive_overlay_if_needed(now)
                 except Exception:
                     self.consumer_errors += 1
                     logger.exception("Error flushing timed-out activity window for camera %d", self.camera_id)

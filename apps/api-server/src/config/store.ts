@@ -66,6 +66,7 @@ export interface ConfigPersistencePort {
   readAuditLogs(limit: number): Promise<{ source: "db" | "memory"; degraded: boolean; logs: ConfigAuditEntry[] }>;
   recordStandaloneAuditLog(entry: Omit<ConfigAuditEntry, "id" | "timestamp">): Promise<void>;
   publishConfigChanged(payload: Record<string, unknown>): Promise<void>;
+  resyncActiveRootCamerasTransport(transport: "tcp" | "udp"): Promise<void>;
 }
 
 export class InMemoryConfigAdapter implements ConfigPersistencePort {
@@ -74,6 +75,7 @@ export class InMemoryConfigAdapter implements ConfigPersistencePort {
   private nextId = 1;
   public publishedEvents: Array<Record<string, unknown>> = [];
   public globalStaticCqInvalidations = 0;
+  public transportResyncs: Array<"tcp" | "udp"> = [];
 
   async readAllRawSections(): Promise<Partial<Record<SystemConfigSectionKey, unknown>>> {
     return JSON.parse(JSON.stringify(this.sections));
@@ -139,6 +141,10 @@ export class InMemoryConfigAdapter implements ConfigPersistencePort {
 
   async publishConfigChanged(payload: Record<string, unknown>): Promise<void> {
     this.publishedEvents.push(payload);
+  }
+
+  async resyncActiveRootCamerasTransport(transport: "tcp" | "udp"): Promise<void> {
+    this.transportResyncs.push(transport);
   }
 }
 
@@ -363,6 +369,18 @@ export class MysqlRedisConfigAdapter implements ConfigPersistencePort {
       console.warn(`[SystemConfigStore] Redis publish skipped: ${err?.message}`);
     }
   }
+
+  async resyncActiveRootCamerasTransport(transport: "tcp" | "udp"): Promise<void> {
+    try {
+      const { CameraProvisioningService } = await import("../cameras/provisioning.service.js");
+      const provisioning = new CameraProvisioningService(this.getPool(), this.getRedis());
+      await provisioning.resyncActiveRootCamerasTransport(transport);
+    } catch (err: any) {
+      console.warn(
+        `[SystemConfigStore] Active root camera MediaMTX transport re-sync skipped: ${err?.message}`
+      );
+    }
+  }
 }
 
 export type ConfigChangeListener = (
@@ -370,20 +388,51 @@ export type ConfigChangeListener = (
   updatedSections: SystemConfigSectionKey[]
 ) => void;
 
+export const DEFAULT_CONFIG_CACHE_TTL_MS = 15_000;
+
 export class SystemConfigStore {
   private listeners = new Set<ConfigChangeListener>();
   private storageRootOverride?: string;
+  private readonly cacheTtlMs: number;
+  private cachedConfig: FullSystemConfig | null = null;
+  private cacheExpiresAt = 0;
+  private inflightRead: Promise<FullSystemConfig> | null = null;
+  private cacheEpoch = 0;
 
   constructor(
     private persistence: ConfigPersistencePort = new MysqlRedisConfigAdapter(),
-    options?: { storageRoot?: string }
+    options?: { storageRoot?: string; cacheTtlMs?: number }
   ) {
     this.storageRootOverride = options?.storageRoot;
+    this.cacheTtlMs =
+      options?.cacheTtlMs !== undefined && Number.isFinite(options.cacheTtlMs) && options.cacheTtlMs >= 0
+        ? options.cacheTtlMs
+        : DEFAULT_CONFIG_CACHE_TTL_MS;
   }
 
   setPersistence(persistence: ConfigPersistencePort, options?: { storageRoot?: string }): void {
     this.persistence = persistence;
     this.storageRootOverride = options?.storageRoot;
+    this.invalidate();
+  }
+
+  invalidate(): void {
+    this.cacheEpoch += 1;
+    this.cachedConfig = null;
+    this.cacheExpiresAt = 0;
+    this.inflightRead = null;
+  }
+
+  private setCachedConfig(config: FullSystemConfig): void {
+    this.cacheEpoch += 1;
+    if (this.cacheTtlMs > 0) {
+      this.cachedConfig = structuredClone(config);
+      this.cacheExpiresAt = Date.now() + this.cacheTtlMs;
+    } else {
+      this.cachedConfig = null;
+      this.cacheExpiresAt = 0;
+    }
+    this.inflightRead = null;
   }
 
   subscribe(listener: ConfigChangeListener): () => void {
@@ -407,8 +456,33 @@ export class SystemConfigStore {
   }
 
   async getFullConfig(): Promise<FullSystemConfig> {
-    const raw = await this.persistence.readAllRawSections();
-    return this.hydrateFromRaw(raw);
+    const now = Date.now();
+    if (this.cachedConfig && now < this.cacheExpiresAt) {
+      return structuredClone(this.cachedConfig);
+    }
+    if (this.inflightRead) {
+      return structuredClone(await this.inflightRead);
+    }
+
+    const readEpoch = this.cacheEpoch;
+    const promise = (async (): Promise<FullSystemConfig> => {
+      const raw = await this.persistence.readAllRawSections();
+      const hydrated = this.hydrateFromRaw(raw);
+      if (this.cacheEpoch === readEpoch && this.cacheTtlMs > 0) {
+        this.cachedConfig = structuredClone(hydrated);
+        this.cacheExpiresAt = Date.now() + this.cacheTtlMs;
+      }
+      return hydrated;
+    })();
+
+    this.inflightRead = promise;
+    try {
+      return structuredClone(await promise);
+    } finally {
+      if (this.inflightRead === promise) {
+        this.inflightRead = null;
+      }
+    }
   }
 
   async syncRuntimeSettings(): Promise<FullSystemConfig> {
@@ -443,12 +517,14 @@ export class SystemConfigStore {
     }
 
     const storageRoot = this.storageRootOverride ?? resolveDefaultStorageRoot();
+    let resyncTransport: "tcp" | "udp" | null = null;
 
     const mergedConfig = await this.persistence.transactionalUpdate(async (currentRaw) => {
       const currentFull = this.hydrateFromRaw(currentRaw);
       const nextFull: FullSystemConfig = JSON.parse(JSON.stringify(currentFull));
       const updatedSections: Partial<Record<SystemConfigSectionKey, unknown>> = {};
       let invalidateGlobalStaticCq = false;
+      resyncTransport = null;
 
       for (const sectionKey of touchedKeys) {
         const incomingPatch = partial[sectionKey] as Record<string, unknown>;
@@ -499,6 +575,14 @@ export class SystemConfigStore {
           }
         }
 
+        if (sectionKey === "camera_streaming") {
+          const prevStream = currentFull.camera_streaming;
+          const nextStream = validation.data as FullSystemConfig["camera_streaming"];
+          if (prevStream.defaultTransport !== nextStream.defaultTransport) {
+            resyncTransport = nextStream.defaultTransport;
+          }
+        }
+
         (nextFull as Record<string, unknown>)[sectionKey] = validation.data;
         updatedSections[sectionKey] = validation.data;
       }
@@ -512,8 +596,14 @@ export class SystemConfigStore {
       };
     }, actor);
 
+    this.setCachedConfig(mergedConfig);
+
     if (touchedKeys.includes("storage")) {
       invalidateStorageBreakdownCache();
+    }
+
+    if (resyncTransport !== null) {
+      await this.persistence.resyncActiveRootCamerasTransport(resyncTransport);
     }
 
     setSecurityTokenLifetimes({
@@ -542,11 +632,19 @@ export class SystemConfigStore {
   }
 
   async resetToFactory(actor: AuditActor): Promise<FullSystemConfig> {
+    const previous = await this.getFullConfig().catch(() => cloneDefaultConfig());
     await this.persistence.transactionalReset(actor);
+    const defaults = cloneDefaultConfig();
+    this.setCachedConfig(defaults);
     setSecurityTokenLifetimes(null);
     setConfiguredAllowedOrigins(null);
     invalidateStorageBreakdownCache();
-    const defaults = cloneDefaultConfig();
+
+    if (previous.camera_streaming.defaultTransport !== defaults.camera_streaming.defaultTransport) {
+      await this.persistence.resyncActiveRootCamerasTransport(
+        defaults.camera_streaming.defaultTransport
+      );
+    }
 
     await this.persistence.publishConfigChanged({
       reset: true,
@@ -574,3 +672,76 @@ export class SystemConfigStore {
 }
 
 export const systemConfigStore = new SystemConfigStore();
+
+export interface ConfigInvalidationSubscriber {
+  subscribe: (channel: string, cb: (err?: Error | null) => void) => unknown;
+  on: (event: "message", listener: (channel: string, message: string) => void) => unknown;
+  off?: (event: "message", listener: (channel: string, message: string) => void) => unknown;
+  removeListener?: (
+    event: "message",
+    listener: (channel: string, message: string) => void
+  ) => unknown;
+}
+
+export function handleConfigChangedInvalidation(
+  store: SystemConfigStore,
+  message?: string,
+  onInvalidated?: (parsed: Record<string, unknown> | null) => void
+): void {
+  store.invalidate();
+  let parsed: Record<string, unknown> | null = null;
+  if (message) {
+    try {
+      const candidate = JSON.parse(message);
+      if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+        parsed = candidate as Record<string, unknown>;
+      }
+      if (
+        parsed?.reset === true ||
+        (Array.isArray(parsed?.updatedSections) && parsed.updatedSections.includes("storage"))
+      ) {
+        invalidateStorageBreakdownCache();
+      }
+    } catch {
+      // Malformed payload still invalidates the config store cache
+    }
+  }
+  onInvalidated?.(parsed);
+}
+
+export function subscribeConfigInvalidation(
+  store: SystemConfigStore,
+  subscriber: ConfigInvalidationSubscriber,
+  onInvalidated?: (parsed: Record<string, unknown> | null) => void
+): () => void {
+  const onMessage = (channel: string, message: string) => {
+    if (channel !== "system:config_changed") return;
+    handleConfigChangedInvalidation(store, message, onInvalidated);
+  };
+  subscriber.on("message", onMessage);
+  try {
+    const maybePromise = subscriber.subscribe("system:config_changed", (err) => {
+      if (err) {
+        console.warn(
+          `[SystemConfigStore] Failed to subscribe to system:config_changed: ${err.message}`
+        );
+      }
+    });
+    Promise.resolve(maybePromise).catch((err: any) => {
+      console.warn(
+        `[SystemConfigStore] Failed to subscribe to system:config_changed: ${err?.message}`
+      );
+    });
+  } catch (err: any) {
+    console.warn(
+      `[SystemConfigStore] Failed to subscribe to system:config_changed: ${err?.message}`
+    );
+  }
+  return () => {
+    if (typeof subscriber.off === "function") {
+      subscriber.off("message", onMessage);
+    } else {
+      subscriber.removeListener?.("message", onMessage);
+    }
+  };
+}

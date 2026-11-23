@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -37,6 +38,100 @@ MAX_RTSP_BODY_BYTES = 524288
 CONNECT_TIMEOUT_SEC = float(os.getenv("RTSP_PROXY_CONNECT_TIMEOUT_SEC", "5.0"))
 IDLE_TIMEOUT_SEC = float(os.getenv("RTSP_PROXY_IDLE_TIMEOUT_SEC", "300"))
 MAX_CONNECTIONS = int(os.getenv("RTSP_PROXY_MAX_CONNECTIONS", "50"))
+
+INTERNAL_SERVICE_HOSTS = frozenset(
+    {
+        "localhost",
+        "mysql",
+        "vms-mysql",
+        "redis",
+        "vms-redis",
+        "mediamtx",
+        "vms-mediamtx",
+        "api-server",
+        "vms-api-server",
+        "rtsp-proxy",
+        "vms-rtsp-proxy",
+        "recorder",
+        "vms-recorder",
+        "transcode-worker",
+        "vms-transcode-worker",
+        "ai-vision-worker",
+        "vms-ai-vision-worker",
+        "web-dashboard",
+        "vms-web-dashboard",
+        "metadata",
+        "metadata.google.internal",
+        "host.docker.internal",
+    }
+)
+_IPV4_THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")
+_BLOCKED_EXACT_IPS = frozenset(
+    {
+        ipaddress.ip_address("100.100.100.200"),
+        ipaddress.ip_address("fd00:ec2::254"),
+    }
+)
+
+
+def is_blocked_ip_address(raw_ip: str) -> bool:
+    """Return True if raw_ip belongs to loopback, link-local, unspecified, multicast, or cloud metadata ranges."""
+    cleaned = (raw_ip or "").strip().lower().strip("[]")
+    if not cleaned:
+        return True
+    cleaned = cleaned.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+        return True
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _IPV4_THIS_NETWORK:
+        return True
+    return ip in _BLOCKED_EXACT_IPS
+
+
+def is_blocked_hostname(raw_host: str) -> bool:
+    """Return True if raw_host is an internal service name, obfuscated IPv4 form, or blocked IP literal."""
+    host = (raw_host or "").strip().lower().strip("[]").rstrip(".")
+    if not host:
+        return True
+    if host in INTERNAL_SERVICE_HOSTS or host.endswith((".internal", ".localhost")):
+        return True
+    try:
+        ipaddress.ip_address(host.split("%", 1)[0])
+        return is_blocked_ip_address(host)
+    except ValueError:
+        pass
+    if re.fullmatch(r"(?:0x[0-9a-f]+|\d+)", host):
+        return True
+    return bool(re.fullmatch(r"(?:\d+|0x[0-9a-f]+)(?:\.(?:\d+|0x[0-9a-f]+)){1,3}", host))
+
+
+def resolve_and_validate_host(host: str, port: int) -> list[tuple[socket.AddressFamily, socket.SocketKind, int, str, tuple]]:
+    """Resolve host via getaddrinfo and ensure every returned IP passes the outbound network guard."""
+    clean_host = (host or "").strip().strip("[]")
+    if is_blocked_hostname(clean_host):
+        raise ValueError(f"Blocked outbound host: {clean_host or '<empty>'}")
+    records = socket.getaddrinfo(clean_host, port, type=socket.SOCK_STREAM)
+    if not records:
+        raise ValueError(f"Unable to resolve host: {clean_host}")
+    for entry in records:
+        ip_str = str(entry[4][0])
+        if is_blocked_ip_address(ip_str):
+            raise ValueError(f"Outbound target resolves to blocked address: {ip_str}")
+    return records
+
+
+def validate_content_base(content_base: str) -> str:
+    """Validate an upstream Content-Base / Content-Location URI against the outbound host/IP policy."""
+    parsed = parse_rtsp_target_url(content_base)
+    if not parsed:
+        raise ValueError(f"Invalid or unsupported Content-Base URI: {mask_sensitive(content_base)}")
+    resolve_and_validate_host(str(parsed["host"]), int(parsed["port"]))  # type: ignore[arg-type]
+    return content_base.strip()
 
 
 def mask_sensitive(text: str) -> str:
@@ -373,6 +468,9 @@ def rewrite_rtsp_request_uri(
     host_port = format_host_port(target_host, target_port)
     merged_query = client_query or target_query
 
+    if content_base:
+        content_base = validate_content_base(content_base)
+
     if not sub or sub == "/":
         if content_base and method.upper() in ("PLAY", "PAUSE", "TEARDOWN", "GET_PARAMETER", "SET_PARAMETER"):
             return content_base
@@ -438,6 +536,62 @@ def rewrite_client_rtsp_message(
             new_headers = lines[0] + b"\r\n" + auth_header + lines[1]
 
     return new_headers + body_part
+
+
+def _is_tcp_interleaved_transport_spec(spec: str) -> bool:
+    parts = [p.strip().lower() for p in spec.split(";") if p.strip()]
+    if not parts:
+        return False
+    proto = parts[0]
+    params = parts[1:]
+    if "/udp" in proto:
+        return False
+    if any(p.startswith(("client_port=", "server_port=", "port=")) for p in params):
+        return False
+    has_interleaved = any(
+        re.fullmatch(r"interleaved=\d+(?:-\d+)?", p) or p == "interleaved" for p in params
+    )
+    if proto.endswith("/tcp"):
+        return True
+    return proto in ("rtp/avp", "rtp/savp") and has_interleaved
+
+
+def validate_setup_transport(msg_bytes: bytes) -> bytes | None:
+    """
+    Reject non-interleaved UDP SETUP requests with deterministic 461 Unsupported Transport
+    because this proxy only relays TCP-interleaved RTP frames (Q-06).
+    """
+    header_end = msg_bytes.find(b"\r\n\r\n")
+    headers_bytes = msg_bytes[:header_end] if header_end != -1 else msg_bytes
+    lines = headers_bytes.split(b"\r\n")
+    if not lines:
+        return None
+    req_parts = lines[0].decode("latin-1", errors="ignore").strip().split()
+    if not req_parts or req_parts[0].upper() != "SETUP":
+        return None
+
+    cseq = "1"
+    specs: list[str] = []
+    for line_bytes in lines[1:]:
+        line = line_bytes.decode("latin-1", errors="ignore")
+        lower = line.lower()
+        if lower.startswith("cseq:"):
+            cseq_val = line.split(":", 1)[1].strip()
+            if cseq_val.isdigit():
+                cseq = cseq_val
+        elif lower.startswith("transport:"):
+            raw_val = line.split(":", 1)[1].strip()
+            for item in raw_val.split(","):
+                item_clean = item.strip()
+                if item_clean:
+                    specs.append(item_clean)
+
+    if specs and all(_is_tcp_interleaved_transport_spec(spec) for spec in specs):
+        return None
+
+    return (
+        f"RTSP/1.0 461 Unsupported Transport\r\nCSeq: {cseq}\r\nContent-Length: 0\r\n\r\n"
+    ).encode("latin-1")
 
 
 def rewrite_server_rtsp_message(msg_bytes: bytes) -> bytes:
@@ -622,8 +776,30 @@ def connect_upstream_socket(
     timeout: float = 5.0,
     tls_verify: bool | None = None,
 ) -> socket.socket:
-    """Connect TCP or TLS (rtsps://) socket to upstream camera (MED-03)."""
-    raw_sock = socket.create_connection((host, port), timeout=timeout)
+    """Connect TCP or TLS (rtsps://) socket directly to a validated resolved IP (Q-12 / MED-03)."""
+    clean_host = (host or "").strip().strip("[]")
+    addrinfo = resolve_and_validate_host(clean_host, port)
+    last_err: OSError | None = None
+    raw_sock: socket.socket | None = None
+    for family, socktype, proto, _, sockaddr in addrinfo:
+        sock: socket.socket | None = None
+        try:
+            sock = socket.socket(family, socktype or socket.SOCK_STREAM, proto)
+            sock.settimeout(timeout)
+            sock.connect(sockaddr)
+            raw_sock = sock
+            break
+        except OSError as exc:
+            last_err = exc
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    if raw_sock is None:
+        assert last_err is not None
+        raise last_err
+
     if scheme.lower() == "rtsps":
         verify = (
             tls_verify
@@ -634,8 +810,14 @@ def connect_upstream_socket(
         if not verify:
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
-        tls_sock = ctx.wrap_socket(raw_sock, server_hostname=host if verify else None)
-        return tls_sock
+        try:
+            return ctx.wrap_socket(raw_sock, server_hostname=clean_host)
+        except Exception:
+            try:
+                raw_sock.close()
+            except OSError:
+                pass
+            raise
     return raw_sock
 
 
@@ -713,6 +895,10 @@ def handle_client(client: socket.socket, addr, release_slot=None) -> None:
         return rewritten
 
     def forward_client_rtsp(msg_bytes: bytes) -> None:
+        rejection = validate_setup_transport(msg_bytes)
+        if rejection is not None:
+            send_to_client(rejection)
+            return
         send_to_upstream(prepare_upstream_request(msg_bytes))
 
     def handle_server_message(msg_bytes: bytes) -> None:
@@ -737,7 +923,14 @@ def handle_client(client: socket.socket, addr, release_slot=None) -> None:
 
         discovered_cb = extract_content_base(msg_bytes)
         if discovered_cb:
-            content_base = discovered_cb
+            try:
+                content_base = validate_content_base(discovered_cb)
+            except (OSError, ValueError) as exc:
+                print(
+                    f"[RTSP-Proxy] Rejected unsafe Content-Base for cam{cam_id}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
         with auth_lock:
             digest_state["retries"] = 0

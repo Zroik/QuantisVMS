@@ -1,8 +1,9 @@
+import { EventEmitter } from "node:events";
 import dgram from "node:dgram";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import request from "supertest";
 import { createApp } from "../app.js";
 import { generateTokens } from "../auth/service.js";
@@ -34,6 +35,7 @@ describe("Phase 3 Backend: SystemConfigStore, StorageDirectoryManager & SNTP/Pin
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     systemConfigStore.setPersistence(new MysqlRedisConfigAdapter());
     setConfigOutboundDnsResolver(undefined);
     await fsp.rm(tempRoot, { recursive: true, force: true }).catch(() => {});
@@ -264,5 +266,42 @@ describe("Phase 3 Backend: SystemConfigStore, StorageDirectoryManager & SNTP/Pin
       .set("Authorization", `Bearer ${adminToken}`)
       .send({ host: "" });
     expect(rateLimited.status).toBe(429);
+  });
+
+  it("Task 3.5 (Q-13): POST /api/config/test-ntp and /sync-ntp return mode=diagnostic_probe and clockAdjusted=false", async () => {
+    setConfigOutboundDnsResolver(async () => [{ address: "203.0.113.123", family: 4 }]);
+
+    vi.spyOn(dgram, "createSocket").mockImplementation(() => {
+      const fakeSocket = new EventEmitter() as EventEmitter & {
+        send: (...args: any[]) => void;
+        close: () => void;
+      };
+      fakeSocket.close = () => {};
+      fakeSocket.send = (_buf, _offset, _len, _port, _addr, cb?: (err: Error | null) => void) => {
+        cb?.(null);
+        const resp = Buffer.alloc(48, 0);
+        resp[0] = 0x24;
+        resp[1] = 2;
+        const nowSec = Math.floor(Date.now() / 1000) + 2_208_988_800;
+        resp.writeUInt32BE(nowSec >>> 0, 40);
+        resp.writeUInt32BE(0, 44);
+        queueMicrotask(() => fakeSocket.emit("message", resp));
+      };
+      return fakeSocket as unknown as dgram.Socket;
+    });
+
+    for (const endpoint of ["/api/config/test-ntp", "/api/config/sync-ntp"]) {
+      const res = await request(app)
+        .post(endpoint)
+        .set("Authorization", `Bearer ${adminToken}`)
+        .send({ server: "pool.ntp.org" });
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(res.body.reachable).toBe(true);
+      expect(res.body.mode).toBe("diagnostic_probe");
+      expect(res.body.clockAdjusted).toBe(false);
+      expect(res.body.server).toBe("pool.ntp.org");
+    }
   });
 });

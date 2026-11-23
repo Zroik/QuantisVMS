@@ -1,28 +1,30 @@
 <template>
-  <Teleport to="body">
-    <div v-if="open" class="q-modal-backdrop" @mousedown.self="$emit('close')">
-      <div
-        ref="dialogRef"
-        class="q-modal-panel"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="onvif-disc-title"
-        @keydown="onKeyDown"
-      >
-        <div class="q-modal-head">
-          <div>
-            <p class="eb">{{ i18n.t("cfg.onvif.eyebrow") }}</p>
-            <h2 id="onvif-disc-title">{{ i18n.t("cfg.onvif.title") }}</h2>
-          </div>
-          <button
-            type="button"
-            class="q-icon-close"
-            :aria-label="i18n.t('cfg.actions.close')"
-            @click="$emit('close')"
-          >
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
-          </button>
+  <ModalDialog
+    :open="open"
+    title-id="onvif-disc-title"
+    :close-on-backdrop="true"
+    initial-focus-selector="#onvif-shared-user"
+    @close="$emit('close')"
+  >
+    <div
+      ref="dialogRef"
+      class="q-modal-panel"
+      role="document"
+    >
+      <div class="q-modal-head">
+        <div>
+          <p class="eb">{{ i18n.t("cfg.onvif.eyebrow") }}</p>
+          <h2 id="onvif-disc-title">{{ i18n.t("cfg.onvif.title") }}</h2>
         </div>
+        <button
+          type="button"
+          class="q-icon-close"
+          :aria-label="i18n.t('cfg.actions.close')"
+          @click="$emit('close')"
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
+        </button>
+      </div>
 
         <div class="q-creds-bar">
           <div class="q-field">
@@ -33,7 +35,7 @@
             <label for="onvif-shared-pass">{{ i18n.t("cfg.cameras.onvifPass") }}</label>
             <input id="onvif-shared-pass" v-model="sharedPass" type="password" class="q-input" />
           </div>
-          <button type="button" class="btn o" :disabled="scanning" @click="scanLan">
+          <button type="button" class="btn o" :disabled="scanning" @click="scanLan()">
             {{ scanning ? i18n.t("cfg.onvif.scanning") : i18n.t("cfg.onvif.rescanBtn") }}
           </button>
         </div>
@@ -78,31 +80,39 @@
         </div>
 
         <p v-if="errorMsg" class="q-err" role="alert">{{ errorMsg }}</p>
+        <p v-if="warningMsg" class="q-warn" role="status">{{ warningMsg }}</p>
 
         <div class="q-modal-actions">
-          <button type="button" class="btn o" @click="$emit('close')">
-            {{ i18n.t("cfg.actions.cancel") }}
-          </button>
-          <button
-            type="button"
-            class="btn p"
-            :disabled="adding || selectedDevices.length === 0"
-            @click="provisionSelected"
-          >
-            {{
-              adding
-                ? i18n.t("cfg.actions.saving")
-                : i18n.t("cfg.onvif.addSelectedBtn", { count: selectedDevices.length })
-            }}
-          </button>
+          <template v-if="warningMsg">
+            <button type="button" class="btn p" @click="$emit('close')">
+              {{ i18n.t("cfg.actions.close") }}
+            </button>
+          </template>
+          <template v-else>
+            <button type="button" class="btn o" @click="$emit('close')">
+              {{ i18n.t("cfg.actions.cancel") }}
+            </button>
+            <button
+              type="button"
+              class="btn p"
+              :disabled="adding || selectedDevices.length === 0"
+              @click="provisionSelected"
+            >
+              {{
+                adding
+                  ? i18n.t("cfg.actions.saving")
+                  : i18n.t("cfg.onvif.addSelectedBtn", { count: selectedDevices.length })
+              }}
+            </button>
+          </template>
         </div>
       </div>
-    </div>
-  </Teleport>
+  </ModalDialog>
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
+import ModalDialog from "../../../components/ui/ModalDialog.vue";
 import Switch from "../../../components/ui/Switch.vue";
 import { useI18n } from "../../../i18n/index.js";
 import { apiClient } from "../../../services/apiClient.js";
@@ -133,6 +143,8 @@ const sharedUser = ref("admin");
 const sharedPass = ref("");
 const devices = ref<DiscoveredItem[]>([]);
 const errorMsg = ref("");
+const warningMsg = ref("");
+let discoverySessionId = 0;
 
 const selectedDevices = computed(() =>
   devices.value.filter((d) => d.selected && !d.isAlreadyAdded)
@@ -142,19 +154,28 @@ watch(
   () => props.open,
   async (isOpen) => {
     errorMsg.value = "";
+    warningMsg.value = "";
     if (isOpen) {
-      await nextTick();
-      dialogRef.value?.querySelector<HTMLElement>("input, button")?.focus();
-      await scanLan();
+      const currentSession = ++discoverySessionId;
+      await scanLan(currentSession);
+    } else {
+      discoverySessionId++;
+      sharedPass.value = "";
+      devices.value = [];
+      errorMsg.value = "";
+      warningMsg.value = "";
     }
   }
 );
 
-async function scanLan(): Promise<void> {
+async function scanLan(sessionId?: number): Promise<void> {
+  const currentSession = sessionId ?? ++discoverySessionId;
   scanning.value = true;
   errorMsg.value = "";
+  warningMsg.value = "";
   try {
     const res = await apiClient.request<{ devices: any[] }>("/api/onvif/discover");
+    if (currentSession !== discoverySessionId) return;
     devices.value = (res.devices || []).map((d) => ({
       ip: String(d.ip || ""),
       xaddr: String(d.xaddr || ""),
@@ -166,15 +187,20 @@ async function scanLan(): Promise<void> {
       verifying: false,
     }));
   } catch (err: any) {
+    if (currentSession !== discoverySessionId) return;
     errorMsg.value = err?.message || i18n.t("cfg.onvif.scanFailed");
   } finally {
-    scanning.value = false;
+    if (currentSession === discoverySessionId) {
+      scanning.value = false;
+    }
   }
 }
 
 async function verifyDevice(dev: DiscoveredItem): Promise<void> {
+  const currentSession = discoverySessionId;
   dev.verifying = true;
   errorMsg.value = "";
+  warningMsg.value = "";
   try {
     const res = await apiClient.request<{ profiles?: Array<{ token: string }> }>("/api/onvif/verify", {
       method: "POST",
@@ -184,21 +210,31 @@ async function verifyDevice(dev: DiscoveredItem): Promise<void> {
         password: sharedPass.value || undefined,
       },
     });
+    if (currentSession !== discoverySessionId) return;
     dev.verified = true;
     dev.profileToken = res.profiles?.[0]?.token;
   } catch (err: any) {
+    if (currentSession !== discoverySessionId) return;
     errorMsg.value = err?.message || i18n.t("cfg.onvif.verifyFailed");
   } finally {
-    dev.verifying = false;
+    if (currentSession === discoverySessionId) {
+      dev.verifying = false;
+    }
   }
 }
 
 async function provisionSelected(): Promise<void> {
   if (selectedDevices.value.length === 0) return;
+  const currentSession = discoverySessionId;
   adding.value = true;
   errorMsg.value = "";
+  warningMsg.value = "";
   try {
-    await apiClient.request("/api/onvif/add-bulk", {
+    const res = await apiClient.request<{
+      warning?: string;
+      projection_synced?: boolean;
+      errors?: Array<{ name: string; error: string }>;
+    }>("/api/onvif/add-bulk", {
       method: "POST",
       body: {
         cameras: selectedDevices.value.map((d) => ({
@@ -210,36 +246,29 @@ async function provisionSelected(): Promise<void> {
         })),
       },
     });
+    if (currentSession !== discoverySessionId) return;
+    sharedPass.value = "";
     emit("added");
+    const partialErrs =
+      Array.isArray(res?.errors) && res.errors.length > 0
+        ? res.errors.map((e) => `${e.name}: ${e.error}`).join("; ")
+        : "";
+    if (res?.warning || res?.projection_synced === false || partialErrs) {
+      warningMsg.value = [
+        res?.warning || (res?.projection_synced === false ? i18n.t("cfg.cameras.projectionPendingWarning") : ""),
+        partialErrs,
+      ]
+        .filter(Boolean)
+        .join(" ");
+      return;
+    }
     emit("close");
   } catch (err: any) {
+    if (currentSession !== discoverySessionId) return;
     errorMsg.value = err?.message || i18n.t("cfg.onvif.addFailed");
   } finally {
-    adding.value = false;
-  }
-}
-
-function onKeyDown(e: KeyboardEvent): void {
-  if (e.key === "Escape") {
-    e.stopPropagation();
-    emit("close");
-    return;
-  }
-  if (e.key === "Tab" && dialogRef.value) {
-    const nodes = Array.from(
-      dialogRef.value.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'
-      )
-    );
-    if (!nodes.length) return;
-    const first = nodes[0]!;
-    const last = nodes[nodes.length - 1]!;
-    if (e.shiftKey && document.activeElement === first) {
-      e.preventDefault();
-      last.focus();
-    } else if (!e.shiftKey && document.activeElement === last) {
-      e.preventDefault();
-      first.focus();
+    if (currentSession === discoverySessionId) {
+      adding.value = false;
     }
   }
 }
@@ -264,6 +293,7 @@ function onKeyDown(e: KeyboardEvent): void {
 .q-name-input { min-height: 36px; padding: 0 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--raised); color: var(--tx); font-weight: 600; }
 .q-dev-sub { font-size: var(--fs-xs); color: var(--mu); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .q-err { color: var(--crit); font-size: var(--fs-sm); font-weight: 600; }
+.q-warn { color: var(--warn); font-size: var(--fs-sm); font-weight: 600; }
 .q-modal-actions { display: flex; justify-content: flex-end; gap: 10px; }
 .btn { min-height: 44px; }
 .btn.s { min-height: 44px; padding: 0 12px; }

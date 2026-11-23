@@ -5,7 +5,7 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import { getRedisClient } from "../redis/client.js";
 import { getDbPool } from "../db/connection.js";
-import { authenticateToken, requireRole } from "../auth/middleware.js";
+import { authenticateToken } from "../auth/middleware.js";
 import { getMediaMtxApiBaseUrl, getMediaMtxAuthHeader } from "../mediamtx/client.js";
 import { getStorageBreakdown, resolveDefaultStorageRoot } from "../config/storage-dirs.js";
 import { systemConfigStore } from "../config/store.js";
@@ -238,7 +238,7 @@ async function getMediaMtxNetworkStats(): Promise<{
   }
 }
 
-export async function collectAggregatedTelemetry() {
+async function runCollectAggregatedTelemetry() {
   const redis = getRedisClient();
   let gpuStats: any = null;
 
@@ -364,30 +364,61 @@ export async function collectAggregatedTelemetry() {
   };
 }
 
+let inflightTelemetryPromise: Promise<Awaited<ReturnType<typeof runCollectAggregatedTelemetry>>> | null = null;
+
+export async function collectAggregatedTelemetry() {
+  if (inflightTelemetryPromise) {
+    return inflightTelemetryPromise;
+  }
+  const promise = runCollectAggregatedTelemetry();
+  inflightTelemetryPromise = promise;
+  try {
+    return await promise;
+  } finally {
+    if (inflightTelemetryPromise === promise) {
+      inflightTelemetryPromise = null;
+    }
+  }
+}
+
 let hwBroadcasterTimer: ReturnType<typeof setInterval> | null = null;
+let hwBroadcasterEpoch = 0;
+let isCollectingTelemetry = false;
 
 export function startHardwareTelemetryBroadcaster(intervalMs: number = 2000): void {
   if (hwBroadcasterTimer) return;
+  const epoch = ++hwBroadcasterEpoch;
+  isCollectingTelemetry = false;
   hwBroadcasterTimer = setInterval(async () => {
+    if (isCollectingTelemetry) return;
     const io = getActiveSocketServer();
     if (!io) return;
     const systemRoom = io.sockets.adapter.rooms.get("system");
     if (!systemRoom || systemRoom.size === 0) return;
+    isCollectingTelemetry = true;
     try {
       const snapshot = await collectAggregatedTelemetry();
-      io.to("system").emit("hw:stats", snapshot);
+      if (epoch === hwBroadcasterEpoch) {
+        io.to("system").emit("hw:stats", snapshot);
+      }
     } catch {
       // Ignore transient telemetry errors on background broadcast
+    } finally {
+      if (epoch === hwBroadcasterEpoch) {
+        isCollectingTelemetry = false;
+      }
     }
   }, intervalMs);
   hwBroadcasterTimer.unref?.();
 }
 
 export function stopHardwareTelemetryBroadcaster(): void {
+  hwBroadcasterEpoch += 1;
   if (hwBroadcasterTimer) {
     clearInterval(hwBroadcasterTimer);
     hwBroadcasterTimer = null;
   }
+  isCollectingTelemetry = false;
 }
 
 // GET /api/stats (Aggregated statistics for telemetry store & hardware monitor)
@@ -480,140 +511,4 @@ statsRouter.get("/hardware", async (_req: Request, res: Response): Promise<void>
         },
     uptime_sec: Math.floor(os.uptime()),
   });
-});
-
-// GET /api/stats/vmaf-probes (Historical VMAF probe logs & 30-day bounded curve)
-statsRouter.get("/vmaf-probes", async (req: Request, res: Response): Promise<void> => {
-  try {
-    const pool = getDbPool();
-    const cameraId = req.query.cameraId ? Number(req.query.cameraId) : null;
-
-    let query = `
-      SELECT p.id, p.recording_id, r.camera_id, c.name as camera_name,
-             p.iteration_num, CAST(p.tested_cq AS FLOAT) as tested_cq,
-             p.sample_vmaf_mean, p.sample_vmaf_p25, p.backend,
-             p.duration_ms, p.created_at
-      FROM vmaf_probe_logs p
-      JOIN recordings r ON r.id = p.recording_id
-      JOIN cameras c ON c.id = r.camera_id
-      WHERE p.created_at >= DATE_SUB(UTC_TIMESTAMP(3), INTERVAL 30 DAY)
-    `;
-    const params: any[] = [];
-    if (cameraId && Number.isInteger(cameraId) && cameraId > 0) {
-      query += ` AND r.camera_id = ? `;
-      params.push(cameraId);
-    }
-    query += ` ORDER BY p.id DESC LIMIT 50 `;
-
-    const [rows] = await pool.query<any[]>(query, params);
-
-    let curveQuery = `
-      SELECT CAST(p.tested_cq AS FLOAT) as cq,
-             ROUND(AVG(p.sample_vmaf_mean), 2) as avg_vmaf_mean,
-             ROUND(AVG(p.sample_vmaf_p25), 2) as avg_vmaf_p25,
-             COUNT(*) as sample_count
-      FROM vmaf_probe_logs p
-      JOIN recordings r ON r.id = p.recording_id
-      WHERE p.created_at >= DATE_SUB(UTC_TIMESTAMP(3), INTERVAL 30 DAY)
-    `;
-    const curveParams: any[] = [];
-    if (cameraId && Number.isInteger(cameraId) && cameraId > 0) {
-      curveQuery += ` AND r.camera_id = ? `;
-      curveParams.push(cameraId);
-    }
-    curveQuery += ` GROUP BY p.tested_cq ORDER BY p.tested_cq ASC `;
-
-    const [curveRows] = await pool.query<any[]>(curveQuery, curveParams);
-
-    const [queueCounts] = await pool.query<any[]>(`
-      SELECT status, COUNT(*) as cnt
-      FROM recordings
-      WHERE status IN ('QUEUED', 'PROBING', 'ENCODING', 'VERIFYING')
-      GROUP BY status
-    `);
-
-    const qMap: Record<string, number> = {
-      QUEUED: 0,
-      PROBING: 0,
-      ENCODING: 0,
-      VERIFYING: 0,
-    };
-    for (const q of queueCounts) {
-      qMap[q.status] = Number(q.cnt);
-    }
-
-    res.json({
-      probes: rows,
-      curve: curveRows.map((c: any) => ({
-        cq: Number(c.cq),
-        vmaf: Number(c.avg_vmaf_mean),
-        vmaf_p25: Number(c.avg_vmaf_p25),
-        sample_count: Number(c.sample_count),
-        gateMet: Number(c.avg_vmaf_mean) >= 80.0,
-      })),
-      queue: {
-        queued: qMap.QUEUED,
-        probing: qMap.PROBING,
-        encoding: qMap.ENCODING,
-        verifying: qMap.VERIFYING,
-      },
-    });
-  } catch {
-    res.status(500).json({ error: "Failed to fetch VMAF probes" });
-  }
-});
-
-// POST /api/stats/trigger-probe (Manually enqueue latest finished RAW recording for probing)
-statsRouter.post("/trigger-probe", requireRole("admin"), async (req: Request, res: Response): Promise<void> => {
-  try {
-    const pool = getDbPool();
-    const cameraId = req.body?.cameraId ? Number(req.body.cameraId) : null;
-
-    let q = "SELECT id, camera_id, raw_path FROM recordings WHERE status = 'RAW' AND ended_at IS NOT NULL";
-    const p: any[] = [];
-    if (cameraId && Number.isInteger(cameraId) && cameraId > 0) {
-      q += " AND camera_id = ?";
-      p.push(cameraId);
-    }
-    q += " ORDER BY id DESC LIMIT 1";
-
-    const [rows] = await pool.query<any[]>(q, p);
-    if (rows.length === 0) {
-      res.status(404).json({ error: "No finished RAW recording available for probing." });
-      return;
-    }
-
-    const rec = rows[0];
-    const { getTranscodeQueue } = await import("../transcode/queue-singleton.js");
-    const { enqueueRecording } = await import("../transcode/enqueue.js");
-    const queue = getTranscodeQueue();
-
-    const existing = await queue.getJob(`rec-${rec.id}`);
-    if (existing) {
-      const state = await existing.getState().catch(() => "unknown");
-      if (state === "waiting" || state === "active" || state === "prioritized" || state === "delayed") {
-        res.status(409).json({ error: `Recording #${rec.id} is already queued (${state})` });
-        return;
-      }
-    }
-
-    const queued = await enqueueRecording(pool, queue, {
-      recordingId: rec.id,
-      cameraId: rec.camera_id,
-      rawPath: rec.raw_path,
-      priority: 1,
-    });
-    if (!queued) {
-      res.status(500).json({ error: `Failed to enqueue recording #${rec.id}` });
-      return;
-    }
-
-    res.json({
-      ok: true,
-      recordingId: rec.id,
-      message: `Recording #${rec.id} queued for VMAF probing.`,
-    });
-  } catch {
-    res.status(500).json({ error: "Failed to trigger probe" });
-  }
 });

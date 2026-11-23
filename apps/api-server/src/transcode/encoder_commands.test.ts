@@ -1,10 +1,19 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import {
   buildEncoderArgs,
   resolveEncoderPreset,
+  probeMedia as pipelineProbeMedia,
   frameCountTolerance,
   computeChunkVerifyStartSec,
 } from "./pipeline.js";
+import {
+  TranscodeMediaRunner,
+  alignSeekOffsetForStreamStart,
+  buildEncoderArgs as runnerBuildEncoderArgs,
+  resolveEncoderPreset as runnerResolveEncoderPreset,
+  probeMedia as runnerProbeMedia,
+  type ProcessExecutor,
+} from "./media-runner.js";
 
 describe("FFmpeg Encoder Commands Specification", () => {
   it("resolves user presets correctly", () => {
@@ -179,6 +188,261 @@ describe("Verification helpers (Spec §8.6 item 2)", () => {
         3600
       )
     ).toBe(3295);
+  });
+});
+
+describe("Media runner consolidation & safe probe helpers (BACKEND-008, BACKEND-003)", () => {
+  it("re-exports resolveEncoderPreset, buildEncoderArgs, and probeMedia directly from media-runner", () => {
+    expect(resolveEncoderPreset).toBe(runnerResolveEncoderPreset);
+    expect(buildEncoderArgs).toBe(runnerBuildEncoderArgs);
+    expect(pipelineProbeMedia).toBe(runnerProbeMedia);
+  });
+
+  it("extractProbeReferenceSample stays within chunk bounds for k > 0 and never falls back to -ss 0", async () => {
+    const extractSeekStarts: number[] = [];
+    const executor: ProcessExecutor = vi.fn(async (cmd, args) => {
+      if (cmd === "ffmpeg") {
+        const ssIdx = args.indexOf("-ss");
+        if (ssIdx >= 0) extractSeekStarts.push(Number(args[ssIdx + 1]));
+        return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+      }
+      if (cmd === "ffprobe") {
+        // First two tries (895, 600) yield empty/1-frame; tail-aligned 1190 succeeds
+        const attempt = extractSeekStarts.length;
+        const frames = attempt >= 3 ? "250" : "1";
+        const duration = attempt >= 3 ? "10.0" : "0.04";
+        return {
+          exitCode: 0,
+          timedOut: false,
+          stdout: JSON.stringify({
+            streams: [{ width: 1920, height: 1080, nb_frames: frames, r_frame_rate: "25/1" }],
+            format: { duration, size: "10000" },
+          }),
+          stderr: "",
+        };
+      }
+      return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+    });
+
+    const runner = new TranscodeMediaRunner(executor);
+    const probe = await runner.extractProbeReferenceSample({
+      inputPath: "/tmp/raw.mp4",
+      outputPath: "/tmp/ref.mp4",
+      sampleStartSec: 895,
+      durationSec: 10,
+      chunkStartSec: 600,
+      chunkDurationSec: 600,
+      chunkIndex: 1,
+    });
+
+    expect(extractSeekStarts).toEqual([895, 600, 1190]);
+    expect(extractSeekStarts).not.toContain(0);
+    expect(probe.frames).toBe(250);
+  });
+
+  it("extractProbeReferenceSample may fall back to 0 only for chunkIndex === 0", async () => {
+    const extractSeekStarts: number[] = [];
+    const executor: ProcessExecutor = vi.fn(async (cmd, args) => {
+      if (cmd === "ffmpeg") {
+        const ssIdx = args.indexOf("-ss");
+        if (ssIdx >= 0) extractSeekStarts.push(Number(args[ssIdx + 1]));
+        return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+      }
+      const attempt = extractSeekStarts.length;
+      return {
+        exitCode: 0,
+        timedOut: false,
+        stdout: JSON.stringify({
+          streams: [
+            {
+              width: 1920,
+              height: 1080,
+              nb_frames: attempt >= 2 ? "150" : "0",
+              r_frame_rate: "25/1",
+            },
+          ],
+          format: { duration: attempt >= 2 ? "6.0" : "0", size: "5000" },
+        }),
+        stderr: "",
+      };
+    });
+
+    const runner = new TranscodeMediaRunner(executor);
+    const probe = await runner.extractProbeReferenceSample({
+      inputPath: "/tmp/raw.mp4",
+      outputPath: "/tmp/ref.mp4",
+      sampleStartSec: 25,
+      durationSec: 10,
+      chunkStartSec: 0,
+      chunkDurationSec: 60,
+      chunkIndex: 0,
+    });
+
+    expect(extractSeekStarts).toEqual([25, 0]);
+    expect(probe.frames).toBe(150);
+  });
+
+  it("countSliceDecodableFrames distinguishes 0-frame tails from decodable slices and unknown probe output", async () => {
+    const makeProbeRunner = (stdout: string) =>
+      new TranscodeMediaRunner(async () => ({
+        exitCode: 0,
+        timedOut: false,
+        stdout,
+        stderr: "",
+      }));
+
+    // Preceding GOP frames before startOffsetSec=600 -> 0 decodable frames in [600, 605]
+    const emptyTailRunner = makeProbeRunner(
+      JSON.stringify({
+        frames: [{ pts_time: "598.0" }, { pts_time: "599.96" }],
+      })
+    );
+    await expect(
+      emptyTailRunner.countSliceDecodableFrames({
+        filePath: "raw.mp4",
+        startOffsetSec: 600,
+        durationSec: 5,
+      })
+    ).resolves.toBe(0);
+
+    // Frame exists at >= startOffsetSec -> 2 decodable frames
+    const validRunner = makeProbeRunner(
+      JSON.stringify({
+        frames: [{ pts_time: "599.96" }, { pts_time: "600.00" }, { pts_time: "600.04" }],
+      })
+    );
+    await expect(
+      validRunner.countSliceDecodableFrames({
+        filePath: "raw.mp4",
+        startOffsetSec: 600,
+        durationSec: 5,
+      })
+    ).resolves.toBe(2);
+
+    // Missing frame/stream fields -> -1 (never misclassified as 0-frame tail)
+    const unknownRunner = makeProbeRunner(JSON.stringify({ streams: [{}] }));
+    await expect(
+      unknownRunner.countSliceDecodableFrames({
+        filePath: "raw.mp4",
+        startOffsetSec: 600,
+        durationSec: 5,
+      })
+    ).resolves.toBe(-1);
+  });
+
+  it("countSliceDecodableFrames enforces upper bound and respects positive stream start_time", async () => {
+    const seenArgs: string[][] = [];
+    const runner = new TranscodeMediaRunner(async (_cmd, args) => {
+      seenArgs.push(args);
+      return {
+        exitCode: 0,
+        timedOut: false,
+        stdout: JSON.stringify({
+          streams: [{ start_time: "5.000000" }],
+          frames: [
+            { pts_time: "6.960000" }, // before 5 + 2 = 7.0
+            { pts_time: "7.000000" }, // in [7.0, 9.0)
+            { pts_time: "8.960000" }, // in [7.0, 9.0)
+            { pts_time: "9.000000" }, // excluded by upper bound (< 9.0 - 0.0005)
+            { pts_time: "9.040000" }, // excluded by upper bound
+          ],
+        }),
+        stderr: "",
+      };
+    });
+
+    const count = await runner.countSliceDecodableFrames({
+      filePath: "offset.mp4",
+      startOffsetSec: 2,
+      durationSec: 2,
+      streamStartSec: 5,
+    });
+
+    expect(count).toBe(2);
+    const intervalIdx = seenArgs[0]!.indexOf("-read_intervals");
+    expect(seenArgs[0]![intervalIdx + 1]).toBe("7%10");
+  });
+
+  it("supports audioMode='copy'|'aac'|'none' on buildEncoderArgs and direct seek on encodeProbeSample8Bit", async () => {
+    const aacCmd = buildEncoderArgs({
+      encoder: "libx265",
+      preset: "fast",
+      cqOrCrf: 26,
+      inputPath: "raw.mp4",
+      outputPath: "chunk.mp4",
+      startOffsetSec: 9,
+      durationSec: 9,
+      audioMode: "aac",
+    }).join(" ");
+    expect(aacCmd).toContain("-c:a aac -b:a 128k");
+    expect(aacCmd).not.toContain("-c:a copy");
+
+    const noneCmd = buildEncoderArgs({
+      encoder: "av1_nvenc",
+      preset: "p5",
+      cqOrCrf: 30,
+      inputPath: "raw.mp4",
+      outputPath: "chunk.mp4",
+      audioMode: "none",
+    }).join(" ");
+    expect(noneCmd).toContain("-an");
+    expect(noneCmd).not.toContain("-c:a");
+
+    const capturedProbeArgs: string[][] = [];
+    const runner = new TranscodeMediaRunner(async (_cmd, args) => {
+      capturedProbeArgs.push(args);
+      return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+    });
+    await runner.encodeProbeSample8Bit({
+      encoder: "libx265",
+      preset: "fast",
+      cqOrCrf: 28,
+      inputPath: "raw.mp4",
+      outputPath: "dist_cq28.mp4",
+      startOffsetSec: 12.5,
+      durationSec: 10,
+    });
+    expect(capturedProbeArgs[0]).toEqual(
+      expect.arrayContaining(["-ss", "12.5", "-t", "10", "-i", "raw.mp4", "-an", "dist_cq28.mp4"])
+    );
+  });
+
+  it("probeMedia detects hasAudio and startTime while preserving video metadata even when audio is stream 0", async () => {
+    const runnerWithAudioFirst = new TranscodeMediaRunner(async () => ({
+      exitCode: 0,
+      timedOut: false,
+      stdout: JSON.stringify({
+        streams: [
+          { codec_type: "audio", nb_frames: "1194", start_time: "0.000000" },
+          {
+            codec_type: "video",
+            width: 1920,
+            height: 1080,
+            nb_frames: "635",
+            r_frame_rate: "25/1",
+            start_time: "0.021016",
+          },
+        ],
+        format: { duration: "25.400000", size: "500000", start_time: "0.000000" },
+      }),
+      stderr: "",
+    }));
+
+    const res = await runnerWithAudioFirst.probeMedia("multi.mp4");
+    expect(res.hasAudio).toBe(true);
+    expect(res.startTime).toBeCloseTo(0.021016, 6);
+    expect(res.formatStartTime).toBe(0);
+    expect(res.frames).toBe(635);
+    expect(res.width).toBe(1920);
+    expect(res.fps).toBe(25);
+
+    expect(
+      alignSeekOffsetForStreamStart(
+        19.7,
+        { startTime: 0.021016, formatStartTime: 0 },
+        { startTime: 0, formatStartTime: 0 }
+      )
+    ).toBeCloseTo(19.721016, 6);
   });
 });
 

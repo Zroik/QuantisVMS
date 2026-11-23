@@ -53,7 +53,7 @@ export const useSocketStore = defineStore("socket", () => {
   const cameraDetections = ref<Record<number, CameraDetections>>({});
   const systemAlerts = ref<SystemAlertItem[]>([]);
   const recordingStatusUpdates = ref<Record<number, string>>({});
-  const vmafProgress = ref<Record<number, any>>({});
+  const recordingEnabled = ref<boolean | null>(null);
   let nextAlertId = 1;
 
   const dismissAlert = (id: number) => {
@@ -83,6 +83,7 @@ export const useSocketStore = defineStore("socket", () => {
     isConnected.value = false;
     hasConnectedOnce.value = false;
     cameraDetections.value = {};
+    useTelemetryStore().markStale();
   };
 
   onAuthCleared(() => {
@@ -90,7 +91,7 @@ export const useSocketStore = defineStore("socket", () => {
     activeRooms.value.clear();
     systemAlerts.value = [];
     recordingStatusUpdates.value = {};
-    vmafProgress.value = {};
+    recordingEnabled.value = null;
   });
 
   const connect = () => {
@@ -115,6 +116,8 @@ export const useSocketStore = defineStore("socket", () => {
 
     socket.value.on("disconnect", () => {
       isConnected.value = false;
+      cameraDetections.value = {};
+      useTelemetryStore().markStale();
     });
 
     socket.value.on("connect_error", async (err: any) => {
@@ -154,11 +157,6 @@ export const useSocketStore = defineStore("socket", () => {
       }
     });
 
-    socket.value.on("transcode:probe_step", (payload: any) => {
-      const telemetryStore = useTelemetryStore();
-      telemetryStore.addProbeStep(payload);
-    });
-
     socket.value.on("system:alert", (alert: any) => {
       pushSystemAlert(alert);
     });
@@ -179,21 +177,12 @@ export const useSocketStore = defineStore("socket", () => {
       const status = String(payload?.status || "");
       if (id) {
         recordingStatusUpdates.value[id] = status;
-        const upper = status.toUpperCase();
-        if (upper === "COMPLETED" || upper === "SKIPPED" || upper === "FAILED") {
-          delete vmafProgress.value[id];
-        }
       }
     });
 
-    socket.value.on("vmaf:progress", (payload: any) => {
-      const id = Number(payload?.recording_id);
-      if (!id) return;
-      const phase = String(payload?.phase || payload?.stage || "").toUpperCase();
-      if (payload?.done || phase === "COMPLETED" || phase === "SKIPPED" || phase === "FAILED") {
-        delete vmafProgress.value[id];
-      } else {
-        vmafProgress.value[id] = payload;
+    socket.value.on("recording:state", (payload: any) => {
+      if (typeof payload?.enabled === "boolean") {
+        recordingEnabled.value = payload.enabled;
       }
     });
 
@@ -226,7 +215,7 @@ export const useSocketStore = defineStore("socket", () => {
     cameraDetections,
     systemAlerts,
     recordingStatusUpdates,
-    vmafProgress,
+    recordingEnabled,
     pushSystemAlert,
     dismissAlert,
     connect,

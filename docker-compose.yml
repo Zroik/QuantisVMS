@@ -82,8 +82,8 @@ services:
     volumes:
       - ./services/media-engine/mediamtx.yml:/mediamtx.yml:ro
     ports:
-      - "${MEDIAMTX_HLS_PORT:-8888}:8888"
-      - "${MEDIAMTX_WEBRTC_PORT:-8889}:8889"
+      - "127.0.0.1:${MEDIAMTX_HLS_PORT:-8888}:8888"
+      - "127.0.0.1:${MEDIAMTX_WEBRTC_PORT:-8889}:8889"
       - "${MEDIAMTX_WEBRTC_ICE_PORT:-8189}:8189/udp"
       - "${MEDIAMTX_WEBRTC_ICE_PORT:-8189}:8189/tcp"
     security_opt:
@@ -203,7 +203,6 @@ services:
     build:
       context: .
       dockerfile: apps/api-server/Dockerfile.worker
-    image: vms-transcode-worker:latest
     container_name: ${VMS_CONTAINER_PREFIX:-vms}-transcode-worker
     restart: unless-stopped
     environment:
@@ -222,7 +221,9 @@ services:
       RAW_DIR: /data/raw
       COMPRESSED_DIR: /data/compressed
       TEMP_DIR: /data/tmp
+      TRANSCODE_SCRATCH_DIR: ${TRANSCODE_SCRATCH_DIR:-/scratch}
       DATA_DIR: /data
+      STORAGE_MOUNT_ID: ${STORAGE_MOUNT_ID:-}
       SCHEDULER_INTERVAL_MS: 15000
       HEALTH_KEY: transcode:heartbeat
       HEALTH_MAX_AGE_MS: 90000
@@ -235,12 +236,14 @@ services:
       DELETE_RAW_AFTER_VERIFY: ${DELETE_RAW_AFTER_VERIFY:-true}
       RAW_DELETE_GRACE_SEC: ${RAW_DELETE_GRACE_SEC:-3600}
       TRANSCODE_CONCURRENCY: ${TRANSCODE_CONCURRENCY:-1}
+      MAX_CHUNKS_PER_RECORDING: ${MAX_CHUNKS_PER_RECORDING:-12}
       NVIDIA_DRIVER_CAPABILITIES: compute,utility,video
     security_opt:
       - no-new-privileges:true
     stop_grace_period: 30s
     volumes:
       - ./data:/data
+      - transcode_scratch:/scratch
     healthcheck:
       test: ["CMD", "node", "dist/healthcheck.js"]
       interval: 10s
@@ -336,10 +339,11 @@ services:
 
   ffmpeg-cuda-base:
     profiles: ["build-base"]
-    image: vms-ffmpeg-cuda:8.1
+    image: vms-ffmpeg-cuda:9.1
     build:
       context: .
-      dockerfile: services/media-engine/Dockerfile.ffmpeg
+      dockerfile: apps/api-server/Dockerfile.worker
+      target: ffmpeg-cli
     entrypoint: ["/usr/local/bin/check-ffmpeg.sh"]
 
 networks:
@@ -349,3 +353,4 @@ networks:
 volumes:
   mysql_data:
   redis_data:
+  transcode_scratch:

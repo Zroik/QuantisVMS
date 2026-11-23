@@ -1,178 +1,399 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
-import { spawn } from "node:child_process";
 import type { Pool } from "mysql2/promise";
 import type { Redis } from "ioredis";
-import { killProcessTree, registerActiveProcess } from "./media-runner.js";
+import { defaultProcessExecutor } from "./media-runner.js";
 
 export interface ConsolidationResult {
   hoursConsolidated: number;
   segmentsMerged: number;
 }
 
+export interface ConsolidatorDeps {
+  runFfmpegConcat?: (args: string[], timeoutMs?: number) => Promise<{ exitCode: number; stderr: string }>;
+  probeDurationSec?: (filePath: string, timeoutMs?: number) => Promise<number>;
+  verifyTailDecodable?: (filePath: string, seconds: number, timeoutMs?: number) => Promise<boolean>;
+  scratchDir?: string;
+}
+
+/**
+ * Resolves the scratch directory for consolidator temp files (concat list and intermediate MP4),
+ * preferring explicit override, then `TRANSCODE_SCRATCH_DIR`, then `<dataDir>/tmp`.
+ */
+export function resolveConsolidatorScratchDir(dataDir: string, explicitScratchDir?: string): string {
+  const candidate =
+    explicitScratchDir?.trim() ||
+    process.env.TRANSCODE_SCRATCH_DIR?.trim() ||
+    path.join(dataDir, "tmp");
+  return path.resolve(candidate);
+}
+
+const FAILURE_COOLDOWN_TTL_SEC = 300;
+const MAX_FAILURE_COOLDOWN_ENTRIES = 1000;
+const ACTIVITY_REBASE_CHUNK_SIZE = 200;
+
 // In-process concurrency mutex to guarantee never running multiple consolidation loops simultaneously
 let isConsolidating = false;
 
-/**
- * Runs FFmpeg concat with strict execution timeout and process-tree termination guarantee.
- */
-function runFfmpegConcat(args: string[], timeoutMs: number = 300000): Promise<{ exitCode: number; stderr: string }> {
-  return new Promise((resolve) => {
-    let stderr = "";
-    const proc = spawn("ffmpeg", args, {
-      detached: process.platform !== "win32",
-      windowsHide: true,
-      stdio: ["ignore", "ignore", "pipe"],
-    });
-    registerActiveProcess(proc);
-    let isDone = false;
+// Bounded in-memory fallback for per-group failure cooldown when Redis is absent or unavailable
+const failureCooldownMap = new Map<string, number>();
 
-    const timer = setTimeout(() => {
-      if (!isDone) {
-        isDone = true;
-        killProcessTree(proc);
-        resolve({ exitCode: -1, stderr: `FFmpeg concat timed out after ${timeoutMs / 1000}s` });
-      }
-    }, timeoutMs);
-
-    proc.stderr.on("data", (chunk) => {
-      stderr += chunk.toString();
-    });
-
-    proc.on("close", (code) => {
-      if (!isDone) {
-        isDone = true;
-        clearTimeout(timer);
-        resolve({ exitCode: code ?? 0, stderr });
-      }
-    });
-
-    proc.on("error", (err) => {
-      if (!isDone) {
-        isDone = true;
-        clearTimeout(timer);
-        resolve({ exitCode: -1, stderr: err.message });
-      }
-    });
-  });
+export function clearConsolidatorFailureCooldowns(): void {
+  failureCooldownMap.clear();
 }
 
-/**
- * Bounded tail-decode check for a merged artifact with strict 30s watchdog.
- */
-function verifyTailDecodable(filePath: string, seconds: number, timeoutMs: number = 30000): Promise<boolean> {
-  return new Promise((resolve) => {
-    let stderr = "";
-    let isDone = false;
-    const proc = spawn(
-      "ffmpeg",
-      ["-v", "error", "-sseof", `-${Math.max(1, Math.ceil(seconds))}`, "-i", filePath, "-f", "null", "-"],
-      {
-        detached: process.platform !== "win32",
-        windowsHide: true,
-        stdio: ["ignore", "ignore", "pipe"],
-      }
-    );
-    registerActiveProcess(proc);
-
-    const timer = setTimeout(() => {
-      if (!isDone) {
-        isDone = true;
-        killProcessTree(proc);
-        resolve(false);
-      }
-    }, timeoutMs);
-
-    proc.stderr.on("data", (chunk) => {
-      stderr += chunk.toString();
-    });
-    proc.on("close", (code) => {
-      if (!isDone) {
-        isDone = true;
-        clearTimeout(timer);
-        resolve(code === 0 && !stderr.trim());
-      }
-    });
-    proc.on("error", () => {
-      if (!isDone) {
-        isDone = true;
-        clearTimeout(timer);
-        resolve(false);
-      }
-    });
-  });
+function setBoundedFailureCooldown(key: string, ttlMs: number): void {
+  const now = Date.now();
+  for (const [k, expiresAt] of failureCooldownMap.entries()) {
+    if (expiresAt <= now) {
+      failureCooldownMap.delete(k);
+    }
+  }
+  if (!failureCooldownMap.has(key) && failureCooldownMap.size >= MAX_FAILURE_COOLDOWN_ENTRIES) {
+    const oldestKey = failureCooldownMap.keys().next().value;
+    if (oldestKey !== undefined) {
+      failureCooldownMap.delete(oldestKey);
+    }
+  }
+  failureCooldownMap.set(key, now + ttlMs);
 }
 
-/**
- * Probes a video file using ffprobe to get its duration in seconds with strict 30s watchdog.
- */
+async function isGroupInFailureCooldown(failKey: string, redis?: Redis): Promise<boolean> {
+  const now = Date.now();
+  if (redis && typeof (redis as any).get === "function") {
+    try {
+      const val = await redis.get(failKey);
+      if (val !== null && val !== undefined) {
+        return true;
+      }
+    } catch {
+      // Fall through to in-memory cooldown map if Redis fails
+    }
+  }
+  const memExpiry = failureCooldownMap.get(failKey);
+  if (memExpiry !== undefined) {
+    if (memExpiry > now) {
+      return true;
+    }
+    failureCooldownMap.delete(failKey);
+  }
+  return false;
+}
+
+async function recordGroupFailureCooldown(
+  failKey: string,
+  ttlSec: number,
+  redis?: Redis
+): Promise<void> {
+  let storedInRedis = false;
+  if (
+    redis &&
+    typeof (redis as any).set === "function" &&
+    typeof (redis as any).get === "function"
+  ) {
+    try {
+      await redis.set(failKey, String(Date.now()), "EX", ttlSec);
+      storedInRedis = true;
+    } catch {
+      storedInRedis = false;
+    }
+  }
+  if (!storedInRedis) {
+    setBoundedFailureCooldown(failKey, ttlSec * 1000);
+  }
+}
+
+async function moveFileAcrossFs(src: string, dest: string): Promise<void> {
+  try {
+    await fsp.rename(src, dest);
+  } catch (err: any) {
+    if (err?.code !== "EXDEV") {
+      throw err;
+    }
+    const srcStat = await fsp.stat(src);
+    try {
+      await fsp.copyFile(src, dest);
+      const destStat = await fsp.stat(dest);
+      if (destStat.size !== srcStat.size) {
+        throw new Error(
+          `Cross-filesystem copy size mismatch for ${dest}: expected ${srcStat.size} bytes, got ${destStat.size} bytes`
+        );
+      }
+    } catch (copyErr) {
+      await fsp.unlink(dest).catch(() => {});
+      throw copyErr;
+    }
+    await fsp.unlink(src).catch(() => {});
+  }
+}
+
+async function runFfmpegConcat(
+  args: string[],
+  timeoutMs: number = 300000
+): Promise<{ exitCode: number; stderr: string }> {
+  const res = await defaultProcessExecutor("ffmpeg", args, timeoutMs);
+  if (res.timedOut) {
+    return { exitCode: -1, stderr: `FFmpeg concat timed out after ${timeoutMs / 1000}s` };
+  }
+  return { exitCode: res.exitCode ?? -1, stderr: res.stderr };
+}
+
+async function verifyTailDecodable(
+  filePath: string,
+  seconds: number,
+  timeoutMs: number = 30000
+): Promise<boolean> {
+  const res = await defaultProcessExecutor(
+    "ffmpeg",
+    ["-v", "error", "-sseof", `-${Math.max(1, Math.ceil(seconds))}`, "-i", filePath, "-f", "null", "-"],
+    timeoutMs
+  );
+  return !res.timedOut && res.exitCode === 0 && !res.stderr.trim();
+}
+
 async function probeDurationSec(filePath: string, timeoutMs: number = 30000): Promise<number> {
-  return new Promise((resolve) => {
-    let stdout = "";
-    let isDone = false;
-    const proc = spawn(
-      "ffprobe",
-      [
-        "-v", "error",
-        "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1",
-        filePath,
-      ],
-      {
-        detached: process.platform !== "win32",
-        windowsHide: true,
-        stdio: ["ignore", "pipe", "ignore"],
+  const res = await defaultProcessExecutor(
+    "ffprobe",
+    [
+      "-v", "error",
+      "-show_entries", "format=duration",
+      "-of", "default=noprint_wrappers=1:nokey=1",
+      filePath,
+    ],
+    timeoutMs
+  );
+  if (!res.timedOut && res.exitCode === 0 && res.stdout.trim()) {
+    const d = parseFloat(res.stdout.trim());
+    return isNaN(d) ? 0 : Math.round(d);
+  }
+  return 0;
+}
+
+const CONSOLIDATE_JOURNAL_SUFFIX = ".consolidate_journal.json";
+
+interface ConsolidationJournal {
+  primaryId: number;
+  otherIds: number[];
+  mergedFilePath: string;
+  primaryRawPath: string | null;
+  supersededRawPaths: string[];
+  createdAt: string;
+}
+
+function getConsolidationJournalPath(mergedFilePath: string): string {
+  return path.join(
+    path.dirname(mergedFilePath),
+    `${path.basename(mergedFilePath, ".mp4")}${CONSOLIDATE_JOURNAL_SUFFIX}`
+  );
+}
+
+async function writeConsolidationJournalAtomic(
+  journalPath: string,
+  stamp: string,
+  journal: ConsolidationJournal
+): Promise<void> {
+  const tempJournalPath = `${journalPath}.tmp_${stamp}`;
+  try {
+    await fsp.writeFile(tempJournalPath, JSON.stringify(journal), "utf-8");
+    await fsp.rename(tempJournalPath, journalPath);
+  } catch (err) {
+    await fsp.unlink(tempJournalPath).catch(() => {});
+    throw err;
+  }
+}
+
+async function cleanupCommittedRawFiles(
+  supersededRawPaths: string[],
+  primaryRawPath: string | null | undefined,
+  mergedFilePath: string
+): Promise<void> {
+  const targets = new Set<string>();
+  for (const p of supersededRawPaths) {
+    if (p && p !== mergedFilePath) {
+      targets.add(p);
+    }
+  }
+  if (primaryRawPath && primaryRawPath !== mergedFilePath) {
+    targets.add(primaryRawPath);
+  }
+
+  for (const target of targets) {
+    try {
+      await fsp.unlink(target);
+    } catch (unlinkErr: any) {
+      if (unlinkErr?.code !== "ENOENT") {
+        console.warn(
+          `[Consolidator] Failed to unlink superseded raw segment ${target}: ${unlinkErr?.message}`
+        );
       }
+    }
+  }
+}
+
+async function verifyConsolidationCommitState(
+  pool: Pool,
+  primaryId: number,
+  mergedFilePath: string,
+  primaryRawPath: string | null | undefined
+): Promise<"committed" | "rolled_back" | "ambiguous"> {
+  try {
+    const verifySql = "SELECT id, raw_path FROM recordings WHERE id = ? LIMIT 1";
+    const [rows] = await pool.query<any[]>(verifySql, [primaryId]);
+    const row = rows[0];
+    if (!row) {
+      return "ambiguous";
+    }
+    if (row.raw_path === mergedFilePath) {
+      return "committed";
+    }
+    if (primaryRawPath ? row.raw_path === primaryRawPath && row.raw_path !== mergedFilePath : row.raw_path !== mergedFilePath) {
+      return "rolled_back";
+    }
+    return "ambiguous";
+  } catch {
+    return "ambiguous";
+  }
+}
+
+async function collectConsolidatorJournalFiles(dir: string, acc: string[] = []): Promise<string[]> {
+  let entries: fs.Dirent[];
+  try {
+    entries = await fsp.readdir(dir, { withFileTypes: true });
+  } catch {
+    return acc;
+  }
+  for (const entry of entries) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      await collectConsolidatorJournalFiles(fullPath, acc);
+    } else if (entry.isFile() && entry.name.endsWith(CONSOLIDATE_JOURNAL_SUFFIX)) {
+      acc.push(fullPath);
+    }
+  }
+  return acc;
+}
+
+/**
+ * Reconciles leftover consolidation journals under `<dataDir>/raw` after an ambiguous commit or crash.
+ * Preserves everything when DB verification fails so recovery can succeed on a later pass.
+ */
+export async function reconcileConsolidatorJournals(
+  pool: Pool,
+  dataDir: string = "/data"
+): Promise<number> {
+  const rawDir = path.join(dataDir, "raw");
+  const journalPaths = await collectConsolidatorJournalFiles(rawDir);
+  let reconciled = 0;
+
+  for (const journalPath of journalPaths) {
+    let journal: ConsolidationJournal;
+    try {
+      const raw = await fsp.readFile(journalPath, "utf-8");
+      const parsed = JSON.parse(raw);
+      if (
+        !parsed ||
+        !Number.isInteger(Number(parsed.primaryId)) ||
+        Number(parsed.primaryId) <= 0 ||
+        typeof parsed.mergedFilePath !== "string" ||
+        !parsed.mergedFilePath
+      ) {
+        console.warn(`[Consolidator] Skipping malformed consolidation journal ${journalPath}`);
+        continue;
+      }
+      journal = {
+        primaryId: Number(parsed.primaryId),
+        otherIds: Array.isArray(parsed.otherIds) ? parsed.otherIds.map(Number) : [],
+        mergedFilePath: parsed.mergedFilePath,
+        primaryRawPath: typeof parsed.primaryRawPath === "string" ? parsed.primaryRawPath : null,
+        supersededRawPaths: Array.isArray(parsed.supersededRawPaths)
+          ? parsed.supersededRawPaths.filter((p: unknown): p is string => typeof p === "string")
+          : [],
+        createdAt: typeof parsed.createdAt === "string" ? parsed.createdAt : "",
+      };
+    } catch (readErr: any) {
+      if (readErr?.code !== "ENOENT") {
+        console.warn(`[Consolidator] Could not read consolidation journal ${journalPath}: ${readErr?.message}`);
+      }
+      continue;
+    }
+
+    const state = await verifyConsolidationCommitState(
+      pool,
+      journal.primaryId,
+      journal.mergedFilePath,
+      journal.primaryRawPath
     );
-    registerActiveProcess(proc);
 
-    const timer = setTimeout(() => {
-      if (!isDone) {
-        isDone = true;
-        killProcessTree(proc);
-        resolve(0);
-      }
-    }, timeoutMs);
+    if (state === "ambiguous") {
+      continue;
+    }
 
-    proc.stdout.on("data", (chunk) => {
-      stdout += chunk.toString();
-    });
-    proc.on("close", (code) => {
-      if (!isDone) {
-        isDone = true;
-        clearTimeout(timer);
-        if (code === 0 && stdout.trim()) {
-          const d = parseFloat(stdout.trim());
-          resolve(isNaN(d) ? 0 : Math.round(d));
-        } else {
-          resolve(0);
+    if (state === "committed") {
+      await cleanupCommittedRawFiles(
+        journal.supersededRawPaths,
+        journal.primaryRawPath,
+        journal.mergedFilePath
+      );
+      await fsp.unlink(journalPath).catch((err: any) => {
+        if (err?.code !== "ENOENT") {
+          console.warn(`[Consolidator] Failed to unlink journal ${journalPath}: ${err?.message}`);
         }
+      });
+      reconciled++;
+      continue;
+    }
+
+    // Confirmed rollback: delete orphaned merged artifact while leaving original raw files intact.
+    let mergedUnlinkOk = true;
+    try {
+      await fsp.unlink(journal.mergedFilePath);
+    } catch (unlinkErr: any) {
+      if (unlinkErr?.code !== "ENOENT") {
+        mergedUnlinkOk = false;
+        console.warn(
+          `[Consolidator] Failed to unlink rolled-back merged file ${journal.mergedFilePath}: ${unlinkErr?.message}`
+        );
       }
-    });
-    proc.on("error", () => {
-      if (!isDone) {
-        isDone = true;
-        clearTimeout(timer);
-        resolve(0);
-      }
-    });
-  });
+    }
+    if (mergedUnlinkOk) {
+      await fsp.unlink(journalPath).catch((err: any) => {
+        if (err?.code !== "ENOENT") {
+          console.warn(`[Consolidator] Failed to unlink journal ${journalPath}: ${err?.message}`);
+        }
+      });
+      reconciled++;
+    }
+  }
+
+  return reconciled;
 }
 
 /**
  * Cleans up orphaned or stale temporary files created during previous crashes or interrupted runs.
- * Cleans both scratch files in /data/tmp and any stray .tmp_*.mp4 files in /data/raw.
+ * Cleans scratch files in both the resolved scratch dir and `<dataDir>/tmp`, plus stray .tmp_*.mp4 / .staging_* files in `<dataDir>/raw`.
  */
-export async function cleanupOrphanedConsolidatorFiles(dataDir: string = "/data", maxAgeMs: number = 600000): Promise<number> {
+export async function cleanupOrphanedConsolidatorFiles(
+  dataDir: string = "/data",
+  maxAgeMs: number = 600000,
+  options?: { scratchDir?: string }
+): Promise<number> {
   let cleaned = 0;
   const cutoff = Date.now() - maxAgeMs;
 
-  try {
-    const tmpDir = path.join(dataDir, "tmp");
-    if (fs.existsSync(tmpDir)) {
+  const scratchDirs = Array.from(
+    new Set([
+      resolveConsolidatorScratchDir(dataDir, options?.scratchDir),
+      path.resolve(dataDir, "tmp"),
+    ])
+  );
+
+  for (const tmpDir of scratchDirs) {
+    try {
+      if (!fs.existsSync(tmpDir)) continue;
       const files = await fsp.readdir(tmpDir);
       for (const file of files) {
+        if (file.endsWith(CONSOLIDATE_JOURNAL_SUFFIX)) continue;
         if (file.startsWith("concat_") || file.startsWith("consolidate_")) {
           const fullPath = path.join(tmpDir, file);
           try {
@@ -184,8 +405,8 @@ export async function cleanupOrphanedConsolidatorFiles(dataDir: string = "/data"
           } catch {}
         }
       }
-    }
-  } catch {}
+    } catch {}
+  }
 
   try {
     const rawDir = path.join(dataDir, "raw");
@@ -198,11 +419,17 @@ export async function cleanupOrphanedConsolidatorFiles(dataDir: string = "/data"
           if (!st.isDirectory()) continue;
           const files = await fsp.readdir(camPath);
           for (const file of files) {
-            if (file.includes(".tmp_") || file.includes("_merged.mp4.tmp")) {
+            if (file.endsWith(CONSOLIDATE_JOURNAL_SUFFIX)) continue;
+            if (
+              file.includes(".tmp_") ||
+              file.includes("_merged.mp4.tmp") ||
+              file.includes(".staging_") ||
+              file.startsWith("staging_")
+            ) {
               const fullPath = path.join(camPath, file);
               try {
-                const st = await fsp.stat(fullPath);
-                if (st.mtimeMs < cutoff) {
+                const fileStat = await fsp.stat(fullPath);
+                if (fileStat.mtimeMs < cutoff) {
                   await fsp.unlink(fullPath);
                   cleaned++;
                 }
@@ -224,29 +451,39 @@ export async function cleanupOrphanedConsolidatorFiles(dataDir: string = "/data"
 /**
  * Consolidates fragmented segments from past completed clock hours into 1 lossless video.
  * e.g., if multiple files exist for 20:00:00 - 20:59:59, merges them into 1 MP4 with `-c copy`.
- * 
- * Safety guarantees:
+ *
+ * Crash-consistency & isolation guarantees:
  * 1. Single in-process execution via mutex `isConsolidating`.
  * 2. Distributed lock in Redis (`lock:consolidate:hourly:${cameraId}:${hourTimestamp}`) to prevent multi-worker collision.
- * 3. Writes intermediate stream to /data/tmp, NEVER directly to /data/raw.
- * 4. Automatic cleanup of failed or aborted temporary files.
+ * 3. Writes & validates intermediate output in /data/tmp BEFORE moving to target FS or starting DB tx.
+ * 4. Stages validated file on target FS (`${mergedFilePath}.staging_*`), runs DB updates & batched window rebase
+ *    inside a transaction, then atomically renames staging -> final right before commit (unlinking final on rollback).
+ * 5. Per-group error isolation with failure cooldown (`consolidate:fail:${cameraId}:${hourTimestamp}`) so one
+ *    failing group does not block subsequent groups or hammer 9P/disk every scheduler tick.
  */
 export async function consolidateHourlyRecordings(
   pool: Pool,
   dataDir: string = "/data",
-  redis?: Redis
+  redis?: Redis,
+  deps: ConsolidatorDeps = {}
 ): Promise<ConsolidationResult> {
   if (isConsolidating) {
     return { hoursConsolidated: 0, segmentsMerged: 0 };
   }
+
+  const execConcat = deps.runFfmpegConcat ?? runFfmpegConcat;
+  const execProbeDuration = deps.probeDurationSec ?? probeDurationSec;
+  const execVerifyTail = deps.verifyTailDecodable ?? verifyTailDecodable;
+  const scratchDir = resolveConsolidatorScratchDir(dataDir, deps.scratchDir);
 
   isConsolidating = true;
   let hoursConsolidated = 0;
   let segmentsMerged = 0;
 
   try {
+    await reconcileConsolidatorJournals(pool, dataDir);
     // Proactively clean up any stale temporary files
-    await cleanupOrphanedConsolidatorFiles(dataDir, 600000);
+    await cleanupOrphanedConsolidatorFiles(dataDir, 600000, { scratchDir });
 
     // Find hours in the past that have more than 1 RAW completed segments
     const [groups] = await pool.query<any[]>(
@@ -265,8 +502,13 @@ export async function consolidateHourlyRecordings(
 
     for (const group of groups) {
       const cameraId = Number(group.camera_id);
-      const hourBucket = group.hour_bucket;
+      const hourBucket = String(group.hour_bucket);
       const hourTimestamp = hourBucket.replace(/[- :]/g, "").slice(0, 10) + "0000";
+
+      const failKey = `consolidate:fail:${cameraId}:${hourTimestamp}`;
+      if (await isGroupInFailureCooldown(failKey, redis)) {
+        continue;
+      }
 
       // Distributed lock in Redis (TTL: 15 min / 900s)
       const lockKey = `lock:consolidate:hourly:${cameraId}:${hourTimestamp}`;
@@ -284,19 +526,22 @@ export async function consolidateHourlyRecordings(
         }
       }
 
-      const tmpDir = path.join(dataDir, "tmp");
-      await fsp.mkdir(tmpDir, { recursive: true });
-
-      const listFilePath = path.join(tmpDir, `concat_${cameraId}_${hourTimestamp}_${Date.now()}.txt`);
-      const tempOutputFile = path.join(tmpDir, `consolidate_${cameraId}_${hourTimestamp}_${Date.now()}.mp4`);
+      const tmpDir = scratchDir;
+      const stamp = `${Date.now()}_${process.pid}`;
+      const listFilePath = path.join(tmpDir, `concat_${cameraId}_${hourTimestamp}_${stamp}.txt`);
+      const tempOutputFile = path.join(tmpDir, `consolidate_${cameraId}_${hourTimestamp}_${stamp}.mp4`);
       const datePart = hourTimestamp.slice(0, 8);
       const timePart = hourTimestamp.slice(8, 14);
       const mergedFileName = `${datePart}_${timePart}_merged.mp4`;
       const mergedFilePath = path.join(dataDir, "raw", `cam${cameraId}`, mergedFileName);
+      const stagingPath = `${mergedFilePath}.staging_${stamp}`;
+      const journalPath = getConsolidationJournalPath(mergedFilePath);
 
-      let mergeSuccess = false;
+      let committed = false;
 
       try {
+        await fsp.mkdir(tmpDir, { recursive: true });
+
         // Fetch all RAW segments in this hour bucket (exclude already merged outputs)
         const [segments] = await pool.query<any[]>(
           `SELECT id, raw_path, started_at, ended_at, duration_sec, raw_size_bytes
@@ -340,17 +585,21 @@ export async function consolidateHourlyRecordings(
           [cameraId, hourBucket, hourBucket]
         );
         if (existingMerged.length > 0) {
-          console.warn(`[Consolidator] Hour ${hourBucket} for cam${cameraId} already has a merged artifact, skipping to preserve it.`);
+          console.warn(
+            `[Consolidator] Hour ${hourBucket} for cam${cameraId} already has a merged artifact, skipping to preserve it.`
+          );
           continue;
         }
 
         const listLines = validSegments.map((s) => `file '${s.raw_path.replace(/'/g, "'\\''")}'`).join("\n");
         await fsp.writeFile(listFilePath, listLines, "utf-8");
 
-        console.log(`[Consolidator] Merging ${validSegments.length} fragments for cam${cameraId} at ${hourBucket} -> ${mergedFilePath}...`);
+        console.log(
+          `[Consolidator] Merging ${validSegments.length} fragments for cam${cameraId} at ${hourBucket} -> ${mergedFilePath}...`
+        );
 
         // Execute concat into isolated temp file in /data/tmp
-        const concatRes = await runFfmpegConcat([
+        const concatRes = await execConcat([
           "-hide_banner",
           "-y",
           "-loglevel", "warning",
@@ -363,8 +612,7 @@ export async function consolidateHourlyRecordings(
         ], 300000);
 
         if (concatRes.exitCode !== 0) {
-          console.warn(`[Consolidator] FFmpeg concat failed: ${concatRes.stderr}`);
-          continue;
+          throw new Error(`FFmpeg concat failed: ${concatRes.stderr}`);
         }
 
         let mergedSize = 0;
@@ -374,20 +622,11 @@ export async function consolidateHourlyRecordings(
         } catch {}
 
         if (mergedSize <= 1000) {
-          console.warn(`[Consolidator] Merged file was empty or too small, skipping.`);
-          continue;
+          throw new Error(`Merged file was empty or too small (${mergedSize} bytes)`);
         }
 
-        // Atomically move from tmp to destination
-        await fsp.mkdir(path.dirname(mergedFilePath), { recursive: true });
-        await fsp.rename(tempOutputFile, mergedFilePath);
-        mergeSuccess = true;
-
-        const exactDuration = await probeDurationSec(mergedFilePath);
-
-        // Validate the merged artifact before any source segment is unlinked.
-        // Duration must be present and within tolerance of the sum of segments,
-        // and the tail must decode cleanly; otherwise keep the originals.
+        // Validate tempOutputFile in tmpDir BEFORE moving onto destination filesystem or starting DB tx.
+        const exactDuration = await execProbeDuration(tempOutputFile);
         const expectedDurationSec = validSegments.reduce(
           (acc, segment) => acc + Number(segment.duration_sec || 0),
           0
@@ -397,31 +636,36 @@ export async function consolidateHourlyRecordings(
           exactDuration > 0 &&
           (expectedDurationSec <= 0 || Math.abs(exactDuration - expectedDurationSec) <= durationTolerance);
         if (!durationValid) {
-          console.warn(
-            `[Consolidator] Merged duration ${exactDuration}s invalid vs expected ${expectedDurationSec}s for cam${cameraId} at ${hourBucket}; keeping originals.`
+          throw new Error(
+            `Merged duration ${exactDuration}s invalid vs expected ${expectedDurationSec}s`
           );
-          try {
-            await fsp.unlink(mergedFilePath);
-          } catch {}
-          continue;
         }
 
-        const decodable = await verifyTailDecodable(mergedFilePath, Math.min(10, exactDuration));
+        const decodable = await execVerifyTail(tempOutputFile, Math.min(10, exactDuration));
         if (!decodable) {
-          console.warn(
-            `[Consolidator] Merged file failed tail-decode validation for cam${cameraId} at ${hourBucket}; keeping originals.`
-          );
-          try {
-            await fsp.unlink(mergedFilePath);
-          } catch {}
-          continue;
+          throw new Error("Merged file failed tail-decode validation");
         }
+
+        // Stage validated artifact onto the destination filesystem before entering the DB transaction
+        // so the final publish rename inside the tx is fast and atomic on the same FS.
+        await fsp.mkdir(path.dirname(mergedFilePath), { recursive: true });
+        await moveFileAcrossFs(tempOutputFile, stagingPath);
 
         // Primary segment will become the merged segment
         const primary = validSegments[0];
+        const primaryId = Number(primary.id);
+        const primaryRawPath = primary.raw_path ? String(primary.raw_path) : null;
         const otherSegments = validSegments.slice(1);
-        const otherIds = otherSegments.map((s) => s.id);
+        const otherIds = otherSegments.map((s) => Number(s.id));
+        const supersededRawPaths = otherSegments
+          .map((s) => (s.raw_path ? String(s.raw_path) : ""))
+          .filter((p) => p.length > 0 && p !== mergedFilePath);
         const lastSegment = validSegments[validSegments.length - 1];
+
+        let publishedMerged = false;
+        let commitAttempted = false;
+        let journalWritten = false;
+        let concurrentStatusConflict = false;
 
         // Execute database updates inside a transaction with row-level locks
         const conn = await pool.getConnection();
@@ -437,111 +681,238 @@ export async function consolidateHourlyRecordings(
           // Guarantee that every candidate segment is still in RAW status
           const allRaw = lockedRows.length === allIds.length && lockedRows.every((r) => r.status === "RAW");
           if (!allRaw) {
-            console.warn(`[Consolidator] Status changed concurrently for segments in cam${cameraId} at ${hourBucket}, rolling back and skipping.`);
-            await conn.rollback();
-            try { await fsp.unlink(mergedFilePath); } catch {}
-            continue;
-          }
-
-          // Update primary recording row
-          await conn.query(
-            `UPDATE recordings
-             SET raw_path = ?,
-                 ended_at = ?,
-                 duration_sec = ?,
-                 raw_size_bytes = ?,
-                 status = 'RAW',
-                 compressed_path = NULL,
-                 compressed_size_bytes = NULL,
-                 optimal_cq = NULL,
-                 vmaf_mean = NULL
-             WHERE id = ?`,
-            [mergedFilePath, lastSegment.ended_at || lastSegment.started_at, exactDuration, mergedSize, primary.id]
-          );
-
-          // Re-assign AI detection events, activity windows, and probe logs to primary ID
-          if (otherIds.length > 0) {
-            // [PH5-01] Reassign forensic AI events to primary ID before deleting other rows to prevent data loss (ON DELETE SET NULL)
+            console.warn(
+              `[Consolidator] Status changed concurrently for segments in cam${cameraId} at ${hourBucket}, rolling back and skipping.`
+            );
+            await conn.rollback().catch(() => {});
+            concurrentStatusConflict = true;
+          } else {
+            // Update primary recording row
             await conn.query(
-              `UPDATE ai_detection_events SET recording_id = ? WHERE recording_id IN (?)`,
-              [primary.id, otherIds]
+              `UPDATE recordings
+               SET raw_path = ?,
+                   ended_at = ?,
+                   duration_sec = ?,
+                   raw_size_bytes = ?,
+                   status = 'RAW',
+                   compressed_path = NULL,
+                   compressed_size_bytes = NULL,
+                   optimal_cq = NULL,
+                   vmaf_mean = NULL
+               WHERE id = ?`,
+              [mergedFilePath, lastSegment.ended_at || lastSegment.started_at, exactDuration, mergedSize, primary.id]
             );
 
-            // [PH5-03] Rebase and reassign activity windows for superseded segments to prevent ER_DUP_ENTRY on (recording_id, window_index)
-            const [primaryWinRows] = await conn.query<any[]>(
-              `SELECT COALESCE(MAX(window_index), -1) AS max_win_index FROM recording_activity_windows WHERE recording_id = ?`,
-              [primary.id]
-            );
-            let currentBaseWinIndex = Number(primaryWinRows[0]?.max_win_index ?? -1) + 1;
-            let cumulativeOffsetSec = primary.duration_sec || 0;
-
-            for (let i = 1; i < validSegments.length; i++) {
-              const seg = validSegments[i];
-              const [segWindows] = await conn.query<any[]>(
-                `SELECT id, window_index, start_offset_sec FROM recording_activity_windows WHERE recording_id = ? ORDER BY window_index ASC`,
-                [seg.id]
+            // Re-assign AI detection events, activity windows, and probe logs to primary ID
+            if (otherIds.length > 0) {
+              await conn.query(
+                `UPDATE ai_detection_events SET recording_id = ? WHERE recording_id IN (?)`,
+                [primary.id, otherIds]
               );
 
-              for (const win of segWindows) {
-                const newWinIndex = currentBaseWinIndex++;
-                const newOffsetSec = cumulativeOffsetSec + win.start_offset_sec;
-                await conn.query(
-                  `UPDATE recording_activity_windows
-                   SET recording_id = ?, window_index = ?, start_offset_sec = ?, segment_index = ?
-                   WHERE id = ?`,
-                  [primary.id, newWinIndex, newOffsetSec, i, win.id]
-                );
+              // Batch rebase recording_activity_windows without N+1 queries or unique index collisions
+              const [primaryWinRows] = await conn.query<any[]>(
+                `SELECT COALESCE(MAX(window_index), -1) AS max_win_index FROM recording_activity_windows WHERE recording_id = ?`,
+                [primary.id]
+              );
+              let currentBaseWinIndex = Number(primaryWinRows[0]?.max_win_index ?? -1) + 1;
+
+              const [otherWindows] = await conn.query<any[]>(
+                `SELECT id, recording_id, window_index, start_offset_sec
+                 FROM recording_activity_windows
+                 WHERE recording_id IN (?)
+                 ORDER BY recording_id ASC, window_index ASC, id ASC`,
+                [otherIds]
+              );
+
+              const windowsBySegId = new Map<number, any[]>();
+              for (const win of otherWindows) {
+                const segId = Number(win.recording_id);
+                let arr = windowsBySegId.get(segId);
+                if (!arr) {
+                  arr = [];
+                  windowsBySegId.set(segId, arr);
+                }
+                arr.push(win);
               }
 
-              cumulativeOffsetSec += (seg.duration_sec || 0);
+              const rebasedWindows: Array<{
+                id: number;
+                windowIndex: number;
+                startOffsetSec: number;
+                segmentIndex: number;
+              }> = [];
+              let cumulativeOffsetSec = Number(primary.duration_sec || 0);
+
+              for (let i = 1; i < validSegments.length; i++) {
+                const seg = validSegments[i];
+                const segWins = windowsBySegId.get(Number(seg.id)) ?? [];
+                segWins.sort((a, b) => Number(a.window_index) - Number(b.window_index) || Number(a.id) - Number(b.id));
+
+                for (const win of segWins) {
+                  rebasedWindows.push({
+                    id: Number(win.id),
+                    windowIndex: currentBaseWinIndex++,
+                    startOffsetSec: Math.round(cumulativeOffsetSec + Number(win.start_offset_sec || 0)),
+                    segmentIndex: i,
+                  });
+                }
+
+                cumulativeOffsetSec += Number(seg.duration_sec || 0);
+              }
+
+              for (let offset = 0; offset < rebasedWindows.length; offset += ACTIVITY_REBASE_CHUNK_SIZE) {
+                const chunk = rebasedWindows.slice(offset, offset + ACTIVITY_REBASE_CHUNK_SIZE);
+                const winCaseParts: string[] = [];
+                const offsetCaseParts: string[] = [];
+                const segCaseParts: string[] = [];
+                const winParams: any[] = [];
+                const offsetParams: any[] = [];
+                const segParams: any[] = [];
+                const chunkIds: number[] = [];
+
+                for (const item of chunk) {
+                  winCaseParts.push("WHEN ? THEN ?");
+                  winParams.push(item.id, item.windowIndex);
+                  offsetCaseParts.push("WHEN ? THEN ?");
+                  offsetParams.push(item.id, item.startOffsetSec);
+                  segCaseParts.push("WHEN ? THEN ?");
+                  segParams.push(item.id, item.segmentIndex);
+                  chunkIds.push(item.id);
+                }
+
+                // Only constant "WHEN ? THEN ?" fragments are joined; every value is bound.
+                const rebaseSql = [
+                  "UPDATE recording_activity_windows",
+                  "SET recording_id = ?,",
+                  `window_index = CASE id ${winCaseParts.join(" ")} ELSE window_index END,`,
+                  `start_offset_sec = CASE id ${offsetCaseParts.join(" ")} ELSE start_offset_sec END,`,
+                  `segment_index = CASE id ${segCaseParts.join(" ")} ELSE segment_index END`,
+                  "WHERE id IN (?)",
+                ].join(" ");
+                await conn.query(rebaseSql, [
+                  primary.id,
+                  ...winParams,
+                  ...offsetParams,
+                  ...segParams,
+                  chunkIds,
+                ]);
+              }
+
+              await conn.query(
+                `UPDATE vmaf_probe_logs SET recording_id = ? WHERE recording_id IN (?)`,
+                [primary.id, otherIds]
+              );
+              // Delete superseded recording rows
+              await conn.query(
+                `DELETE FROM recordings WHERE id IN (?)`,
+                [otherIds]
+              );
             }
 
-            await conn.query(
-              `UPDATE vmaf_probe_logs SET recording_id = ? WHERE recording_id IN (?)`,
-              [primary.id, otherIds]
-            );
-            // Delete superseded recording rows
-            await conn.query(
-              `DELETE FROM recordings WHERE id IN (?)`,
-              [otherIds]
-            );
+            // Persist journal before publishing mergedFilePath or attempting commit so crashes/ambiguous commits reconcile safely.
+            await writeConsolidationJournalAtomic(journalPath, stamp, {
+              primaryId,
+              otherIds,
+              mergedFilePath,
+              primaryRawPath,
+              supersededRawPaths,
+              createdAt: new Date().toISOString(),
+            });
+            journalWritten = true;
+
+            // Atomically publish staged artifact on same filesystem right before commit
+            await fsp.rename(stagingPath, mergedFilePath);
+            publishedMerged = true;
+
+            commitAttempted = true;
+            await conn.commit();
+            committed = true;
+          }
+        } catch (txErr) {
+          await conn.rollback().catch(() => {});
+
+          if (!commitAttempted) {
+            if (publishedMerged) {
+              await fsp.unlink(mergedFilePath).catch(() => {});
+              publishedMerged = false;
+            }
+            if (journalWritten) {
+              await fsp.unlink(journalPath).catch(() => {});
+              journalWritten = false;
+            }
+            throw txErr;
           }
 
-          await conn.commit();
-        } catch (txErr) {
-          await conn.rollback();
-          throw txErr;
+          const commitState = await verifyConsolidationCommitState(
+            pool,
+            primaryId,
+            mergedFilePath,
+            primaryRawPath
+          );
+          if (commitState === "committed") {
+            committed = true;
+          } else if (commitState === "rolled_back") {
+            if (publishedMerged) {
+              await fsp.unlink(mergedFilePath).catch(() => {});
+              publishedMerged = false;
+            }
+            if (journalWritten) {
+              await fsp.unlink(journalPath).catch(() => {});
+              journalWritten = false;
+            }
+            throw txErr;
+          } else {
+            // Ambiguous state (DB verification failed): preserve mergedFilePath, raw files, and journal for later reconciliation.
+            throw txErr;
+          }
         } finally {
           conn.release();
         }
 
-        // Delete superseded raw files on disk only after transaction successfully committed
-        if (otherIds.length > 0) {
-          for (const s of otherSegments) {
-            if (s.raw_path && s.raw_path !== mergedFilePath) {
-              try {
-                await fsp.unlink(s.raw_path);
-              } catch {}
-            }
-          }
-          if (primary.raw_path && primary.raw_path !== mergedFilePath) {
-            try {
-              await fsp.unlink(primary.raw_path);
-            } catch {}
-          }
+        if (concurrentStatusConflict) {
+          continue;
         }
 
-        console.log(`[Consolidator] Successfully consolidated ${validSegments.length} segments into recording #${primary.id} (${exactDuration}s, ${(mergedSize / (1024 * 1024)).toFixed(1)} MB).`);
+        // Delete superseded raw files and journal only after commit is confirmed
+        if (committed) {
+          await cleanupCommittedRawFiles(supersededRawPaths, primaryRawPath, mergedFilePath);
+          await fsp.unlink(journalPath).catch((err: any) => {
+            if (err?.code !== "ENOENT") {
+              console.warn(
+                `[Consolidator] Failed to unlink consolidation journal ${journalPath}: ${err?.message}`
+              );
+            }
+          });
+        }
+
+        console.log(
+          `[Consolidator] Successfully consolidated ${validSegments.length} segments into recording #${primary.id} (${exactDuration}s, ${(mergedSize / (1024 * 1024)).toFixed(1)} MB).`
+        );
         hoursConsolidated++;
         segmentsMerged += validSegments.length;
+      } catch (groupErr: any) {
+        console.error(
+          `[Consolidator] Failed consolidating cam${cameraId} at ${hourBucket}: ${groupErr?.message || groupErr}`
+        );
+        await recordGroupFailureCooldown(failKey, FAILURE_COOLDOWN_TTL_SEC, redis);
       } finally {
-        // Guaranteed cleanup of temp files
-        try { await fsp.unlink(listFilePath); } catch {}
-        if (!mergeSuccess) {
-          try { await fsp.unlink(tempOutputFile); } catch {}
+        // Guaranteed cleanup of temp/staging files when not committed, and distributed lock release
+        try {
+          await fsp.unlink(listFilePath);
+        } catch {}
+        try {
+          await fsp.unlink(tempOutputFile);
+        } catch {}
+        if (!committed) {
+          try {
+            await fsp.unlink(stagingPath);
+          } catch {}
         }
         if (acquiredLock && redis) {
-          try { await redis.del(lockKey); } catch {}
+          try {
+            await redis.del(lockKey);
+          } catch {}
         }
       }
     }

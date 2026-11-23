@@ -13,19 +13,20 @@ export type RecordingStatus =
   | "FAILED";
 
 /**
- * Valid state transitions per Spec §7:
+ * Valid state transitions per Spec §7 and BACKEND-004 (aligned with D-006):
  * RECORDING → RAW → QUEUED → PROBING → ENCODING → VERIFYING → COMPLETED;
  * any non-terminal step → FAILED (after retries);
  * PROBING/ENCODING/VERIFYING → QUEUED on transient worker retry or crash recovery;
+ * RAW/QUEUED/PROBING/ENCODING → SKIPPED for unrecoverable missing source files on a healthy storage mount;
  * VERIFYING → SKIPPED if no space gain;
  * FAILED/SKIPPED/QUEUED → QUEUED on requeue.
  */
 const ALLOWED_TRANSITIONS: Record<RecordingStatus, RecordingStatus[]> = {
   RECORDING: ["RAW", "SKIPPED", "FAILED"],
-  RAW: ["QUEUED", "FAILED"],
-  QUEUED: ["PROBING", "QUEUED", "FAILED", "RAW"],
-  PROBING: ["ENCODING", "QUEUED", "FAILED"],
-  ENCODING: ["VERIFYING", "QUEUED", "FAILED"],
+  RAW: ["QUEUED", "SKIPPED", "FAILED"],
+  QUEUED: ["PROBING", "QUEUED", "SKIPPED", "FAILED", "RAW"],
+  PROBING: ["ENCODING", "QUEUED", "SKIPPED", "FAILED"],
+  ENCODING: ["VERIFYING", "QUEUED", "SKIPPED", "FAILED"],
   VERIFYING: ["COMPLETED", "SKIPPED", "QUEUED", "FAILED"],
   COMPLETED: ["COMPLETED"],
   SKIPPED: ["QUEUED"],

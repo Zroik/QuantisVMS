@@ -1,5 +1,6 @@
 import type { Pool } from "mysql2/promise";
 import type { Redis } from "ioredis";
+import fsp from "node:fs/promises";
 import path from "node:path";
 import { FFmpegSupervisor } from "./supervisor.js";
 import { probeVideo } from "./probe.js";
@@ -13,6 +14,7 @@ export interface RecorderOptions {
   clockAligned?: boolean;
   rtspTransport?: "tcp" | "udp";
   rtspTimeoutMs?: number;
+  recordingEnabled?: boolean;
 }
 
 function safePublish(redis: Redis | null | undefined, channel: string, payload: string): void {
@@ -25,10 +27,15 @@ function safePublish(redis: Redis | null | undefined, channel: string, payload: 
 export class RecorderService {
   private supervisors = new Map<number, FFmpegSupervisor>();
   private activeRecordingIds = new Map<string, number>(); // raw_path -> recording_id
+  private cameraStreams = new Map<number, string>(); // camera_id -> rtsp url
   private cameraOps = new Map<number, Promise<unknown>>();
+  private controlChain: Promise<void> = Promise.resolve();
   private isRunning = false;
+  private recordingEnabled: boolean;
 
-  constructor(private readonly options: RecorderOptions) {}
+  constructor(private readonly options: RecorderOptions) {
+    this.recordingEnabled = options.recordingEnabled !== false;
+  }
 
   private withCameraLock<T>(cameraId: number, fn: () => Promise<T>): Promise<T> {
     const previous = (this.cameraOps.get(cameraId) as Promise<unknown> | undefined) ?? Promise.resolve();
@@ -59,6 +66,7 @@ export class RecorderService {
     );
     this.supervisors.clear();
     this.activeRecordingIds.clear();
+    this.cameraStreams.clear();
   }
 
   public getSupervisor(cameraId: number): FFmpegSupervisor | undefined {
@@ -107,13 +115,17 @@ export class RecorderService {
     }
   }
 
-  public async registerCamera(cameraId: number, rtspUrl: string): Promise<FFmpegSupervisor> {
+  public async registerCamera(cameraId: number, rtspUrl: string): Promise<FFmpegSupervisor | undefined> {
     return this.withCameraLock(cameraId, async () => {
+      this.cameraStreams.set(cameraId, rtspUrl);
+
       const existing = this.supervisors.get(cameraId);
       if (existing) {
         this.supervisors.delete(cameraId);
         await existing.stop();
       }
+
+      if (!this.recordingEnabled) return undefined;
 
       const rawDir = path.resolve(this.options.rawDir || process.env.RAW_DIR || "data/raw");
       const camDir = path.join(rawDir, `cam${cameraId}`);
@@ -143,12 +155,52 @@ export class RecorderService {
 
   public async unregisterCamera(cameraId: number): Promise<void> {
     return this.withCameraLock(cameraId, async () => {
+      this.cameraStreams.delete(cameraId);
       const supervisor = this.supervisors.get(cameraId);
       if (supervisor) {
         this.supervisors.delete(cameraId);
         await supervisor.stop();
       }
     });
+  }
+
+  public async setRecordingEnabled(enabled: boolean): Promise<void> {
+    const op = this.controlChain.then(
+      () => this.applyRecordingEnabled(enabled),
+      () => this.applyRecordingEnabled(enabled)
+    );
+    this.controlChain = op;
+    return op;
+  }
+
+  private async applyRecordingEnabled(enabled: boolean): Promise<void> {
+    this.recordingEnabled = enabled;
+
+    if (enabled) {
+      for (const [cameraId, rtspUrl] of [...this.cameraStreams]) {
+        if (this.supervisors.has(cameraId)) continue;
+        await this.registerCamera(cameraId, rtspUrl).catch((err) =>
+          console.error(`[Recorder] Failed to resume camera ${cameraId}:`, err)
+        );
+      }
+      return;
+    }
+
+    const entries = [...this.supervisors.entries()];
+    await Promise.all(
+      entries.map(([cameraId, supervisor]) =>
+        this.withCameraLock(cameraId, async () => {
+          if (this.supervisors.get(cameraId) === supervisor) {
+            this.supervisors.delete(cameraId);
+          }
+          await supervisor
+            .stop()
+            .catch((err) =>
+              console.error(`[Recorder] Supervisor stop failed for camera ${cameraId}:`, err)
+            );
+        })
+      )
+    );
   }
 
   public async handleNewSegment(cameraId: number, filePath: string, startedAt: Date): Promise<number> {
@@ -205,6 +257,8 @@ export class RecorderService {
           [`SKIPPED: Empty or unreadable fragment during teardown (${probeErr.message})`, recordingId]
         );
       } catch {}
+      this.activeRecordingIds.delete(filePath);
+      await fsp.unlink(filePath).catch(() => {});
       return;
     }
 
@@ -215,6 +269,7 @@ export class RecorderService {
           ["SKIPPED: Zero duration or zero decodable packets on segment finalize", recordingId]
         );
         this.activeRecordingIds.delete(filePath);
+        await fsp.unlink(filePath).catch(() => {});
         return;
       }
 

@@ -80,8 +80,13 @@ import Button from "./ui/Button.vue";
 import BboxOverlay from "./BboxOverlay.vue";
 import type { DetectionBox } from "../stores/socket.js";
 import { useConfigStore } from "../stores/config.js";
+import { onAuthCleared } from "../stores/auth.js";
 import { useI18n } from "../i18n/index.js";
 import { useMediaTicket, attachStreamTicketToUrl } from "../modules/media/useMediaTicket.js";
+import {
+  subscribeSharedWhepStream,
+  type SharedWhepSubscription,
+} from "../modules/whep/sharedWhepPool.js";
 
 const props = withDefaults(
   defineProps<{
@@ -138,17 +143,17 @@ const errorMessage = ref<string | null>(null);
 
 let streamGen = 0;
 let activeAbort: AbortController | null = null;
-let pc: RTCPeerConnection | null = null;
+let activeWhepSubscription: SharedWhepSubscription | null = null;
 let hls: HlsType | null = null;
 let HlsLib: typeof import("hls.js").default | null = null;
 let whepWatchdog: ReturnType<typeof setTimeout> | null = null;
-let iceDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let ticketRefreshTimer: ReturnType<typeof setInterval> | null = null;
 let activeStreamTicket = "";
 let retryAttempt = 0;
 let mediaErrorRecoveredOnce = false;
 let nativeMetadataHandler: (() => void) | null = null;
+let unsubscribeAuthCleared: (() => void) | null = null;
 
 function resolveTargetCameraId(): number {
   if (props.cameraId && props.cameraId > 0) return props.cameraId;
@@ -160,10 +165,6 @@ const clearTimers = () => {
   if (whepWatchdog) {
     clearTimeout(whepWatchdog);
     whepWatchdog = null;
-  }
-  if (iceDisconnectTimer) {
-    clearTimeout(iceDisconnectTimer);
-    iceDisconnectTimer = null;
   }
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
@@ -182,11 +183,10 @@ const stopAll = () => {
     activeAbort.abort();
     activeAbort = null;
   }
-  if (pc) {
-    pc.oniceconnectionstatechange = null;
-    pc.ontrack = null;
-    pc.close();
-    pc = null;
+  if (activeWhepSubscription) {
+    const subscriptionToRelease = activeWhepSubscription;
+    activeWhepSubscription = null;
+    subscriptionToRelease.release();
   }
   if (hls) {
     hls.destroy();
@@ -314,13 +314,13 @@ const startHls = async (path: string) => {
   if (Hls.isSupported()) {
     hls = new Hls({
       enableWorker: true,
-      lowLatencyMode: true,
-      liveSyncDurationCount: 1,
-      liveMaxLatencyDurationCount: 2,
-      maxBufferLength: 1,
-      maxMaxBufferLength: 2,
-      backBufferLength: 0,
-      highBufferWatchdogPeriod: 1,
+      lowLatencyMode: false,
+      liveSyncDurationCount: 2,
+      liveMaxLatencyDurationCount: 5,
+      maxBufferLength: 4,
+      maxMaxBufferLength: 8,
+      backBufferLength: 4,
+      highBufferWatchdogPeriod: 2,
       liveDurationInfinity: true,
       xhrSetup(xhr: XMLHttpRequest, url: string) {
         xhr.open("GET", attachStreamTicketToUrl(url, path, activeStreamTicket), true);
@@ -387,124 +387,81 @@ const startWhep = async (path: string) => {
 
   stopAll();
   const gen = streamGen;
-  const abort = new AbortController();
-  activeAbort = abort;
 
   isHlsMode.value = false;
   isLoading.value = true;
   errorMessage.value = null;
   emit("statusChange", "connecting");
 
-  try {
-    const ticket = await ensureFreshTicket(gen, abort.signal);
+  const markWhepPlaying = () => {
     if (gen !== streamGen) return;
+    if (whepWatchdog) {
+      clearTimeout(whepWatchdog);
+      whepWatchdog = null;
+    }
+    retryAttempt = 0;
+    isPlaying.value = true;
+    isLoading.value = false;
+    errorMessage.value = null;
+    emit("statusChange", "streaming");
+  };
 
+  const getIceServers = (): RTCIceServer[] => {
     const rawStun =
       configStore.uiPublic?.stunServer !== undefined
         ? configStore.uiPublic.stunServer
         : (configStore.config?.camera_streaming?.stunServer ?? "");
     const configuredStun = String(rawStun).trim();
-    const iceServers: RTCIceServer[] = configuredStun ? [{ urls: configuredStun }] : [];
+    return configuredStun ? [{ urls: configuredStun }] : [];
+  };
 
-    pc = new RTCPeerConnection({ iceServers });
-    pc.addTransceiver("video", { direction: "recvonly" });
-    pc.addTransceiver("audio", { direction: "recvonly" });
-
-    pc.oniceconnectionstatechange = () => {
-      if (gen !== streamGen || !pc) return;
-      const state = pc.iceConnectionState;
-      if (state === "connected" || state === "completed") {
-        if (iceDisconnectTimer) {
-          clearTimeout(iceDisconnectTimer);
-          iceDisconnectTimer = null;
-        }
-        return;
-      }
-      if (state === "disconnected") {
-        if (!iceDisconnectTimer) {
-          iceDisconnectTimer = setTimeout(() => {
-            if (
-              gen === streamGen &&
-              pc &&
-              (pc.iceConnectionState === "disconnected" || pc.iceConnectionState === "failed")
-            ) {
-              void startHls(path);
-            }
-          }, 5000);
-        }
-        return;
-      }
-      if (state === "failed") {
-        void startHls(path);
-      }
-    };
-
-    const markWhepPlaying = () => {
-      if (gen !== streamGen) return;
-      if (whepWatchdog) {
-        clearTimeout(whepWatchdog);
-        whepWatchdog = null;
-      }
-      retryAttempt = 0;
-      isPlaying.value = true;
-      isLoading.value = false;
-      errorMessage.value = null;
-      emit("statusChange", "streaming");
-    };
-
-    pc.ontrack = (event) => {
+  activeWhepSubscription = subscribeSharedWhepStream({
+    streamPath: path,
+    acquireTicket: async (signal) => {
+      const camId = resolveTargetCameraId();
+      if (!camId) return "";
+      const res = await acquireLiveStreamTicket(camId, signal);
+      return res.ticket;
+    },
+    getIceServers,
+    onStream: (stream) => {
       if (gen !== streamGen) return;
       const v = videoRef.value;
-      if (v && event.streams[0]) {
-        v.srcObject = event.streams[0];
-        v.play().catch(() => {});
-        v.onplaying = markWhepPlaying;
-        v.onloadeddata = markWhepPlaying;
-        v.ontimeupdate = () => {
-          if (v.currentTime > 0) markWhepPlaying();
-        };
-      }
-    };
-
-    const offer = await pc.createOffer();
-    if (gen !== streamGen || !pc) return;
-    await pc.setLocalDescription(offer);
-    if (gen !== streamGen || !pc) return;
-
-    const ticketParam = ticket ? `?ticket=${encodeURIComponent(ticket)}` : "";
-    const whepUrl = `/stream/webrtc/${path}/whep${ticketParam}`;
-    const res = await fetch(whepUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/sdp" },
-      body: offer.sdp,
-      signal: abort.signal,
-    });
-
-    if (!res.ok) {
-      throw new Error(`WHEP HTTP ${res.status}`);
-    }
-
-    const answerSdp = await res.text();
-    if (gen !== streamGen || !pc) return;
-    await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
-    if (gen !== streamGen) return;
-
-    startProactiveTicketRenewal(gen);
-
-    whepWatchdog = setTimeout(() => {
+      if (!v) return;
+      v.srcObject = stream;
+      v.play().catch(() => {});
+      v.onplaying = markWhepPlaying;
+      v.onloadeddata = markWhepPlaying;
+      v.ontimeupdate = () => {
+        if (v.currentTime > 0) markWhepPlaying();
+      };
+      if (whepWatchdog) clearTimeout(whepWatchdog);
+      whepWatchdog = setTimeout(() => {
+        if (gen !== streamGen) return;
+        if (!videoRef.value || videoRef.value.videoWidth === 0 || !isPlaying.value) {
+          void startHls(path);
+        }
+      }, 5000);
+    },
+    onFallback: () => {
       if (gen !== streamGen) return;
-      if (!videoRef.value || videoRef.value.videoWidth === 0 || !isPlaying.value) {
+      if (retryAttempt === 0) {
         void startHls(path);
+        return;
       }
-    }, 5000);
-  } catch (err: any) {
-    if (err?.name === "AbortError" || gen !== streamGen) return;
-    void startHls(path);
-  }
+      isPlaying.value = false;
+      isLoading.value = false;
+      errorMessage.value = t("matrix.streamError");
+      scheduleStreamReconnect(path, gen);
+    },
+  });
 };
 
 const initStream = () => {
-  if (!props.streamPath) return;
+  if (!props.streamPath) {
+    stopAll();
+    return;
+  }
   if (props.forceHls) {
     void startHls(props.streamPath);
   } else {
@@ -532,10 +489,15 @@ watch(
 );
 
 onMounted(() => {
+  unsubscribeAuthCleared = onAuthCleared(() => {
+    stopAll();
+  });
   initStream();
 });
 
 onUnmounted(() => {
+  unsubscribeAuthCleared?.();
+  unsubscribeAuthCleared = null;
   stopAll();
 });
 </script>

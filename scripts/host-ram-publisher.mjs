@@ -137,7 +137,7 @@ function runHostDiscovery() {
               u.hostname = rinfo.address;
               rawXAddr = u.toString();
             }
-          } catch {}
+          } catch { }
 
           const parsedUrl = new URL(rawXAddr);
           const ip = parsedUrl.hostname || rinfo.address;
@@ -181,7 +181,7 @@ function runHostDiscovery() {
             profiles,
             lastSeen: Date.now(),
           });
-        } catch {}
+        } catch { }
       });
 
       sock.bind({ address: iface.ip, port: 0 }, () => {
@@ -189,16 +189,16 @@ function runHostDiscovery() {
           sock.setBroadcast(true);
           sock.setMulticastTTL(2);
           sock.send(probeXml, 3702, "239.255.255.250");
-        } catch {}
+        } catch { }
       });
-    } catch {}
+    } catch { }
   }
 
   setTimeout(() => {
     for (const s of sockets) {
       try {
         s.close();
-      } catch {}
+      } catch { }
     }
     isScanning = false;
     pruneStaleDiscoveredCameras();
@@ -206,12 +206,12 @@ function runHostDiscovery() {
     try {
       const list = Array.from(discoveredMap.values());
       fs.writeFileSync(onvifFilePath, JSON.stringify(list, null, 2), "utf8");
-    } catch {}
+    } catch { }
 
     if (fs.existsSync(onvifTriggerPath)) {
       try {
         fs.unlinkSync(onvifTriggerPath);
-      } catch {}
+      } catch { }
     }
   }, 2500);
 }

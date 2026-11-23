@@ -7,8 +7,10 @@ import { getDbPool } from "../db/connection.js";
 import { resolveCameraFamilyIds } from "../db/camera-family.js";
 import { authenticateToken, authenticateMediaToken, requireRole } from "../auth/middleware.js";
 import { issueRecordingTicket } from "../auth/media-ticket.js";
+import { getRedisClient } from "../redis/client.js";
 import { getTranscodeQueue } from "../transcode/queue-singleton.js";
 import { enqueueRecording } from "../transcode/enqueue.js";
+import { checkDiskAdmission } from "../transcode/watermark.js";
 import { getRegisteredSafeStorageDirs, resolveDefaultStorageRoot } from "../config/storage-dirs.js";
 import { systemConfigStore } from "../config/store.js";
 
@@ -93,23 +95,26 @@ export async function inspectPathAsync(
     let exists = false;
     try {
       realPath = await fsp.realpath(resolved);
-      exists = true;
+      const stat = await fsp.stat(realPath);
+      exists = stat.isFile() && stat.size > 0;
     } catch {
       exists = false;
     }
 
     const safe = await isWithinAllowedDirsAsync(realPath);
-    if (pathSafetyCache.size >= PATH_CACHE_MAX_ENTRIES) {
-      const oldestKey = pathSafetyCache.keys().next().value;
-      if (oldestKey !== undefined) {
-        pathSafetyCache.delete(oldestKey);
+    if (exists) {
+      if (pathSafetyCache.size >= PATH_CACHE_MAX_ENTRIES) {
+        const oldestKey = pathSafetyCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          pathSafetyCache.delete(oldestKey);
+        }
       }
+      pathSafetyCache.set(resolved, {
+        safe,
+        exists,
+        expiresAt: now + PATH_CACHE_TTL_MS,
+      });
     }
-    pathSafetyCache.set(resolved, {
-      safe,
-      exists,
-      expiresAt: now + PATH_CACHE_TTL_MS,
-    });
     return { safe, exists };
   } catch {
     return { safe: false, exists: false };
@@ -194,7 +199,7 @@ recordingsRouter.get("/", async (req: Request, res: Response): Promise<void> => 
   const whereSql = whereClauses.join(" AND ");
   const countSql = "SELECT COUNT(*) as total FROM recordings WHERE " + whereSql;
   const selectSql =
-    "SELECT * FROM recordings WHERE " + whereSql + " ORDER BY started_at DESC LIMIT ? OFFSET ?";
+    "SELECT * FROM recordings WHERE " + whereSql + " ORDER BY started_at DESC, id DESC LIMIT ? OFFSET ?";
 
   const [countResult] = await pool.query<any[]>(countSql, params);
   const total = Number(countResult[0]?.total || 0);
@@ -216,7 +221,7 @@ recordingsRouter.get("/", async (req: Request, res: Response): Promise<void> => 
           ...rest,
           has_raw: rawOk,
           has_compressed: compOk,
-          playable: r.status !== "RECORDING" && (rawOk || compOk),
+          playable: r.status !== "RECORDING" && r.status !== "SKIPPED" && (rawOk || compOk),
         };
       })
     );
@@ -232,6 +237,41 @@ recordingsRouter.get("/", async (req: Request, res: Response): Promise<void> => 
     recordings: safeRecordings,
   });
 });
+
+const recordingStateSchema = z.object({ enabled: z.boolean() }).strict();
+
+// GET /api/recordings/recording-state
+recordingsRouter.get("/recording-state", async (_req: Request, res: Response): Promise<void> => {
+  try {
+    const redis = getRedisClient();
+    const raw = await redis.get("recording:enabled");
+    res.json({ enabled: raw !== "0" });
+  } catch (err: any) {
+    res.status(500).json({ error: `Failed to read recording state: ${err.message}` });
+  }
+});
+
+// PUT /api/recordings/recording-state
+recordingsRouter.put(
+  "/recording-state",
+  requireRole("admin"),
+  async (req: Request, res: Response): Promise<void> => {
+    const parsed = recordingStateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "Invalid payload", details: parsed.error.issues });
+      return;
+    }
+    const { enabled } = parsed.data;
+    try {
+      const redis = getRedisClient();
+      await redis.set("recording:enabled", enabled ? "1" : "0");
+      const receivers = await redis.publish("recording:control", JSON.stringify({ enabled }));
+      res.json({ enabled, recorder_acknowledged: receivers > 0 });
+    } catch (err: any) {
+      res.status(500).json({ error: `Failed to update recording state: ${err.message}` });
+    }
+  }
+);
 
 // POST /api/recordings/:id/ticket
 recordingsRouter.post("/:id/ticket", async (req: Request, res: Response): Promise<void> => {
@@ -634,6 +674,21 @@ recordingsRouter.post("/:id/requeue", requireRole("admin"), async (req: Request,
   ]);
   if (!requeueableStatuses.has(currentStatus)) {
     res.status(400).json({ error: `Cannot requeue recording with status ${currentStatus}` });
+    return;
+  }
+
+  const admission = await checkDiskAdmission(
+    pool,
+    process.env.DATA_DIR || resolveDefaultStorageRoot()
+  );
+  if (!admission.allowed) {
+    res.status(409).json({
+      error:
+        "Disk usage is at or above the critical watermark; new transcode and probe jobs are suspended to protect live recording.",
+      code: "DISK_CRITICAL_WATERMARK",
+      usagePct: Number.isFinite(admission.usagePct) ? admission.usagePct : null,
+      criticalWatermarkPct: admission.criticalWatermark,
+    });
     return;
   }
 

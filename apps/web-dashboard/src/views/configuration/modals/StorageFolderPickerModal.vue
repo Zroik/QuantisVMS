@@ -1,58 +1,70 @@
 <template>
-  <Teleport to="body">
-    <div v-if="open" class="q-modal-backdrop" @mousedown.self="$emit('close')">
-      <div
-        ref="dialogRef"
-        class="q-modal-panel"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="folder-picker-title"
-        @keydown="onKeyDown"
-      >
-        <div class="q-modal-head">
-          <div>
-            <p class="eb">{{ i18n.t("cfg.storage.sandboxBadge") }}</p>
-            <h2 id="folder-picker-title">{{ i18n.t("cfg.storage.pickerTitle") }}</h2>
-          </div>
-          <button
-            type="button"
-            class="q-icon-close"
-            :aria-label="i18n.t('cfg.actions.close')"
-            @click="$emit('close')"
-          >
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M18 6 6 18M6 6l12 12" />
-            </svg>
-          </button>
+  <ModalDialog
+    :open="open"
+    title-id="folder-picker-title"
+    :close-on-backdrop="true"
+    initial-focus-selector="#new-subfolder-input"
+    @close="$emit('close')"
+  >
+    <div
+      ref="dialogRef"
+      class="q-modal-panel"
+      role="document"
+    >
+      <div class="q-modal-head">
+        <div>
+          <p class="eb">{{ i18n.t("cfg.storage.sandboxBadge") }}</p>
+          <h2 id="folder-picker-title">{{ i18n.t("cfg.storage.pickerTitle") }}</h2>
         </div>
+        <button
+          type="button"
+          class="q-icon-close"
+          :aria-label="i18n.t('cfg.actions.close')"
+          @click="$emit('close')"
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M18 6 6 18M6 6l12 12" />
+          </svg>
+        </button>
+      </div>
 
-        <p class="q-note">{{ i18n.t("cfg.storage.pickerHint") }}</p>
+      <p class="q-note">{{ i18n.t("cfg.storage.pickerHint") }}</p>
 
-        <div v-if="loading" class="q-state">{{ i18n.t("cfg.storage.loadingDirs") }}</div>
-        <div v-else class="q-dir-list" role="listbox" :aria-label="i18n.t('cfg.storage.pickerTitle')">
-          <button
-            v-for="dir in directories"
-            :key="dir.posixPath"
-            type="button"
-            role="option"
-            :aria-selected="selectedPath === dir.posixPath"
+      <div v-if="loading" class="q-state">{{ i18n.t("cfg.storage.loadingDirs") }}</div>
+      <div v-else class="q-dir-list" role="radiogroup" :aria-label="i18n.t('cfg.storage.pickerTitle')">
+        <label
+          v-for="dir in directories"
+          :key="dir.posixPath"
+          :class="[
+            'q-dir-row',
+            selectedPath === dir.posixPath ? 'selected' : '',
+            !dir.writable || Boolean(dir.assignedRole && dir.assignedRole !== targetRole) ? 'disabled' : ''
+          ]"
+        >
+          <input
+            type="radio"
+            name="storage-folder-choice"
+            :value="dir.posixPath"
+            :checked="selectedPath === dir.posixPath"
             :disabled="!dir.writable || Boolean(dir.assignedRole && dir.assignedRole !== targetRole)"
-            :class="['q-dir-row', selectedPath === dir.posixPath ? 'selected' : '']"
-            @click="selectedPath = dir.posixPath"
-          >
-            <div class="q-dir-main">
-              <span class="mono q-dir-path">{{ dir.posixPath }}</span>
-              <span class="q-dir-meta tabular-nums">
-                {{ i18n.t("cfg.storage.fileStat", { count: dir.fileCount, size: formatBytes(dir.sizeBytes) }) }}
-              </span>
-            </div>
-            <span v-if="dir.assignedRole" class="pill iris">
-              {{ i18n.t(`cfg.storage.role_${dir.assignedRole}`) }}
+            class="q-radio-input"
+            @change="selectedPath = dir.posixPath"
+          />
+          <div class="q-dir-main">
+            <span class="mono q-dir-path">{{ dir.posixPath }}</span>
+            <span class="q-dir-meta tabular-nums">
+              {{ i18n.t("cfg.storage.fileStat", { count: dir.fileCount, size: formatBytes(dir.sizeBytes) }) }}
             </span>
-          </button>
-        </div>
+          </div>
+          <span v-if="dir.assignedRole" class="pill iris">
+            {{ i18n.t(`cfg.storage.role_${dir.assignedRole}`) }}
+          </span>
+        </label>
+      </div>
 
-        <form class="q-create-row" @submit.prevent="createSubfolder">
+      <div aria-live="polite" class="sr-only">{{ liveAnnouncement }}</div>
+
+      <form class="q-create-row" @submit.prevent="createSubfolder">
           <label for="new-subfolder-input" class="q-label">{{ i18n.t("cfg.storage.newSubfolderLabel") }}</label>
           <div class="q-create-controls">
             <span class="mono q-prefix">/data/</span>
@@ -85,12 +97,12 @@
           </button>
         </div>
       </div>
-    </div>
-  </Teleport>
+  </ModalDialog>
 </template>
 
 <script setup lang="ts">
-import { nextTick, ref, watch } from "vue";
+import { ref, watch } from "vue";
+import ModalDialog from "../../../components/ui/ModalDialog.vue";
 import { useI18n } from "../../../i18n/index.js";
 import { apiClient } from "../../../services/apiClient.js";
 
@@ -123,17 +135,15 @@ const selectedPath = ref("");
 const newFolderName = ref("");
 const creating = ref(false);
 const errorMsg = ref("");
+const liveAnnouncement = ref("");
 
 watch(
   () => props.open,
-  async (isOpen) => {
+  (_isOpen) => {
     errorMsg.value = "";
     newFolderName.value = "";
     selectedPath.value = props.currentPath;
-    if (isOpen) {
-      await nextTick();
-      dialogRef.value?.querySelector<HTMLElement>("button:not([disabled]), input")?.focus();
-    }
+    liveAnnouncement.value = "";
   }
 );
 
@@ -157,36 +167,12 @@ async function createSubfolder(): Promise<void> {
     });
     selectedPath.value = res.posixPath;
     newFolderName.value = "";
+    liveAnnouncement.value = i18n.t("cfg.storage.folderCreated", { path: res.posixPath });
     emit("refresh");
   } catch (err: any) {
     errorMsg.value = err?.message || i18n.t("cfg.storage.validateFailed");
   } finally {
     creating.value = false;
-  }
-}
-
-function onKeyDown(e: KeyboardEvent): void {
-  if (e.key === "Escape") {
-    e.stopPropagation();
-    emit("close");
-    return;
-  }
-  if (e.key === "Tab" && dialogRef.value) {
-    const nodes = Array.from(
-      dialogRef.value.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'
-      )
-    );
-    if (!nodes.length) return;
-    const first = nodes[0]!;
-    const last = nodes[nodes.length - 1]!;
-    if (e.shiftKey && document.activeElement === first) {
-      e.preventDefault();
-      last.focus();
-    } else if (!e.shiftKey && document.activeElement === last) {
-      e.preventDefault();
-      first.focus();
-    }
   }
 }
 </script>

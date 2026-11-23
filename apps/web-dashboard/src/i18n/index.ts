@@ -9,8 +9,17 @@ const catalogs: Record<SupportedLocale, Record<string, string>> = {
   en: enCatalog,
 };
 
-const savedLocale = (localStorage.getItem("vms_lang") as SupportedLocale) || "id";
-const currentLocale = ref<SupportedLocale>(savedLocale in catalogs ? savedLocale : "id");
+const getInitialLocale = (): SupportedLocale => {
+  try {
+    if (typeof localStorage !== "undefined") {
+      const saved = localStorage.getItem("vms_lang") as SupportedLocale | null;
+      if (saved && saved in catalogs) return saved;
+    }
+  } catch {}
+  return "id";
+};
+
+const currentLocale = ref<SupportedLocale>(getInitialLocale());
 
 // Apply the persisted locale's lang attribute on first boot so screen readers
 // announce the page correctly before any toggle happens (FE-27).
@@ -34,8 +43,17 @@ export function t(key: string, params?: Record<string, string | number>): string
 export function setLocale(lang: SupportedLocale): void {
   if (lang in catalogs) {
     currentLocale.value = lang;
-    localStorage.setItem("vms_lang", lang);
-    document.documentElement.lang = lang;
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem("vms_lang", lang);
+      }
+    } catch {}
+    if (typeof document !== "undefined") {
+      document.documentElement.lang = lang;
+      if (typeof window !== "undefined" && typeof (window as any).__vmsUpdateTitle === "function") {
+        (window as any).__vmsUpdateTitle();
+      }
+    }
   }
 }
 

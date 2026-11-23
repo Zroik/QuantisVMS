@@ -37,14 +37,26 @@ export function useMediaTicket() {
 
   async function acquirePlaybackStream(
     recordingId: number,
-    mode: "raw" | "compressed" = "compressed"
+    mode: "raw" | "compressed" = "compressed",
+    externalSignal?: AbortSignal
   ): Promise<PlaybackStreamAcquisition | null> {
+    if (externalSignal?.aborted) return null;
     if (activePlaybackAbort) {
       activePlaybackAbort.abort();
     }
     const seq = ++playbackSeq;
     const abort = new AbortController();
     activePlaybackAbort = abort;
+
+    if (externalSignal) {
+      externalSignal.addEventListener(
+        "abort",
+        () => {
+          abort.abort();
+        },
+        { once: true }
+      );
+    }
 
     try {
       const data = await apiClient.request<{ ticket: string; expiresIn: number }>(
@@ -54,7 +66,7 @@ export function useMediaTicket() {
           signal: abort.signal,
         }
       );
-      if (seq !== playbackSeq) return null;
+      if (seq !== playbackSeq || externalSignal?.aborted) return null;
 
       const streamUrl = `/api/recordings/${recordingId}/stream?mode=${encodeURIComponent(mode)}&ticket=${encodeURIComponent(data.ticket)}`;
       return {
@@ -63,7 +75,7 @@ export function useMediaTicket() {
         expiresInSec: Number(data.expiresIn) || 300,
       };
     } catch (err: any) {
-      if (err?.name === "AbortError" || seq !== playbackSeq) {
+      if (err?.name === "AbortError" || seq !== playbackSeq || externalSignal?.aborted) {
         return null;
       }
       throw err;
@@ -72,11 +84,12 @@ export function useMediaTicket() {
 
   async function acquireDownloadUrl(
     recordingId: number,
-    mode: "raw" | "compressed" = "compressed"
+    mode: "raw" | "compressed" = "compressed",
+    signal?: AbortSignal
   ): Promise<string> {
     const data = await apiClient.request<{ ticket: string; expiresIn: number }>(
       `/api/recordings/${recordingId}/ticket`,
-      { method: "POST" }
+      { method: "POST", signal }
     );
     return `/api/recordings/${recordingId}/download?mode=${encodeURIComponent(mode)}&ticket=${encodeURIComponent(data.ticket)}`;
   }

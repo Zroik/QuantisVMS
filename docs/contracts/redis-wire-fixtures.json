@@ -1,0 +1,570 @@
+{
+  "schemaVersion": "1.0.0",
+  "description": "Canonical cross-service Redis pub/sub and system_config wire fixtures grounded in Quantis VMS production publishers and consumers.",
+  "system_config": {
+    "sectionKeys": [
+      "general",
+      "camera_streaming",
+      "ai_engine",
+      "recording",
+      "compression",
+      "storage",
+      "network",
+      "performance",
+      "security"
+    ],
+    "defaultSections": {
+      "general": {
+        "instanceName": "Quantis Forensic Node 01",
+        "location": "Main Facility - Server Rack A",
+        "timezone": "Asia/Jakarta",
+        "ntpServer": "id.pool.ntp.org",
+        "language": "id",
+        "theme": "dark"
+      },
+      "camera_streaming": {
+        "defaultTransport": "tcp",
+        "stunServer": "stun:stun.l.google.com:19302",
+        "internalRtspPort": 8554,
+        "whepPort": 8889,
+        "hlsPort": 8888
+      },
+      "ai_engine": {
+        "model": "yolov8n",
+        "engineVersion": "YOLOv8n (PyTorch FP32)",
+        "inferenceFps": 10,
+        "confidenceThreshold": 0.35,
+        "weights": {
+          "person": 3,
+          "vehicle": 2,
+          "pet": 1,
+          "other": 1
+        }
+      },
+      "recording": {
+        "segmentDurationMin": 60,
+        "durationPreset": "60",
+        "clockAligned": true,
+        "autoConsolidateHourly": true,
+        "snapshotFormat": "jpeg",
+        "snapshotQuality": 90,
+        "snapshotOverlay": true
+      },
+      "compression": {
+        "preferredEncoder": "av1_nvenc",
+        "encoderPreset": "p5",
+        "targetVmafMean": 85.0,
+        "targetVmafP25": 81.0,
+        "vmafBackend": "cuda",
+        "compressionDelayHours": 24,
+        "pixelFormat": "nv12"
+      },
+      "storage": {
+        "rawDir": "/data/raw",
+        "compressedDir": "/data/compressed",
+        "tmpDir": "/data/tmp",
+        "highWatermarkPct": 85,
+        "criticalWatermarkPct": 95,
+        "retentionGraceHours": 24
+      },
+      "network": {
+        "httpPort": 8080,
+        "apiPort": 3000,
+        "rtspPort": 8554,
+        "whepPort": 8889,
+        "hlsPort": 8888,
+        "rtspConnectTimeoutMs": 5000,
+        "rtspReadTimeoutMs": 10000,
+        "allowedCors": [
+          "http://localhost:8080",
+          "http://127.0.0.1:8080"
+        ]
+      },
+      "performance": {
+        "transcodeWorkers": 1,
+        "gpuVramCapMb": 6144,
+        "schedulerTickSec": 15
+      },
+      "security": {
+        "jwtAccessExpiryMin": 15,
+        "jwtRefreshExpiryDays": 7,
+        "encryptionAlgo": "AES-256-GCM",
+        "auditTrailEnabled": true
+      }
+    }
+  },
+  "channels": {
+    "camera:changed": {
+      "added": {
+        "camera_id": 1,
+        "action": "added",
+        "enabled": true,
+        "rtsp_url": "rtsp://***:***@192.168.100.67:554/Streaming/Channels/101",
+        "rtsp_changed": true,
+        "slices_changed": false
+      },
+      "updated_enabled": {
+        "camera_id": 1,
+        "action": "updated",
+        "enabled": true,
+        "rtsp_url": "rtsp://***:***@192.168.100.67:554/Streaming/Channels/102",
+        "rtsp_changed": true,
+        "slices_changed": false
+      },
+      "updated_disabled": {
+        "camera_id": 1,
+        "action": "updated",
+        "enabled": false,
+        "rtsp_changed": false,
+        "slices_changed": false
+      },
+      "updated_slices": {
+        "camera_id": 1,
+        "action": "updated",
+        "enabled": true,
+        "rtsp_changed": false,
+        "slices_changed": true
+      },
+      "removed_archived": {
+        "camera_id": 1,
+        "action": "removed",
+        "archived": true
+      },
+      "removed_purged": {
+        "camera_id": 1,
+        "action": "removed",
+        "purged": true
+      },
+      "removed_child_slice": {
+        "camera_id": 2,
+        "action": "removed"
+      }
+    },
+    "ai:toggle": {
+      "rest_update": {
+        "rev": 3,
+        "camera_id": 1,
+        "parent_camera_id": null,
+        "resolved_active_ids": [
+          0,
+          2,
+          3,
+          5,
+          7,
+          15,
+          16
+        ],
+        "confidence_threshold": 0.35
+      },
+      "socket_toggle": {
+        "rev": 4,
+        "camera_id": 1,
+        "parent_camera_id": null,
+        "resolved_active_ids": [
+          0,
+          2,
+          7
+        ],
+        "confidence_threshold": 0.4
+      }
+    },
+    "system:config_changed": {
+      "partial_update": {
+        "updatedSections": [
+          "camera_streaming",
+          "ai_engine",
+          "recording",
+          "network",
+          "performance"
+        ],
+        "config": {
+          "general": {
+            "instanceName": "Quantis Forensic Node 01",
+            "location": "Main Facility - Server Rack A",
+            "timezone": "Asia/Jakarta",
+            "ntpServer": "id.pool.ntp.org",
+            "language": "id",
+            "theme": "dark"
+          },
+          "camera_streaming": {
+            "defaultTransport": "tcp",
+            "stunServer": "stun:stun.l.google.com:19302",
+            "internalRtspPort": 8554,
+            "whepPort": 8889,
+            "hlsPort": 8888
+          },
+          "ai_engine": {
+            "model": "yolov8n",
+            "engineVersion": "YOLOv8n (PyTorch FP32)",
+            "inferenceFps": 12,
+            "confidenceThreshold": 0.4,
+            "weights": {
+              "person": 4,
+              "vehicle": 2,
+              "pet": 1,
+              "other": 1
+            }
+          },
+          "recording": {
+            "segmentDurationMin": 30,
+            "durationPreset": "30",
+            "clockAligned": true,
+            "autoConsolidateHourly": true,
+            "snapshotFormat": "jpeg",
+            "snapshotQuality": 90,
+            "snapshotOverlay": true
+          },
+          "compression": {
+            "preferredEncoder": "av1_nvenc",
+            "encoderPreset": "p5",
+            "targetVmafMean": 85.0,
+            "targetVmafP25": 81.0,
+            "vmafBackend": "cuda",
+            "compressionDelayHours": 24,
+            "pixelFormat": "nv12"
+          },
+          "storage": {
+            "rawDir": "/data/raw",
+            "compressedDir": "/data/compressed",
+            "tmpDir": "/data/tmp",
+            "highWatermarkPct": 85,
+            "criticalWatermarkPct": 95,
+            "retentionGraceHours": 24
+          },
+          "network": {
+            "httpPort": 8080,
+            "apiPort": 3000,
+            "rtspPort": 8554,
+            "whepPort": 8889,
+            "hlsPort": 8888,
+            "rtspConnectTimeoutMs": 5000,
+            "rtspReadTimeoutMs": 12000,
+            "allowedCors": [
+              "http://localhost:8080",
+              "http://127.0.0.1:8080"
+            ]
+          },
+          "performance": {
+            "transcodeWorkers": 2,
+            "gpuVramCapMb": 6144,
+            "schedulerTickSec": 15
+          },
+          "security": {
+            "jwtAccessExpiryMin": 15,
+            "jwtRefreshExpiryDays": 7,
+            "encryptionAlgo": "AES-256-GCM",
+            "auditTrailEnabled": true
+          }
+        },
+        "timestamp": 1763654400000,
+        "camera_streaming": {
+          "defaultTransport": "tcp",
+          "stunServer": "stun:stun.l.google.com:19302",
+          "internalRtspPort": 8554,
+          "whepPort": 8889,
+          "hlsPort": 8888
+        },
+        "ai_engine": {
+          "model": "yolov8n",
+          "engineVersion": "YOLOv8n (PyTorch FP32)",
+          "inferenceFps": 12,
+          "confidenceThreshold": 0.4,
+          "weights": {
+            "person": 4,
+            "vehicle": 2,
+            "pet": 1,
+            "other": 1
+          }
+        },
+        "recording": {
+          "segmentDurationMin": 30,
+          "durationPreset": "30",
+          "clockAligned": true,
+          "autoConsolidateHourly": true,
+          "snapshotFormat": "jpeg",
+          "snapshotQuality": 90,
+          "snapshotOverlay": true
+        },
+        "network": {
+          "httpPort": 8080,
+          "apiPort": 3000,
+          "rtspPort": 8554,
+          "whepPort": 8889,
+          "hlsPort": 8888,
+          "rtspConnectTimeoutMs": 5000,
+          "rtspReadTimeoutMs": 12000,
+          "allowedCors": [
+            "http://localhost:8080",
+            "http://127.0.0.1:8080"
+          ]
+        },
+        "performance": {
+          "transcodeWorkers": 2,
+          "gpuVramCapMb": 6144,
+          "schedulerTickSec": 15
+        }
+      },
+      "factory_reset": {
+        "reset": true,
+        "updatedSections": [
+          "general",
+          "camera_streaming",
+          "ai_engine",
+          "recording",
+          "compression",
+          "storage",
+          "network",
+          "performance",
+          "security"
+        ],
+        "config": {
+          "general": {
+            "instanceName": "Quantis Forensic Node 01",
+            "location": "Main Facility - Server Rack A",
+            "timezone": "Asia/Jakarta",
+            "ntpServer": "id.pool.ntp.org",
+            "language": "id",
+            "theme": "dark"
+          },
+          "camera_streaming": {
+            "defaultTransport": "tcp",
+            "stunServer": "stun:stun.l.google.com:19302",
+            "internalRtspPort": 8554,
+            "whepPort": 8889,
+            "hlsPort": 8888
+          },
+          "ai_engine": {
+            "model": "yolov8n",
+            "engineVersion": "YOLOv8n (PyTorch FP32)",
+            "inferenceFps": 10,
+            "confidenceThreshold": 0.35,
+            "weights": {
+              "person": 3,
+              "vehicle": 2,
+              "pet": 1,
+              "other": 1
+            }
+          },
+          "recording": {
+            "segmentDurationMin": 60,
+            "durationPreset": "60",
+            "clockAligned": true,
+            "autoConsolidateHourly": true,
+            "snapshotFormat": "jpeg",
+            "snapshotQuality": 90,
+            "snapshotOverlay": true
+          },
+          "compression": {
+            "preferredEncoder": "av1_nvenc",
+            "encoderPreset": "p5",
+            "targetVmafMean": 85.0,
+            "targetVmafP25": 81.0,
+            "vmafBackend": "cuda",
+            "compressionDelayHours": 24,
+            "pixelFormat": "nv12"
+          },
+          "storage": {
+            "rawDir": "/data/raw",
+            "compressedDir": "/data/compressed",
+            "tmpDir": "/data/tmp",
+            "highWatermarkPct": 85,
+            "criticalWatermarkPct": 95,
+            "retentionGraceHours": 24
+          },
+          "network": {
+            "httpPort": 8080,
+            "apiPort": 3000,
+            "rtspPort": 8554,
+            "whepPort": 8889,
+            "hlsPort": 8888,
+            "rtspConnectTimeoutMs": 5000,
+            "rtspReadTimeoutMs": 10000,
+            "allowedCors": [
+              "http://localhost:8080",
+              "http://127.0.0.1:8080"
+            ]
+          },
+          "performance": {
+            "transcodeWorkers": 1,
+            "gpuVramCapMb": 6144,
+            "schedulerTickSec": 15
+          },
+          "security": {
+            "jwtAccessExpiryMin": 15,
+            "jwtRefreshExpiryDays": 7,
+            "encryptionAlgo": "AES-256-GCM",
+            "auditTrailEnabled": true
+          }
+        },
+        "timestamp": 1763654400000
+      }
+    },
+    "ai:detections": {
+      "standard": {
+        "camera_id": 1,
+        "seq": 42,
+        "frame_ts_ms": 1763654400123,
+        "boxes": [
+          {
+            "cls": 0,
+            "conf": 0.9123,
+            "x1": 0.125,
+            "y1": 0.2,
+            "x2": 0.45,
+            "y2": 0.85
+          }
+        ]
+      },
+      "split_slice": {
+        "camera_id": 2,
+        "seq": 43,
+        "frame_ts_ms": 1763654400223,
+        "boxes": [
+          {
+            "cls": 2,
+            "conf": 0.854,
+            "x1": 0.5,
+            "y1": 0.2,
+            "x2": 0.8,
+            "y2": 0.8,
+            "slice_remapped": true
+          }
+        ]
+      }
+    },
+    "recording:status": {
+      "recorder_started": {
+        "recording_id": 101,
+        "camera_id": 1,
+        "status": "RECORDING"
+      },
+      "recorder_finalized": {
+        "recording_id": 101,
+        "camera_id": 1,
+        "status": "RAW"
+      },
+      "transition_queued": {
+        "recording_id": 101,
+        "camera_id": 1,
+        "previous_status": "RAW",
+        "status": "QUEUED",
+        "timestamp": "2026-11-20T16:00:00.000Z"
+      },
+      "pipeline_encoding": {
+        "recording_id": 101,
+        "camera_id": 1,
+        "status": "ENCODING"
+      },
+      "worker_failed": {
+        "recording_id": 101,
+        "status": "FAILED"
+      }
+    },
+    "vmaf:progress": {
+      "probing_step": {
+        "recording_id": 101,
+        "camera_id": 1,
+        "chunk_id": 5,
+        "chunk_index": 0,
+        "iteration": 1,
+        "cq": 33,
+        "vmaf_mean": 86.4,
+        "vmaf_p25": 83.1,
+        "backend": "cuda",
+        "duration_ms": 1420,
+        "stage": "PROBING",
+        "phase": "PROBING",
+        "percent": 6,
+        "done": false
+      },
+      "encoding": {
+        "recording_id": 101,
+        "camera_id": 1,
+        "stage": "ENCODING",
+        "phase": "ENCODING",
+        "percent": 78,
+        "done": false,
+        "chunk_index": 0,
+        "cq": 33
+      },
+      "verifying": {
+        "recording_id": 101,
+        "camera_id": 1,
+        "stage": "VERIFYING",
+        "phase": "VERIFYING",
+        "percent": 98,
+        "done": false,
+        "chunk_index": 0,
+        "vmaf_mean": 86.1,
+        "vmaf_p25": 82.8,
+        "backend": "cuda"
+      },
+      "completed": {
+        "recording_id": 101,
+        "camera_id": 1,
+        "stage": "COMPLETED",
+        "phase": "COMPLETED",
+        "percent": 100,
+        "done": true,
+        "vmaf_mean": 86.1,
+        "vmaf_p25": 82.8,
+        "cq": 33,
+        "backend": "cuda"
+      },
+      "failed": {
+        "recording_id": 101,
+        "stage": "FAILED",
+        "phase": "FAILED",
+        "percent": 0,
+        "done": true
+      }
+    },
+    "system:alert": {
+      "disk_watermark_warning": {
+        "level": "warning",
+        "type": "disk_watermark",
+        "usage_pct": 88.5,
+        "high_watermark": 85,
+        "critical_watermark": 95,
+        "enqueued_count": 3,
+        "timestamp": "2026-11-20T16:00:00.000Z"
+      },
+      "disk_watermark_critical_worker": {
+        "level": "critical",
+        "type": "disk_watermark",
+        "recording_id": 101,
+        "usage_pct": 96.2,
+        "high_watermark": 85,
+        "critical_watermark": 95,
+        "timestamp": "2026-11-20T16:00:00.000Z"
+      },
+      "disk_usage_unavailable": {
+        "level": "critical",
+        "type": "disk_usage_unavailable",
+        "timestamp": "2026-11-20T16:00:00.000Z"
+      },
+      "quality_gate_unmet": {
+        "level": "warning",
+        "type": "quality_gate_unmet",
+        "recording_id": 101,
+        "vmaf_mean": 82.4,
+        "target_mean": 85.0,
+        "timestamp": "2026-11-20T16:00:00.000Z"
+      },
+      "camera_stream_offline": {
+        "level": "critical",
+        "type": "camera_stream_offline",
+        "camera_id": 1,
+        "consecutive_failures": 5,
+        "timestamp": "2026-11-20T16:00:00.000Z"
+      },
+      "recording_recovery_skipped": {
+        "level": "warn",
+        "type": "recording_recovery_skipped",
+        "recording_id": 101,
+        "reason": "ENOENT: no such file or directory",
+        "timestamp": "2026-11-20T16:00:00.000Z"
+      }
+    }
+  }
+}

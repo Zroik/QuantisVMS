@@ -222,36 +222,6 @@ async function setupApiMocks(page: Page, state: MockAuthState) {
     }
   });
 
-  await page.route("**/api/stats/vmaf-probes**", async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({
-        probes: [
-          {
-            id: 1,
-            recording_id: 101,
-            camera_id: 1,
-            camera_name: "Entrance CCTV",
-            iteration_num: 1,
-            tested_cq: 32,
-            sample_vmaf_mean: 87.4,
-            sample_vmaf_p25: 83.2,
-            backend: "cuda",
-            duration_ms: 1420,
-            created_at: "2026-11-18T05:00:00.000Z",
-          },
-        ],
-        curve: [
-          { cq: 26, vmaf: 92.1, vmaf_p25: 88.5, sample_count: 3, gateMet: true },
-          { cq: 32, vmaf: 87.4, vmaf_p25: 83.2, sample_count: 4, gateMet: true },
-          { cq: 38, vmaf: 79.8, vmaf_p25: 74.1, sample_count: 2, gateMet: false },
-        ],
-        queue: { queued: 2, probing: 1, encoding: 0, verifying: 0 },
-      }),
-    });
-  });
-
   await page.route("**/api/stats", async (route) => {
     await route.fulfill({
       status: 200,
@@ -465,8 +435,21 @@ async function setupApiMocks(page: Page, state: MockAuthState) {
   });
 }
 
+function buildMockWhepSdpAnswer(offerSdp: string): string {
+  return offerSdp
+    .split(/\r?\n/)
+    .map((line) => {
+      if (line.startsWith("a=setup:")) return "a=setup:passive";
+      if (line === "a=recvonly") return "a=sendonly";
+      if (line.startsWith("a=ice-ufrag:")) return "a=ice-ufrag:mockufrag";
+      if (line.startsWith("a=ice-pwd:")) return "a=ice-pwd:mockpassword12345678901234";
+      return line;
+    })
+    .join("\r\n");
+}
+
 test.describe("Quantis Frontend & Security E2E Gates (G5.3 - G5.8 & P5.1/P5.3)", () => {
-  test("G5.3 & G5.7: Stateful Login -> All 6 Views -> Sub-second YOLO Toggle -> XSS/Storage Safety -> Logout", async ({
+  test("G5.3 & G5.7: Stateful Login -> All 5 Views -> Sub-second YOLO Toggle -> XSS/Storage Safety -> Logout", async ({
     page,
   }) => {
     const authState: MockAuthState = { isLoggedIn: false, role: "admin", username: "admin" };
@@ -518,34 +501,174 @@ test.describe("Quantis Frontend & Security E2E Gates (G5.3 - G5.8 & P5.1/P5.3)",
     const t0 = Date.now();
     await personSwitch.click();
     expect(Date.now() - t0).toBeLessThan(1000);
+    await expect(page.locator('a[href="/vmaf"]')).toHaveCount(0);
 
-    // 5. Navigate to VMAF Telemetry Center (/vmaf)
-    await page.locator('a[href="/vmaf"]').click();
-    await expect(page).toHaveURL(/\/vmaf$/);
-    await expect(page.locator(".vmaf-view h1")).toBeVisible();
-    await expect(page.locator(".vmaf-svg")).toBeVisible();
-
-    // 6. Navigate to Forensic Playback (/playback) -> ticket resolves -> <video> mounts
+    // 5. Navigate to Forensic Playback (/playback) -> ticket resolves -> <video> mounts
     await page.locator('a[href="/playback"]').click();
     await expect(page).toHaveURL(/\/playback$/);
     await expect(page.locator(".timeline-view video")).toBeVisible();
 
-    // 7. Navigate to Hardware Monitor (/monitor)
+    // 6. Navigate to Hardware Monitor (/monitor)
     await page.locator('a[href="/monitor"]').click();
     await expect(page).toHaveURL(/\/monitor$/);
     await expect(page.locator(".hw-view h1")).toBeVisible();
 
-    // 8. Navigate to Modular ConfigurationShell (/configuration)
+    // 7. Navigate to Modular ConfigurationShell (/configuration)
     await page.locator('a[href="/configuration"]').first().click();
     await expect(page).toHaveURL(/\/configuration/);
     await expect(page.locator(".cfg-shell h1, .q-shell h1, h1").first()).toBeVisible();
 
-    // 9. Sign Out -> returns to /login
+    // 8. Sign Out -> returns to /login
     await page.locator("button.tb.out").click();
     await expect(page).toHaveURL(/\/login$/);
 
     expect(cspViolations).toEqual([]);
     expect(consoleErrors).toEqual([]);
+  });
+
+  test("Q-01: Cold browser reload on protected routes preserves route, restores session, and focuses main heading", async ({
+    page,
+  }) => {
+    const authState: MockAuthState = { isLoggedIn: false, role: "admin", username: "admin" };
+    await setupApiMocks(page, authState);
+
+    await page.goto("/login");
+    await expect(page.locator("#u")).toBeVisible();
+    await page.locator("#u").fill("admin");
+    await page.locator("#p").fill("AdminSecurePass!2026");
+    await page.locator("#go").click();
+    await expect(page).toHaveURL(/\/live$/);
+
+    // Navigate to /playback and cold-reload (F5)
+    await page.locator('a[href="/playback"]').click();
+    await expect(page).toHaveURL(/\/playback$/);
+    await expect(page.locator(".timeline-view h1")).toBeVisible();
+
+    await page.reload();
+    await expect(page).toHaveURL(/\/playback$/);
+    await expect(page.locator("#u")).toHaveCount(0);
+    await expect(page.locator(".timeline-view h1")).toBeVisible();
+    await expect(page.locator("main h1").first()).toBeFocused();
+
+    // Cold entry directly onto /configuration?tab=cameras preserves path and query
+    await page.goto("/configuration?tab=cameras");
+    await expect(page).toHaveURL(/\/configuration\?tab=cameras$/);
+    await expect(page.locator("#u")).toHaveCount(0);
+    await expect(page.locator("main h1").first()).toBeVisible();
+    await expect(page.locator("main h1").first()).toBeFocused();
+
+    // Retired /vmaf route redirects cleanly to /live
+    await page.goto("/vmaf");
+    await expect(page).toHaveURL(/\/live$/);
+    await expect(page.getByText("Entrance CCTV")).toBeVisible();
+  });
+
+  test("Q-03: Camera and modal mutations surface backend projection warnings without silent failure", async ({
+    page,
+  }) => {
+    const authState: MockAuthState = { isLoggedIn: true, role: "admin", username: "admin" };
+    await setupApiMocks(page, authState);
+
+    await page.route("**/api/cameras/1", async (route) => {
+      if (route.request().method() === "PATCH") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            id: 1,
+            name: "Entrance CCTV",
+            enabled: false,
+            projection_synced: false,
+            warning: "MediaMTX relay offline; projection queued for reconciliation.",
+          }),
+        });
+        return;
+      }
+      await route.fallback();
+    });
+
+    await page.goto("/configuration?tab=cameras");
+    const rowSwitch = page.locator("table.q-table tbody tr").first().locator('button[role="switch"]');
+    await expect(rowSwitch).toBeVisible();
+    await rowSwitch.click();
+
+    await expect(page.locator(".cfg-sec .q-warn")).toContainText(
+      "MediaMTX relay offline; projection queued for reconciliation."
+    );
+
+    // Also verify CameraFormModal shows warning and prevents duplicate submit
+    await page.route("**/api/cameras", async (route) => {
+      if (route.request().method() === "POST") {
+        await route.fulfill({
+          status: 201,
+          contentType: "application/json",
+          body: JSON.stringify({
+            id: 99,
+            name: "Dock Cam",
+            projection_synced: false,
+            warning: "Redis sync deferred; projection queued.",
+          }),
+        });
+        return;
+      }
+      await route.fallback();
+    });
+
+    await page.locator(".cfg-sec .q-head-btns button.btn.p").click();
+    await page.locator("#cam-name").fill("Dock Cam");
+    await page.locator("#cam-rtsp").fill("rtsp://user:pass@192.168.1.99:554/stream1");
+    await page.locator('form.q-modal-panel button[type="submit"]').click();
+
+    await expect(page.locator("form.q-modal-panel .q-warn")).toContainText(
+      "Redis sync deferred; projection queued."
+    );
+    await expect(page.locator('form.q-modal-panel button[type="submit"]')).toHaveCount(0);
+    await page.locator("form.q-modal-panel .q-modal-actions button").click();
+    await expect(page.locator("form.q-modal-panel")).toBeHidden();
+
+    // Verify OnvifDiscoveryModal surfaces /api/onvif/add-bulk projection warnings
+    await page.route("**/api/onvif/discover", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          devices: [
+            {
+              ip: "192.168.1.201",
+              xaddr: "http://192.168.1.201:80/onvif/device_service",
+              name: "Gate Cam",
+              isAlreadyAdded: false,
+              existingCameraName: null,
+            },
+          ],
+        }),
+      });
+    });
+    await page.route("**/api/onvif/add-bulk", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          success: true,
+          count: 1,
+          addedIds: [101],
+          errors: [],
+          projection_synced: false,
+          warning: "ONVIF camera saved, projection pending reconciliation.",
+        }),
+      });
+    });
+
+    await page.locator(".cfg-sec .q-head-btns button.btn.o").click();
+    const onvifPanel = page.locator('[aria-labelledby="onvif-disc-title"] .q-modal-panel');
+    await expect(onvifPanel.locator(".q-dev-row")).toHaveCount(1);
+    await onvifPanel.locator(".q-modal-actions button.btn.p").click();
+    await expect(onvifPanel.locator(".q-warn")).toContainText(
+      "ONVIF camera saved, projection pending reconciliation."
+    );
+    await expect(onvifPanel.locator(".q-modal-actions button")).toHaveCount(1);
+    await onvifPanel.locator(".q-modal-actions button").click();
+    await expect(onvifPanel).toBeHidden();
   });
 
   test("G5.4 & Viewer RBAC: HLS fallback badge appears and viewer role is blocked from /configuration & admin switches", async ({
@@ -596,7 +719,7 @@ test.describe("Quantis Frontend & Security E2E Gates (G5.3 - G5.8 & P5.1/P5.3)",
 
     // Authenticate and audit every authenticated view in BOTH light and dark themes
     authState.isLoggedIn = true;
-    const routesToAudit = ["/live", "/vmaf", "/playback", "/monitor", "/configuration"];
+    const routesToAudit = ["/live", "/playback", "/monitor", "/configuration"];
     for (const routePath of routesToAudit) {
       await page.goto(routePath);
       await expect(page.locator("h1").first()).toBeVisible();
@@ -621,7 +744,7 @@ test.describe("Quantis Frontend & Security E2E Gates (G5.3 - G5.8 & P5.1/P5.3)",
     }
   });
 
-  test("G5.6: Capture Light & Dark Screenshots for all 6 views in docs/screenshots/", async ({
+  test("G5.6: Capture Light & Dark Screenshots for all 5 views in docs/screenshots/", async ({
     page,
   }, testInfo) => {
     test.skip(testInfo.project.name !== "chromium", "Screenshots captured once on desktop viewport");
@@ -646,7 +769,6 @@ test.describe("Quantis Frontend & Security E2E Gates (G5.3 - G5.8 & P5.1/P5.3)",
     authState.isLoggedIn = true;
     const pages = [
       { url: "/live", name: "live" },
-      { url: "/vmaf", name: "vmaf" },
       { url: "/playback", name: "playback" },
       { url: "/monitor", name: "monitor" },
       { url: "/configuration", name: "configuration" },
@@ -667,5 +789,134 @@ test.describe("Quantis Frontend & Security E2E Gates (G5.3 - G5.8 & P5.1/P5.3)",
       });
       await page.screenshot({ path: path.join(screenshotsDir, `${p.name}-dark.png`) });
     }
+  });
+
+  test("FRONTEND-001: Dual-sensor split shares single POST /whep and logout triggers immediate DELETE", async ({
+    page,
+  }) => {
+    const authState: MockAuthState = { isLoggedIn: true, role: "admin", username: "admin" };
+    await setupApiMocks(page, authState);
+
+    await page.route("**/api/cameras**", async (route) => {
+      const url = route.request().url();
+      if (url.includes("/classes") || url.includes("/stream-ticket")) {
+        await route.fallback();
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify([
+          {
+            id: 10,
+            name: "Dual Corridor Top",
+            rtsp_host: "192.168.1.110:554",
+            enabled: true,
+            stream_path: "cam10",
+            parent_camera_id: null,
+            split_count: 2,
+            slice_index: 0,
+            active_yolo_classes: [0],
+            confidence_threshold: 0.35,
+          },
+          {
+            id: 11,
+            name: "Dual Corridor Bottom",
+            rtsp_host: "192.168.1.110:554",
+            enabled: true,
+            stream_path: "cam10",
+            parent_camera_id: 10,
+            split_count: 2,
+            slice_index: 1,
+            active_yolo_classes: [0],
+            confidence_threshold: 0.35,
+          },
+        ]),
+      });
+    });
+
+    await page.route("**/api/cameras/*/stream-ticket", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ ticket: "mock-whep-ticket", streamPath: "cam10", expiresInSec: 120 }),
+      });
+    });
+
+    const whepPostUrls: string[] = [];
+    const whepDeleteUrls: string[] = [];
+    await page.route("**/stream/webrtc/**/whep**", async (route) => {
+      const method = route.request().method();
+      const url = route.request().url();
+      if (method === "POST") {
+        whepPostUrls.push(url);
+        const answerSdp = buildMockWhepSdpAnswer(route.request().postData() || "");
+        await route.fulfill({
+          status: 201,
+          contentType: "application/sdp",
+          headers: { Location: "/cam10/whep/e2e-shared-sess" },
+          body: answerSdp,
+        });
+        return;
+      }
+      if (method === "DELETE") {
+        whepDeleteUrls.push(url);
+        await route.fulfill({ status: 204, body: "" });
+        return;
+      }
+      await route.fulfill({ status: 405, body: "" });
+    });
+
+    await page.goto("/live");
+    await expect(page.getByText("Dual Corridor Top")).toBeVisible();
+    await expect(page.getByText("Dual Corridor Bottom")).toBeVisible();
+    await expect(page.locator(".cam-tile video")).toHaveCount(2);
+
+    await expect.poll(() => whepPostUrls.length).toBe(1);
+    await page.waitForTimeout(300);
+    expect(whepPostUrls).toHaveLength(1);
+    expect(whepDeleteUrls).toHaveLength(0);
+
+    await page.locator("button.tb.out").click();
+    await expect(page).toHaveURL(/\/login$/);
+    await expect.poll(() => whepDeleteUrls.length).toBe(1);
+    expect(whepDeleteUrls[0]).toContain("/stream/webrtc/cam10/whep/e2e-shared-sess");
+    expect(whepDeleteUrls[0]).toContain("ticket=mock-whep-ticket");
+  });
+
+  test("FRONTEND-001: WHEP 502 falls back cleanly to HLS without immediate retry bursts", async ({
+    page,
+  }) => {
+    const authState: MockAuthState = { isLoggedIn: true, role: "admin", username: "admin" };
+    await setupApiMocks(page, authState);
+
+    const whepPostTimes: number[] = [];
+    const m3u8GetTimes: number[] = [];
+
+    await page.route("**/stream/webrtc/**/whep**", async (route) => {
+      if (route.request().method() === "POST") {
+        whepPostTimes.push(Date.now());
+      }
+      await route.fulfill({ status: 502, contentType: "text/plain", body: "WHEP unavailable in E2E" });
+    });
+
+    await page.route("**/stream/hls/**/*.m3u8**", async (route) => {
+      m3u8GetTimes.push(Date.now());
+      await route.fulfill({
+        status: 200,
+        contentType: "application/vnd.apple.mpegurl",
+        body: "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:3\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:3.0,\nseg0.ts\n",
+      });
+    });
+
+    await page.goto("/live");
+    await expect(page.getByText("Entrance CCTV")).toBeVisible();
+    await expect.poll(() => whepPostTimes.length).toBeGreaterThanOrEqual(1);
+    await expect.poll(() => m3u8GetTimes.length).toBeGreaterThanOrEqual(1);
+    await expect(page.locator("span", { hasText: /HLS/i }).first()).toBeVisible({ timeout: 10000 });
+
+    await page.waitForTimeout(800);
+    expect(whepPostTimes).toHaveLength(1);
+    expect(m3u8GetTimes.length).toBeLessThanOrEqual(2);
   });
 });

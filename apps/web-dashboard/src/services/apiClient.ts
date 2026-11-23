@@ -2,14 +2,56 @@ import { useAuthStore } from "../stores/auth.js";
 
 export type HttpTransportPort = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
+export type ApiErrorCategory =
+  | "unauthorized"
+  | "forbidden"
+  | "not_found"
+  | "network"
+  | "aborted"
+  | "server"
+  | "client";
+
+function categorizeStatus(status: number): ApiErrorCategory {
+  if (status === 401) return "unauthorized";
+  if (status === 403) return "forbidden";
+  if (status === 404) return "not_found";
+  if (status >= 500) return "server";
+  if (status >= 400) return "client";
+  return "network";
+}
+
 export class ApiError extends Error {
+  public readonly category: ApiErrorCategory;
+
   constructor(
     message: string,
     public readonly status: number,
-    public readonly details?: unknown
+    public readonly details?: unknown,
+    category?: ApiErrorCategory
   ) {
     super(message);
-    this.name = "ApiError";
+    this.category = category || categorizeStatus(status);
+    this.name = this.category === "aborted" ? "AbortError" : "ApiError";
+  }
+
+  get isAuth(): boolean {
+    return this.category === "unauthorized";
+  }
+
+  get isForbidden(): boolean {
+    return this.category === "forbidden";
+  }
+
+  get isNetwork(): boolean {
+    return this.category === "network";
+  }
+
+  get isAborted(): boolean {
+    return this.category === "aborted";
+  }
+
+  get isNotFound(): boolean {
+    return this.category === "not_found";
   }
 }
 
@@ -39,6 +81,10 @@ export class ApiClient {
     const authStore = useAuthStore();
     const headers = new Headers(init?.headers || {});
 
+    if (init?.signal?.aborted) {
+      throw new ApiError("The operation was aborted", 0, undefined, "aborted");
+    }
+
     if (!headers.has("X-Requested-With")) {
       headers.set("X-Requested-With", "XMLHttpRequest");
     }
@@ -46,21 +92,46 @@ export class ApiClient {
       headers.set("Authorization", `Bearer ${authStore.token}`);
     }
 
-    let res = await this.transport(input, {
-      ...init,
-      headers,
-      credentials: init?.credentials ?? "include",
-    });
+    let res: Response;
+    try {
+      res = await this.transport(input, {
+        ...init,
+        headers,
+        credentials: init?.credentials ?? "include",
+      });
+    } catch (err: any) {
+      if (err?.name === "AbortError" || init?.signal?.aborted) {
+        throw new ApiError("The operation was aborted", 0, undefined, "aborted");
+      }
+      if (err instanceof ApiError) throw err;
+      throw new ApiError(err?.message || "Network request failed", 0, undefined, "network");
+    }
 
     if (res.status === 401 && authStore.token) {
+      if (init?.signal?.aborted) {
+        throw new ApiError("The operation was aborted", 0, undefined, "aborted");
+      }
+
       const refreshed = await authStore.refreshAccessToken(this.transport);
+      if (init?.signal?.aborted) {
+        throw new ApiError("The operation was aborted", 0, undefined, "aborted");
+      }
+
       if (refreshed && authStore.token) {
         headers.set("Authorization", `Bearer ${authStore.token}`);
-        res = await this.transport(input, {
-          ...init,
-          headers,
-          credentials: init?.credentials ?? "include",
-        });
+        try {
+          res = await this.transport(input, {
+            ...init,
+            headers,
+            credentials: init?.credentials ?? "include",
+          });
+        } catch (err: any) {
+          if (err?.name === "AbortError" || init?.signal?.aborted) {
+            throw new ApiError("The operation was aborted", 0, undefined, "aborted");
+          }
+          if (err instanceof ApiError) throw err;
+          throw new ApiError(err?.message || "Network request failed", 0, undefined, "network");
+        }
       } else {
         authStore.clearAuth();
         if (this.onSessionExpiredHook) {

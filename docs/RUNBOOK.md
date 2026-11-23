@@ -18,7 +18,7 @@ node scripts/fetch-yolo-model.mjs
 pnpm install --frozen-lockfile
 pnpm build
 
-# 4. Launch production stack (only Nginx :8080 and MediaMTX WHEP/HLS ports published)
+# 4. Launch production stack (Nginx :8080 and WebRTC ICE :8189 published; MediaMTX HLS :8888 / WHEP :8889 bound to 127.0.0.1)
 docker compose up -d
 ```
 
@@ -80,15 +80,15 @@ docker compose start api-server recorder transcode-worker ai-vision-worker
 
 ## 4. NVIDIA GPU, NVENC & `libvmaf_cuda` Maintenance
 
-### Building the Local CUDA FFmpeg Image (Spec §2 E19)
+### Building the Local CUDA FFmpeg Image (Spec Â§2 E19)
 ```bash
-docker build -f services/media-engine/Dockerfile.ffmpeg -t vms-ffmpeg-cuda:8.1 .
-docker run --rm --gpus all --entrypoint /usr/local/bin/check-ffmpeg.sh vms-ffmpeg-cuda:8.1
+docker build -f apps/api-server/Dockerfile.worker --target ffmpeg-cli -t vms-ffmpeg-cuda:9.1 .
+docker run --rm --gpus all --entrypoint /usr/local/bin/check-ffmpeg.sh vms-ffmpeg-cuda:9.1
 ```
 *(Reminder: `--enable-nonfree` binaries link NVIDIA headers + `libvmaf_cuda` and must never be pushed to public registries.)*
 
 ### Diagnosing GPU / NVENC Fallbacks
-- **Symptom**: `/vmaf` Telemetry Center badge shows `CPU Reference` instead of `CUDA Accelerated`.
+- **Symptom**: Transcode jobs report CPU `libvmaf` scoring instead of `libvmaf_cuda`.
   - Run `docker exec vms-transcode-worker nvidia-smi` to verify NVIDIA Container Toolkit passthrough.
   - Check `docker compose logs transcode-worker` for `[VMAF CUDA Warning]` timeouts; the worker automatically falls back to CPU `libvmaf` for that segment without failing the job.
 - **Symptom**: TensorRT engine rebuilds on `ai-vision-worker` startup.
@@ -98,8 +98,73 @@ docker run --rm --gpus all --entrypoint /usr/local/bin/check-ffmpeg.sh vms-ffmpe
 
 ## 5. Storage Watermarks & Forensic Data Safety
 
-- **High Watermark (`highWatermarkPct`, default `80–85%`)**:
+- **High Watermark (`highWatermarkPct`, default `80â€“85%`)**:
   - `watermark.ts` enqueues eligible `RAW` recordings oldest-first immediately, bypassing `compressionDelayHours` to reclaim space safely through verified compression.
-- **Critical Watermark (`criticalWatermarkPct`, default `90–95%`)**:
+- **Critical Watermark (`criticalWatermarkPct`, default `90â€“95%`)**:
   - Emits a `critical` `system:alert` banner to connected operators and pauses new transcode scratch writes so `/data/tmp` cannot exhaust the volume.
   - **Hard Guardrail**: Unverified `RAW` recordings (`verified_at IS NULL`) are **never** deleted automatically, even at critical disk usage. Operators should expand `/data` storage, archive verified segments, or explicitly purge decommissioned test cameras (`DELETE /api/cameras/:id?purgeMedia=true`).
+
+---
+
+## 6. Production TLS Termination & Port Isolation
+
+`web-dashboard` (Nginx) listens on plain HTTP `:8080` inside the Compose network. In production, terminate TLS on an upstream reverse proxy (Caddy, Nginx, or Traefik) on the host or ingress edge and keep internal media signaling ports isolated:
+
+1. **Loopback-bind the dashboard gateway in `.env`**:
+   - Set `WEB_PORT=127.0.0.1:8080` so `docker-compose.yml` publishes `127.0.0.1:8080:8080` instead of `0.0.0.0:8080`.
+   - `mediamtx` HLS (`8888`) and WHEP (`8889`) HTTP endpoints are already bound strictly to `127.0.0.1` in `docker-compose.yml`; browser playback routes exclusively through the single-origin Nginx gateway (`/stream/hls/` and `/stream/webrtc/`). Only `8189/udp` and `8189/tcp` remain published for WebRTC ICE media transport.
+2. **Enable `COOKIE_SECURE=true` and `HTTPS` origin in `.env`**:
+   - Set `WEB_ORIGIN=https://<your-domain>` and `COOKIE_SECURE=true` before running `docker compose up -d`.
+   - When `NODE_ENV=production` (set in `docker-compose.yml`) and `COOKIE_SECURE=true`, `api-server` issues `__Secure-refreshToken` with `HttpOnly; Secure; SameSite=Strict; Path=/api/auth`.
+   - Leave `COOKIE_SECURE=false` only when serving plain HTTP on `localhost` / trusted LAN development, because browsers reject `Secure` cookies over non-HTTPS connections (except `localhost` in some engines).
+3. **Upstream reverse proxy headers & ticket log redaction**:
+   - Configure the TLS terminator to forward `Host`, `X-Real-IP`, `X-Forwarded-For`, `X-Forwarded-Proto` (`https`), and WebSocket `Upgrade` / `Connection` headers to `127.0.0.1:8080`.
+   - Quantis Nginx forwards `X-Forwarded-Proto` to `api-server` and `mediamtx`, emits `Strict-Transport-Security` only when `X-Forwarded-Proto` is `https`, and redacts `?ticket=...` query parameters (`ticket=[REDACTED]`) in `quantis_redacted` access logs. Ensure any upstream TLS proxy access log also omits or redacts query strings on `/stream/` and `/api/recordings/`.
+
+   Example Caddy snippet:
+   ```caddyfile
+   vms.example.com {
+       reverse_proxy 127.0.0.1:8080
+   }
+   ```
+
+   Example host Nginx snippet:
+   ```nginx
+   server {
+       listen 443 ssl http2;
+       server_name vms.example.com;
+
+       location / {
+           proxy_pass http://127.0.0.1:8080;
+           proxy_http_version 1.1;
+           proxy_set_header Upgrade $http_upgrade;
+           proxy_set_header Connection "upgrade";
+           proxy_set_header Host $host;
+           proxy_set_header X-Real-IP $remote_addr;
+           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+           proxy_set_header X-Forwarded-Proto $scheme;
+       }
+   }
+   ```
+
+---
+
+## 7. Image Rebuilds, Buildx & Storage Safety
+
+### Rebuilding Images
+- Default start (`start-vms.bat`) runs `docker compose up -d` and reuses existing images.
+- After code or dependency changes run `start-vms.bat --build` (equivalent to `docker compose up -d --build`). The `transcode-worker` image is built from `apps/api-server/Dockerfile.worker`; Compose names it automatically, so no pinned `image:` tag overrides a rebuild.
+- Dockerfiles use `pnpm install --frozen-lockfile`; update `pnpm-lock.yaml` together with any `package.json` change or the build fails.
+- Validate Compose syntax without touching containers: `docker compose config --quiet`.
+- Docker Buildx: if the build cache grows large, `docker buildx du` shows usage. Prune only build cache (`docker buildx prune`), never volumes.
+
+### Transcode Tuning
+- `MAX_CHUNKS_PER_RECORDING` (default 12) caps chunk splitting per recording; `TRANSCODE_SCRATCH_DIR` optionally moves scratch files.
+
+### Storage Safety
+- Never delete anything under `./data` by hand and never run `docker volume prune`, `docker rm -v`, or `docker compose down -v`; they destroy recordings and MySQL data.
+
+### WSL2 Offline Maintenance
+1. Stop the stack cleanly (`docker compose stop`) during a maintenance window.
+2. Run `wsl --shutdown` and compact the VHDX only while Docker is stopped.
+3. Restart with `start-vms.bat` and confirm health via `/readyz` on `:8080`.

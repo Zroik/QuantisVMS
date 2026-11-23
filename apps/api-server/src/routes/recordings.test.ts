@@ -1,9 +1,11 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
 import request from "supertest";
 import path from "node:path";
 import fsp from "node:fs/promises";
 import { createApp } from "../app.js";
 import { getDbPool, closeDbPool } from "../db/connection.js";
+import { closeRedisClients } from "../redis/client.js";
+import { closeTranscodeQueue } from "../transcode/queue-singleton.js";
 import { hashPassword, generateTokens } from "../auth/service.js";
 
 describe("Gate G3.8: Recordings Stream Endpoint (Range 206, 401 Unauth, Traversal Rejected)", () => {
@@ -100,7 +102,6 @@ describe("Gate G3.8: Recordings Stream Endpoint (Range 206, 401 Unauth, Traversa
     await pool.query("DELETE FROM recordings WHERE camera_id = ?", [testCamId]);
     await pool.query("DELETE FROM cameras WHERE id = ?", [testCamId]);
     await pool.query("DELETE FROM users WHERE username = 'rec_test_admin'");
-    await closeDbPool();
   });
 
   it("item 1: unauthenticated request to stream endpoint is rejected with 401 Unauthorized", async () => {
@@ -173,5 +174,228 @@ describe("Gate G3.8: Recordings Stream Endpoint (Range 206, 401 Unauth, Traversa
       expect(rec).not.toHaveProperty("raw_path");
       expect(rec).not.toHaveProperty("compressed_path");
     }
+  });
+
+  it("item 7: admin can toggle and read the global recording state", async () => {
+    try {
+      const off = await request(app)
+        .put("/api/recordings/recording-state")
+        .set("Authorization", `Bearer ${adminToken}`)
+        .send({ enabled: false });
+      expect(off.status).toBe(200);
+      expect(off.body.enabled).toBe(false);
+      expect(typeof off.body.recorder_acknowledged).toBe("boolean");
+
+      const read = await request(app)
+        .get("/api/recordings/recording-state")
+        .set("Authorization", `Bearer ${adminToken}`);
+      expect(read.status).toBe(200);
+      expect(read.body.enabled).toBe(false);
+    } finally {
+      const on = await request(app)
+        .put("/api/recordings/recording-state")
+        .set("Authorization", `Bearer ${adminToken}`)
+        .send({ enabled: true });
+      expect(on.status).toBe(200);
+      expect(typeof on.body.recorder_acknowledged).toBe("boolean");
+    }
+  });
+});
+
+describe("Task 1.2 (Q-02): Critical disk admission on requeue route & removed trigger-probe 404", () => {
+  const app = createApp();
+  const pool = getDbPool();
+
+  let adminToken: string;
+  let testCamId: number;
+  let rawRecId: number;
+  const rawBaseDir = path.resolve(process.env.RAW_DIR || "data/raw");
+  const dummyFilePath = path.join(rawBaseDir, "q02_route_test_raw.mp4");
+
+  beforeAll(async () => {
+    await fsp.mkdir(rawBaseDir, { recursive: true });
+    await fsp.writeFile(dummyFilePath, Buffer.alloc(2048, "B"));
+
+    await pool.query("DELETE FROM users WHERE username = 'q02_route_admin'");
+    const hashed = await hashPassword("AdminPass123!");
+    const [userRes] = await pool.query<any>(
+      "INSERT INTO users (username, password_hash, role) VALUES ('q02_route_admin', ?, 'admin')",
+      [hashed]
+    );
+    const tokens = await generateTokens({
+      userId: userRes.insertId,
+      username: "q02_route_admin",
+      role: "admin",
+    });
+    adminToken = tokens.accessToken;
+
+    const [camRes] = await pool.query<any>(
+      `INSERT INTO cameras (name, rtsp_url_enc, rtsp_host, enabled, active_yolo_classes)
+       VALUES ('Q02 Route Cam', 0x1234, '127.0.0.1:554', 1, '[]')`
+    );
+    testCamId = camRes.insertId;
+
+    const [recRes] = await pool.query<any>(
+      `INSERT INTO recordings (camera_id, started_at, ended_at, raw_path, status, attempts)
+       VALUES (?, DATE_SUB(UTC_TIMESTAMP(3), INTERVAL 2 HOUR), DATE_SUB(UTC_TIMESTAMP(3), INTERVAL 1 HOUR), ?, 'RAW', 0)`,
+      [testCamId, dummyFilePath]
+    );
+    rawRecId = recRes.insertId;
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    const q = await import("../transcode/queue-singleton.js").then((m) => m.getTranscodeQueue());
+    const job = await q.getJob(`rec-${rawRecId}`).catch(() => null);
+    if (job) await job.remove().catch(() => {});
+    await pool.query("UPDATE recordings SET status = 'RAW', attempts = 0 WHERE id = ?", [rawRecId]);
+  });
+
+  afterAll(async () => {
+    await fsp.unlink(dummyFilePath).catch(() => {});
+    await pool.query("DELETE FROM recordings WHERE camera_id = ?", [testCamId]);
+    await pool.query("DELETE FROM cameras WHERE id = ?", [testCamId]);
+    await pool.query("DELETE FROM users WHERE username = 'q02_route_admin'");
+  });
+
+  function mockCriticalDisk(usedPct = 96.2) {
+    const bsize = 4096;
+    const blocks = 1_000_000;
+    const bavail = Math.floor(blocks * ((100 - usedPct) / 100));
+    return vi.spyOn(fsp, "statfs").mockResolvedValue({
+      type: 0,
+      bsize,
+      blocks,
+      bfree: bavail,
+      bavail,
+      files: 1000,
+      ffree: 500,
+    } as any);
+  }
+
+  it("POST /api/recordings/:id/requeue returns 409 DISK_CRITICAL_WATERMARK and leaves recording RAW", async () => {
+    mockCriticalDisk(96.2);
+
+    const res = await request(app)
+      .post(`/api/recordings/${rawRecId}/requeue`)
+      .set("Authorization", `Bearer ${adminToken}`);
+
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe("DISK_CRITICAL_WATERMARK");
+    expect(res.body.criticalWatermarkPct).toBeTypeOf("number");
+    expect(res.body.usagePct).toBeGreaterThanOrEqual(res.body.criticalWatermarkPct);
+
+    const [rows] = await pool.query<any[]>("SELECT status FROM recordings WHERE id = ?", [rawRecId]);
+    expect(rows[0].status).toBe("RAW");
+  });
+
+  it("POST /api/stats/trigger-probe returns 404 after VMAF telemetry route removal", async () => {
+    const res = await request(app)
+      .post("/api/stats/trigger-probe")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ cameraId: testCamId });
+
+    expect(res.status).toBe(404);
+  });
+
+  it("POST /api/recordings/:id/requeue succeeds when disk usage is below critical watermark", async () => {
+    mockCriticalDisk(50.0);
+
+    const res = await request(app)
+      .post(`/api/recordings/${rawRecId}/requeue`)
+      .set("Authorization", `Bearer ${adminToken}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ ok: true, status: "QUEUED" });
+
+    const [rows] = await pool.query<any[]>("SELECT status FROM recordings WHERE id = ?", [rawRecId]);
+    expect(rows[0].status).toBe("QUEUED");
+  });
+});
+
+describe("Task 3.2 (Q-08): GET /api/recordings deterministic pagination tie-breaking", () => {
+  const app = createApp();
+  const pool = getDbPool();
+
+  let viewerToken: string;
+  let testCamId: number;
+  let recordingIds: number[] = [];
+
+  beforeAll(async () => {
+    await pool.query(
+      "DELETE r FROM recordings r JOIN cameras c ON c.id = r.camera_id WHERE c.name = 'Recordings Q08 Test Cam'"
+    );
+    await pool.query("DELETE FROM cameras WHERE name = 'Recordings Q08 Test Cam'");
+    await pool.query("DELETE FROM users WHERE username = 'rec_q08_viewer'");
+
+    const hashed = await hashPassword("ViewerPass123!");
+    const [userRes] = await pool.query<any>(
+      "INSERT INTO users (username, password_hash, role) VALUES ('rec_q08_viewer', ?, 'viewer')",
+      [hashed]
+    );
+    viewerToken = (
+      await generateTokens({
+        userId: userRes.insertId,
+        username: "rec_q08_viewer",
+        role: "viewer",
+      })
+    ).accessToken;
+
+    const [camRes] = await pool.query<any>(
+      `INSERT INTO cameras (name, rtsp_url_enc, rtsp_host, enabled, active_yolo_classes)
+       VALUES ('Recordings Q08 Test Cam', 0x1234, '127.0.0.1:554', 1, '[]')`
+    );
+    testCamId = camRes.insertId;
+
+    const identicalStartedAt = "2026-11-20 12:00:00.000";
+    const inserted: number[] = [];
+    for (let i = 0; i < 3; i++) {
+      const rawPath = path.resolve(process.env.RAW_DIR || "data/raw", `q08_tie_${testCamId}_${i}.mp4`);
+      const [recRes] = await pool.query<any>(
+        `INSERT INTO recordings (camera_id, started_at, raw_path, status)
+         VALUES (?, ?, ?, 'RAW')`,
+        [testCamId, identicalStartedAt, rawPath]
+      );
+      inserted.push(Number(recRes.insertId));
+    }
+    recordingIds = inserted;
+  });
+
+  afterAll(async () => {
+    await pool.query("DELETE FROM recordings WHERE camera_id = ?", [testCamId]);
+    await pool.query("DELETE FROM cameras WHERE id = ?", [testCamId]);
+    await pool.query("DELETE FROM users WHERE username = 'rec_q08_viewer'");
+    await closeTranscodeQueue();
+    await closeRedisClients();
+    await closeDbPool();
+  });
+
+  it("paginates recordings with identical started_at deterministically using id DESC tie-breaker", async () => {
+    const p1 = await request(app)
+      .get(`/api/recordings?camera_id=${testCamId}&limit=1&page=1`)
+      .set("Authorization", `Bearer ${viewerToken}`);
+    const p2 = await request(app)
+      .get(`/api/recordings?camera_id=${testCamId}&limit=1&page=2`)
+      .set("Authorization", `Bearer ${viewerToken}`);
+    const p3 = await request(app)
+      .get(`/api/recordings?camera_id=${testCamId}&limit=1&page=3`)
+      .set("Authorization", `Bearer ${viewerToken}`);
+
+    expect(p1.status).toBe(200);
+    expect(p2.status).toBe(200);
+    expect(p3.status).toBe(200);
+
+    expect(p1.body.total).toBe(3);
+    expect(p1.body.recordings).toHaveLength(1);
+    expect(p2.body.recordings).toHaveLength(1);
+    expect(p3.body.recordings).toHaveLength(1);
+
+    const pageIds = [
+      p1.body.recordings[0].id,
+      p2.body.recordings[0].id,
+      p3.body.recordings[0].id,
+    ];
+    expect(new Set(pageIds).size).toBe(3);
+    expect(pageIds).toEqual([...recordingIds].sort((a, b) => b - a));
   });
 });

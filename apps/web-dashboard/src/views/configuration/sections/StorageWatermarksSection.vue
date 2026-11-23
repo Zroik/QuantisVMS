@@ -9,13 +9,19 @@
           <h2>{{ i18n.t("cfg.storage.cardTitle") }}</h2>
           <p>{{ i18n.t("cfg.storage.cardDesc") }}</p>
         </div>
-        <span v-if="breakdown" class="pill iris mono">
-          {{ breakdown.usedPct }}% {{ i18n.t("cfg.storage.volumeUsed") }}
-        </span>
+        <div class="q-own-group">
+          <Badge variant="default">{{ i18n.t("cfg.ownership.nextJob") }}</Badge>
+          <span v-if="breakdown" class="pill iris mono">
+            {{ breakdown.usedPct }}% {{ i18n.t("cfg.storage.volumeUsed") }}
+          </span>
+        </div>
       </div>
 
       <div class="q-mount-notice">
-        <b>{{ i18n.t("cfg.storage.sandboxNoticeTitle") }}</b>
+        <div class="q-mount-head">
+          <b>{{ i18n.t("cfg.storage.sandboxNoticeTitle") }}</b>
+          <Badge variant="secondary">{{ i18n.t("cfg.ownership.deploymentManaged") }}</Badge>
+        </div>
         <span>{{ i18n.t("cfg.storage.sandboxNoticeDesc", { mount: hostMountHint }) }}</span>
       </div>
 
@@ -48,6 +54,7 @@
           <h2>{{ i18n.t("cfg.storage.watermarksTitle") }}</h2>
           <p>{{ i18n.t("cfg.storage.watermarksDesc") }}</p>
         </div>
+        <Badge variant="success">{{ i18n.t("cfg.ownership.liveRuntime") }}</Badge>
       </div>
 
       <div class="q-two-col">
@@ -61,6 +68,8 @@
               min="50"
               max="94"
               class="q-num-box mono"
+              :aria-invalid="Boolean(validationErrors['storage.highWatermarkPct'])"
+              :aria-describedby="validationErrors['storage.highWatermarkPct'] ? 'wm-order-err' : undefined"
             />
           </div>
           <Slider
@@ -83,6 +92,8 @@
               min="60"
               max="99"
               class="q-num-box mono"
+              :aria-invalid="Boolean(validationErrors['storage.highWatermarkPct'])"
+              :aria-describedby="validationErrors['storage.highWatermarkPct'] ? 'wm-order-err' : undefined"
             />
           </div>
           <Slider
@@ -94,6 +105,11 @@
           />
           <small class="q-hint">{{ i18n.t("cfg.storage.criticalWatermarkHint") }}</small>
         </div>
+      </div>
+
+      <p v-if="validationErrors['storage.highWatermarkPct']" id="wm-order-err" class="q-err" role="alert">
+        {{ i18n.t(validationErrors["storage.highWatermarkPct"]) }}
+      </p>
 
         <div class="q-field">
           <label for="wm-grace">{{ i18n.t("cfg.storage.retentionGraceHours") }}</label>
@@ -108,11 +124,6 @@
           />
           <small class="q-hint">{{ i18n.t("cfg.storage.retentionGraceHint") }}</small>
         </div>
-      </div>
-
-      <p v-if="validationErrors['storage.highWatermarkPct']" class="q-err" role="alert">
-        {{ i18n.t(validationErrors["storage.highWatermarkPct"]) }}
-      </p>
     </article>
 
     <StorageFolderPickerModal
@@ -130,6 +141,7 @@
 
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
+import Badge from "../../../components/ui/Badge.vue";
 import Slider from "../../../components/ui/Slider.vue";
 import { useI18n } from "../../../i18n/index.js";
 import { useSystemConfig } from "../../../modules/config/useSystemConfig.js";
@@ -202,7 +214,9 @@ onMounted(() => void loadStorageBrowse());
 
 <style scoped>
 .cfg-sec { display: grid; gap: 16px; }
-.q-mount-notice { padding: 12px 14px; border-radius: 14px; border: 1px solid var(--line); background: var(--raised); display: grid; gap: 3px; font-size: var(--fs-sm); margin-bottom: 14px; }
+.q-mount-notice { padding: 12px 14px; border-radius: 14px; border: 1px solid var(--line); background: var(--raised); display: grid; gap: 4px; font-size: var(--fs-sm); margin-bottom: 14px; }
+.q-mount-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.q-own-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .q-mount-notice span { color: var(--mu); }
 .q-role-list { display: grid; gap: 10px; }
 .q-role-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border-radius: 14px; border: 1px solid var(--line); background: var(--raised); }

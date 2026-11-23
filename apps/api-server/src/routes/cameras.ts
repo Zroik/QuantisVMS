@@ -2,7 +2,6 @@ import { Router, type Request, type Response } from "express";
 import { z } from "zod";
 import { getDbPool } from "../db/connection.js";
 import { getRedisClient } from "../redis/client.js";
-import { resolveActiveClassIds } from "../yolo/classes.js";
 import { authenticateToken, requireRole } from "../auth/middleware.js";
 import { issueLiveStreamTicket } from "../auth/media-ticket.js";
 import {
@@ -130,6 +129,15 @@ function getProvisioningService(): CameraProvisioningService {
   return new CameraProvisioningService(getDbPool(), getRedisClient());
 }
 
+function projectionMeta(
+  warnings: string[],
+  synced: boolean,
+  fallbackWarning: string = "MediaMTX path was not synced"
+): { warning?: string; projection_synced?: false } {
+  const list = warnings.length > 0 ? warnings : synced ? [] : [fallbackWarning];
+  return list.length > 0 ? { warning: list.join("; "), projection_synced: false } : {};
+}
+
 function handleProvisioningError(res: Response, err: unknown): void {
   if (err instanceof CameraProvisioningError) {
     res.status(err.statusCode).json({ error: err.message });
@@ -159,10 +167,8 @@ camerasRouter.post("/", requireRole("admin"), async (req: Request, res: Response
 
   try {
     const service = getProvisioningService();
-    const { camera, synced } = await service.createCamera(parseResult.data);
-    res
-      .status(201)
-      .json(synced ? camera : { ...camera, warning: "MediaMTX path was not synced" });
+    const { camera, synced, warnings } = await service.createCamera(parseResult.data);
+    res.status(201).json({ ...camera, ...projectionMeta(warnings, synced) });
   } catch (err) {
     handleProvisioningError(res, err);
   }
@@ -171,14 +177,14 @@ camerasRouter.post("/", requireRole("admin"), async (req: Request, res: Response
 // GET /api/cameras/:id
 camerasRouter.get("/:id", async (req: Request, res: Response): Promise<void> => {
   const id = Number(req.params.id);
-  if (!id || isNaN(id)) {
+  if (!id || !Number.isInteger(id) || id <= 0) {
     res.status(400).json({ error: "Invalid camera ID" });
     return;
   }
 
   const service = getProvisioningService();
   const camera = await service.getCameraById(id);
-  if (!camera) {
+  if (!camera || (camera.archived_at && req.user?.role !== "admin")) {
     res.status(404).json({ error: "Camera not found" });
     return;
   }
@@ -188,7 +194,7 @@ camerasRouter.get("/:id", async (req: Request, res: Response): Promise<void> => 
 // POST /api/cameras/:id/stream-ticket
 camerasRouter.post("/:id/stream-ticket", async (req: Request, res: Response): Promise<void> => {
   const id = Number(req.params.id);
-  if (!id || isNaN(id) || id <= 0) {
+  if (!id || !Number.isInteger(id) || id <= 0) {
     res.status(400).json({ error: "Invalid camera ID" });
     return;
   }
@@ -203,7 +209,7 @@ camerasRouter.post("/:id/stream-ticket", async (req: Request, res: Response): Pr
     "SELECT id, enabled, archived_at, parent_camera_id FROM cameras WHERE id = ? LIMIT 1",
     [id]
   );
-  if (rows.length === 0) {
+  if (rows.length === 0 || (rows[0].archived_at && user.role !== "admin")) {
     res.status(404).json({ error: "Camera not found" });
     return;
   }
@@ -237,8 +243,8 @@ async function handleUpdateCamera(req: Request, res: Response): Promise<void> {
 
   try {
     const service = getProvisioningService();
-    const { camera, synced } = await service.updateCamera(id, parseResult.data);
-    res.json(synced ? camera : { ...camera, warning: "MediaMTX path was not synced" });
+    const { camera, synced, warnings } = await service.updateCamera(id, parseResult.data);
+    res.json({ ...camera, ...projectionMeta(warnings, synced) });
   } catch (err) {
     handleProvisioningError(res, err);
   }
@@ -258,11 +264,12 @@ camerasRouter.post("/:id/split", requireRole("admin"), async (req: Request, res:
 
   try {
     const service = getProvisioningService();
-    const cameras = await service.splitCamera(id, count);
+    const { cameras, synced, warnings } = await service.splitCamera(id, count);
     res.json({
       success: true,
       message: `Camera split configured to ${count} vertical sensor slice(s).`,
       cameras,
+      ...projectionMeta(warnings, synced),
     });
   } catch (err) {
     handleProvisioningError(res, err);
@@ -279,8 +286,13 @@ camerasRouter.post("/:id/archive", requireRole("admin"), async (req: Request, re
 
   try {
     const service = getProvisioningService();
-    const { archivedIds } = await service.archiveCamera(id);
-    res.json({ ok: true, archived_ids: archivedIds, purged: false });
+    const { archivedIds, synced, warnings } = await service.archiveCamera(id);
+    res.json({
+      ok: true,
+      archived_ids: archivedIds,
+      purged: false,
+      ...projectionMeta(warnings, synced, "MediaMTX path removal was not synced"),
+    });
   } catch (err) {
     handleProvisioningError(res, err);
   }
@@ -296,12 +308,12 @@ camerasRouter.post("/:id/restore", requireRole("admin"), async (req: Request, re
 
   try {
     const service = getProvisioningService();
-    const { camera, restoredIds, synced } = await service.restoreCamera(id);
+    const { camera, restoredIds, synced, warnings } = await service.restoreCamera(id);
     res.json({
       ok: true,
       restored_ids: restoredIds,
       camera,
-      ...(synced ? {} : { warning: "MediaMTX path was not synced" }),
+      ...projectionMeta(warnings, synced),
     });
   } catch (err) {
     handleProvisioningError(res, err);
@@ -344,12 +356,13 @@ camerasRouter.delete("/:id", requireRole("admin"), async (req: Request, res: Res
       const { deletedIds, filesDeleted } = await service.purgeCamera(id);
       res.json({ ok: true, deleted_ids: deletedIds, purged: true, files_deleted: filesDeleted });
     } else {
-      const { archivedIds } = await service.archiveCamera(id);
+      const { archivedIds, synced, warnings } = await service.archiveCamera(id);
       res.json({
         ok: true,
         archived_ids: archivedIds,
         deleted_ids: archivedIds,
         purged: false,
+        ...projectionMeta(warnings, synced, "MediaMTX path removal was not synced"),
       });
     }
   } catch (err) {
@@ -382,61 +395,37 @@ camerasRouter.put("/:id/classes", requireRole("admin"), async (req: Request, res
     }
   }
 
-  const pool = getDbPool();
-  const [rows] = await pool.query<any[]>("SELECT * FROM cameras WHERE id = ?", [id]);
-  if (rows.length === 0) {
-    res.status(404).json({ error: "Camera not found" });
-    return;
-  }
-
-  const currentCam = rows[0];
-  const conf = confidence_threshold ?? Number(currentCam.confidence_threshold);
-  const resolvedActiveIds = resolveActiveClassIds(preset_groups, rawCustomIds);
-
-  const activePayload = {
-    preset_groups: preset_groups || {},
-    custom_class_ids: rawCustomIds,
-    resolved_active_ids: resolvedActiveIds,
-  };
-
-  await pool.query(
-    "UPDATE cameras SET active_yolo_classes = ?, confidence_threshold = ? WHERE id = ?",
-    [JSON.stringify(activePayload), conf, id]
-  );
-
-  const redis = getRedisClient();
-  const rev = await redis.incr(`cam:${id}:rev`);
-  await redis.set(`cam:${id}:classes`, JSON.stringify(resolvedActiveIds));
-  await redis.set(`cam:${id}:conf`, String(conf));
-
-  const toggleMessage = {
-    rev,
-    camera_id: id,
-    parent_camera_id: currentCam.parent_camera_id ? Number(currentCam.parent_camera_id) : null,
-    resolved_active_ids: resolvedActiveIds,
-    confidence_threshold: conf,
-  };
-  await redis.publish("ai:toggle", JSON.stringify(toggleMessage));
-
-  const io = req.app.get("io");
-  if (io) {
-    io.to(`camera:${id}`).emit("ai:class_state", {
-      camera_id: id,
-      active_classes: resolvedActiveIds,
-      confidence_threshold: conf,
-      rev,
+  try {
+    const service = getProvisioningService();
+    const result = await service.updateCameraClasses(id, {
+      preset_groups,
+      custom_class_ids: rawCustomIds,
+      confidence_threshold,
     });
-  }
 
-  res.json({
-    ok: true,
-    camera_id: id,
-    active_classes: resolvedActiveIds,
-    active_yolo_classes: activePayload,
-    resolved_active_ids: resolvedActiveIds,
-    confidence_threshold: conf,
-    rev,
-  });
+    const io = req.app.get("io");
+    if (io && result.rev !== null) {
+      io.to(`camera:${id}`).emit("ai:class_state", {
+        camera_id: id,
+        active_classes: result.active_classes,
+        confidence_threshold: result.confidence_threshold,
+        rev: result.rev,
+      });
+    }
+
+    res.json({
+      ok: true,
+      camera_id: id,
+      active_classes: result.active_classes,
+      active_yolo_classes: result.active_yolo_classes,
+      resolved_active_ids: result.resolved_active_ids,
+      confidence_threshold: result.confidence_threshold,
+      rev: result.rev,
+      ...projectionMeta(result.warnings, result.synced, "Redis AI class projection was not synced"),
+    });
+  } catch (err) {
+    handleProvisioningError(res, err);
+  }
 });
 
 // PUT /api/cameras/:id/compression-policy
@@ -455,8 +444,8 @@ camerasRouter.put("/:id/compression-policy", requireRole("admin"), async (req: R
 
   try {
     const service = getProvisioningService();
-    const { camera } = await service.updateCamera(id, parseResult.data);
-    res.json(camera);
+    const { camera, synced, warnings } = await service.updateCamera(id, parseResult.data);
+    res.json({ ...camera, ...projectionMeta(warnings, synced) });
   } catch (err) {
     handleProvisioningError(res, err);
   }

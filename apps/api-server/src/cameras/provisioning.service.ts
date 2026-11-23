@@ -15,9 +15,65 @@ import {
   resolveActiveClassIds,
 } from "../yolo/classes.js";
 import { assertSafeOutboundUrl } from "../security/outbound-guard.js";
-import { syncCameraToMediaMTX, removeCameraFromMediaMTX } from "../mediamtx/client.js";
+import {
+  syncCameraToMediaMTX,
+  removeCameraFromMediaMTX,
+  type RtspTransportMode,
+  type SyncMediaMtxOptions,
+} from "../mediamtx/client.js";
 import { inspectPathAsync } from "../routes/recordings.js";
 import { invalidateOnvifCameraCache } from "../routes/onvif.js";
+
+export interface MediaRelayPort {
+  syncCamera(camId: number, options?: SyncMediaMtxOptions): Promise<boolean>;
+  removeCamera(camId: number): Promise<boolean>;
+}
+
+const defaultMediaRelay: MediaRelayPort = {
+  syncCamera: (camId, options) => syncCameraToMediaMTX(camId, options),
+  removeCamera: (camId) => removeCameraFromMediaMTX(camId),
+};
+
+export interface SyncActiveRootCamerasOptions {
+  rtspTransport?: RtspTransportMode;
+  maxAttempts?: number;
+  retryBaseDelayMs?: number;
+  syncRedis?: boolean;
+  isBoot?: boolean;
+}
+
+export interface SyncActiveRootCamerasResult {
+  total: number;
+  syncedIds: number[];
+  failedIds: number[];
+  rtspTransport: RtspTransportMode;
+  drainedPendingIds?: number[];
+}
+
+export const PROJECTION_PENDING_SET_KEY = "cameras:projection_pending";
+const inMemoryPendingProjectionIds = new Set<number>();
+
+export function clearInMemoryPendingProjections(): void {
+  inMemoryPendingProjectionIds.clear();
+}
+
+export interface ProjectCameraFamilyOptions {
+  action?: "added" | "updated" | "removed";
+  rtspChanged?: boolean;
+  slicesChanged?: boolean;
+  removedChildIds?: number[];
+  archived?: boolean;
+  rtspTransport?: RtspTransportMode;
+  rtspHint?: string;
+  bumpRev?: boolean;
+  syncRelay?: boolean;
+}
+
+export interface ProjectCameraFamilyResult {
+  redisSynced: boolean;
+  relaySynced: boolean;
+  warnings: string[];
+}
 
 export class CameraProvisioningError extends Error {
   constructor(
@@ -151,7 +207,7 @@ function extractResolvedIdsFromJson(raw: any): number[] {
     if (Array.isArray(parsed?.resolved_active_ids)) {
       return parsed.resolved_active_ids.map(Number);
     }
-  } catch {}
+  } catch { }
   return [...DEFAULT_ACTIVE_CLASS_IDS];
 }
 
@@ -325,8 +381,485 @@ async function syncCameraSlicesInTx(
 export class CameraProvisioningService {
   constructor(
     private readonly pool: Pool,
-    private readonly redis: Redis
-  ) {}
+    private readonly redis: Redis,
+    private readonly relay: MediaRelayPort = defaultMediaRelay
+  ) { }
+
+  private async resolveDefaultTransport(explicit?: RtspTransportMode): Promise<RtspTransportMode> {
+    if (explicit === "udp" || explicit === "tcp") return explicit;
+    try {
+      const { systemConfigStore } = await import("../config/store.js");
+      const streaming = await systemConfigStore.getSection("camera_streaming");
+      return streaming.defaultTransport === "udp" ? "udp" : "tcp";
+    } catch {
+      return "tcp";
+    }
+  }
+
+  private async markProjectionPending(rootCameraId: number): Promise<void> {
+    inMemoryPendingProjectionIds.add(rootCameraId);
+    try {
+      await this.redis.sadd(PROJECTION_PENDING_SET_KEY, String(rootCameraId));
+    } catch {
+      // Retained in-memory when Redis is unreachable
+    }
+  }
+
+  private async clearProjectionPending(rootCameraId: number): Promise<void> {
+    inMemoryPendingProjectionIds.delete(rootCameraId);
+    try {
+      await this.redis.srem(PROJECTION_PENDING_SET_KEY, String(rootCameraId));
+    } catch {
+      // Will be cleared on next healthy reconciliation
+    }
+  }
+
+  private async execRedisMulti(
+    build: (tx: ReturnType<Redis["multi"]>) => void
+  ): Promise<{ ok: boolean; results: Array<[Error | null, unknown]> | null; error?: string }> {
+    try {
+      const tx = this.redis.multi();
+      build(tx);
+      const results = await tx.exec();
+      if (!results) {
+        return { ok: false, results: null, error: "Redis transaction returned null" };
+      }
+      const failed = results.find(([err]) => err != null);
+      if (failed && failed[0]) {
+        return {
+          ok: false,
+          results,
+          error: failed[0].message || "Redis pipeline command failed",
+        };
+      }
+      return { ok: true, results };
+    } catch (err: any) {
+      return { ok: false, results: null, error: err?.message || "Redis operation failed" };
+    }
+  }
+
+  async projectCameraFamilyState(
+    rootCameraId: number,
+    options: ProjectCameraFamilyOptions = {}
+  ): Promise<ProjectCameraFamilyResult> {
+    const warnings: string[] = [];
+    let redisSynced = true;
+    let relaySynced = true;
+    const removedChildIds = options.removedChildIds ?? [];
+
+    let rows: any[] = [];
+    try {
+      const [queried] = await this.pool.query<any[]>(
+        `SELECT id, parent_camera_id, rtsp_url_enc, enabled, archived_at,
+                active_yolo_classes, confidence_threshold, slice_index
+         FROM cameras
+         WHERE id = ? OR parent_camera_id = ?
+         ORDER BY parent_camera_id IS NOT NULL ASC, slice_index ASC, id ASC`,
+        [rootCameraId, rootCameraId]
+      );
+      rows = queried;
+    } catch (err: any) {
+      await this.markProjectionPending(rootCameraId);
+      return {
+        redisSynced: false,
+        relaySynced: false,
+        warnings: [`Database read failed during projection: ${err?.message || "unknown error"}`],
+      };
+    }
+
+    const rootRow = rows.find((r) => Number(r.id) === rootCameraId && r.parent_camera_id == null);
+    const childRows = rows.filter((r) => Number(r.parent_camera_id) === rootCameraId);
+
+    if (!rootRow) {
+      const idsToClean = [rootCameraId, ...removedChildIds];
+      const redisRes = await this.execRedisMulti((tx) => {
+        for (const cid of idsToClean) {
+          tx.del(
+            `cam:${cid}:rtsp_url`,
+            `cam:${cid}:classes`,
+            `cam:${cid}:conf`,
+            `cam:${cid}:rev`
+          );
+          if (options.action) {
+            tx.publish("camera:changed", JSON.stringify({ camera_id: cid, action: "removed" }));
+          }
+        }
+      });
+      if (!redisRes.ok) {
+        redisSynced = false;
+        warnings.push(`Redis cleanup failed: ${redisRes.error}`);
+      }
+
+      if (options.syncRelay !== false) {
+        for (const cid of idsToClean) {
+          try {
+            const ok = await this.relay.removeCamera(cid);
+            if (!ok && cid === rootCameraId) {
+              relaySynced = false;
+              warnings.push("MediaMTX path removal was not synced");
+            }
+          } catch (err: any) {
+            relaySynced = false;
+            warnings.push(`MediaMTX removal failed: ${err?.message || "unknown error"}`);
+          }
+        }
+      }
+
+      if (redisSynced && relaySynced) {
+        await this.clearProjectionPending(rootCameraId);
+      } else {
+        await this.markProjectionPending(rootCameraId);
+      }
+      return { redisSynced, relaySynced, warnings };
+    }
+
+    const isRootActive = Boolean(rootRow.enabled) && rootRow.archived_at == null;
+
+    if (isRootActive) {
+      const rootClasses = extractResolvedIdsFromJson(rootRow.active_yolo_classes);
+      let rtspPayload: string | undefined;
+      if (options.rtspChanged) {
+        if (options.rtspHint) {
+          rtspPayload = options.rtspHint;
+        } else if (rootRow.rtsp_url_enc) {
+          try {
+            rtspPayload = maskRtspUrl(
+              decryptRtspUrl(Buffer.from(rootRow.rtsp_url_enc), deriveCredentialKey())
+            );
+          } catch {
+            rtspPayload = "updated";
+          }
+        }
+      }
+
+      const redisRes = await this.execRedisMulti((tx) => {
+        if (rootRow.rtsp_url_enc) {
+          tx.set(
+            `cam:${rootCameraId}:rtsp_url`,
+            encodeEncryptedRtspForRedis(Buffer.from(rootRow.rtsp_url_enc))
+          );
+        }
+        tx.set(`cam:${rootCameraId}:classes`, JSON.stringify(rootClasses));
+        tx.set(`cam:${rootCameraId}:conf`, String(Number(rootRow.confidence_threshold)));
+        if (options.bumpRev) {
+          tx.incr(`cam:${rootCameraId}:rev`);
+        } else {
+          tx.setnx(`cam:${rootCameraId}:rev`, "1");
+        }
+
+        for (const child of childRows) {
+          const childId = Number(child.id);
+          const isChildActive = Boolean(child.enabled) && child.archived_at == null;
+          if (isChildActive) {
+            const childClasses = extractResolvedIdsFromJson(child.active_yolo_classes);
+            tx.set(`cam:${childId}:classes`, JSON.stringify(childClasses));
+            tx.set(`cam:${childId}:conf`, String(Number(child.confidence_threshold)));
+            if (options.bumpRev) {
+              tx.incr(`cam:${childId}:rev`);
+            } else {
+              tx.setnx(`cam:${childId}:rev`, "1");
+            }
+          }
+          tx.del(`cam:${childId}:rtsp_url`);
+        }
+
+        for (const removedId of removedChildIds) {
+          tx.del(
+            `cam:${removedId}:rtsp_url`,
+            `cam:${removedId}:classes`,
+            `cam:${removedId}:conf`,
+            `cam:${removedId}:rev`
+          );
+          tx.publish("camera:changed", JSON.stringify({ camera_id: removedId, action: "removed" }));
+        }
+
+        if (options.action) {
+          tx.publish(
+            "camera:changed",
+            JSON.stringify({
+              camera_id: rootCameraId,
+              action: options.action,
+              enabled: true,
+              rtsp_url: rtspPayload,
+              rtsp_changed: Boolean(options.rtspChanged),
+              slices_changed: Boolean(options.slicesChanged),
+            })
+          );
+        }
+      });
+
+      if (!redisRes.ok) {
+        redisSynced = false;
+        warnings.push(`Redis projection failed: ${redisRes.error}`);
+      }
+
+      for (const removedId of removedChildIds) {
+        try {
+          await this.relay.removeCamera(removedId);
+        } catch (err: any) {
+          relaySynced = false;
+          warnings.push(`MediaMTX slice ${removedId} removal failed: ${err?.message || "unknown error"}`);
+        }
+      }
+
+      if (options.syncRelay !== false) {
+        try {
+          const rtspTransport = await this.resolveDefaultTransport(options.rtspTransport);
+          const ok = await this.relay.syncCamera(rootCameraId, { rtspTransport });
+          if (!ok) {
+            relaySynced = false;
+            warnings.push("MediaMTX path was not synced");
+          }
+        } catch (err: any) {
+          relaySynced = false;
+          warnings.push(`MediaMTX sync failed: ${err?.message || "unknown error"}`);
+        }
+      }
+    } else {
+      const familyIds = [rootCameraId, ...childRows.map((c) => Number(c.id))];
+      const isArchived = Boolean(options.archived) || rootRow.archived_at != null;
+
+      const redisRes = await this.execRedisMulti((tx) => {
+        for (const cid of familyIds) {
+          tx.del(`cam:${cid}:rtsp_url`);
+        }
+        for (const removedId of removedChildIds) {
+          tx.del(
+            `cam:${removedId}:rtsp_url`,
+            `cam:${removedId}:classes`,
+            `cam:${removedId}:conf`,
+            `cam:${removedId}:rev`
+          );
+          tx.publish("camera:changed", JSON.stringify({ camera_id: removedId, action: "removed" }));
+        }
+        if (options.action === "removed") {
+          for (const cid of familyIds) {
+            tx.publish(
+              "camera:changed",
+              JSON.stringify({
+                camera_id: cid,
+                action: "removed",
+                ...(isArchived ? { archived: true } : {}),
+              })
+            );
+          }
+        } else if (options.action) {
+          tx.publish(
+            "camera:changed",
+            JSON.stringify({
+              camera_id: rootCameraId,
+              action: options.action,
+              enabled: false,
+              rtsp_changed: Boolean(options.rtspChanged),
+              slices_changed: Boolean(options.slicesChanged),
+            })
+          );
+        }
+      });
+
+      if (!redisRes.ok) {
+        redisSynced = false;
+        warnings.push(`Redis projection cleanup failed: ${redisRes.error}`);
+      }
+
+      if (options.syncRelay !== false) {
+        try {
+          const ok = await this.relay.removeCamera(rootCameraId);
+          if (!ok) {
+            relaySynced = false;
+            warnings.push("MediaMTX path removal was not synced");
+          }
+        } catch (err: any) {
+          relaySynced = false;
+          warnings.push(`MediaMTX path removal failed: ${err?.message || "unknown error"}`);
+        }
+
+        for (const removedId of removedChildIds) {
+          try {
+            await this.relay.removeCamera(removedId);
+          } catch (err: any) {
+            relaySynced = false;
+            warnings.push(`MediaMTX slice ${removedId} removal failed: ${err?.message || "unknown error"}`);
+          }
+        }
+      }
+    }
+
+    if (redisSynced && relaySynced) {
+      await this.clearProjectionPending(rootCameraId);
+    } else {
+      await this.markProjectionPending(rootCameraId);
+    }
+
+    return { redisSynced, relaySynced, warnings };
+  }
+
+  async reconcileCameraProjections(
+    options: SyncActiveRootCamerasOptions = {}
+  ): Promise<SyncActiveRootCamerasResult> {
+    const rtspTransport = await this.resolveDefaultTransport(options.rtspTransport);
+    const maxAttempts = Math.max(1, Math.floor(options.maxAttempts ?? 1));
+    const retryBaseDelayMs = Math.max(0, Math.floor(options.retryBaseDelayMs ?? 0));
+    const syncRedis = options.syncRedis !== false;
+
+    const pendingSet = new Set<number>(inMemoryPendingProjectionIds);
+    if (syncRedis) {
+      try {
+        const redisPending = await this.redis.smembers(PROJECTION_PENDING_SET_KEY);
+        for (const rawId of redisPending) {
+          const parsed = Number(rawId);
+          if (Number.isInteger(parsed) && parsed > 0) pendingSet.add(parsed);
+        }
+      } catch {
+        // Proceed with in-memory pending set + full MySQL reconciliation
+      }
+    }
+
+    const [rows] = await this.pool.query<any[]>(
+      `SELECT id, parent_camera_id, rtsp_url_enc, enabled, archived_at
+       FROM cameras
+       ORDER BY parent_camera_id IS NOT NULL ASC, id ASC`
+    );
+
+    const roots = rows.filter((r) => r.parent_camera_id == null);
+    const childrenByParent = new Map<number, number[]>();
+    for (const r of rows) {
+      if (r.parent_camera_id != null) {
+        const pid = Number(r.parent_camera_id);
+        const list = childrenByParent.get(pid) ?? [];
+        list.push(Number(r.id));
+        childrenByParent.set(pid, list);
+      }
+    }
+
+    const activeRoots = roots.filter((c) => Boolean(c.enabled) && c.archived_at == null);
+    const inactiveRoots = roots.filter((c) => !Boolean(c.enabled) || c.archived_at != null);
+    const knownRootIds = new Set<number>(roots.map((c) => Number(c.id)));
+
+    const syncedIds: number[] = [];
+    const failedIds: number[] = [];
+    const drainedPendingIds: number[] = [];
+
+    for (const c of activeRoots) {
+      const camId = Number(c.id);
+      if (!c.rtsp_url_enc || !Number.isInteger(camId) || camId <= 0) continue;
+
+      const wasPending = pendingSet.has(camId);
+      if (!syncRedis) {
+        let synced = false;
+        for (let attempt = 1; attempt <= maxAttempts && !synced; attempt++) {
+          synced = await this.relay.syncCamera(camId, { rtspTransport }).catch(() => false);
+          if (!synced && attempt < maxAttempts && retryBaseDelayMs > 0) {
+            await new Promise((r) => setTimeout(r, retryBaseDelayMs * Math.pow(2, attempt - 1)));
+          }
+        }
+        if (synced) syncedIds.push(camId);
+        else failedIds.push(camId);
+        continue;
+      }
+
+      let proj = await this.projectCameraFamilyState(camId, {
+        rtspTransport,
+        bumpRev: wasPending,
+        syncRelay: true,
+      });
+
+      for (let attempt = 2; attempt <= maxAttempts && !proj.relaySynced; attempt++) {
+        if (retryBaseDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, retryBaseDelayMs * Math.pow(2, attempt - 2)));
+        }
+        proj = await this.projectCameraFamilyState(camId, {
+          rtspTransport,
+          bumpRev: false,
+          syncRelay: true,
+        });
+      }
+
+      if (proj.redisSynced && proj.relaySynced) {
+        syncedIds.push(camId);
+        if (wasPending) drainedPendingIds.push(camId);
+        if (options.isBoot) {
+          console.log(
+            `[CameraProvisioning] Synced active root camera ${camId} to Redis & MediaMTX (transport=${rtspTransport})`
+          );
+        }
+      } else {
+        failedIds.push(camId);
+        if (options.isBoot) {
+          console.warn(
+            `[CameraProvisioning] Camera ${camId} projection incomplete: ${proj.warnings.join("; ")}`
+          );
+        }
+      }
+    }
+
+    if (syncRedis) {
+      for (const c of inactiveRoots) {
+        const camId = Number(c.id);
+        const wasPending = pendingSet.has(camId);
+        if (wasPending) {
+          const proj = await this.projectCameraFamilyState(camId, {
+            action: c.archived_at != null ? "removed" : "updated",
+            archived: c.archived_at != null,
+          });
+          if (proj.redisSynced && proj.relaySynced) {
+            drainedPendingIds.push(camId);
+          }
+        } else {
+          const familyIds = [camId, ...(childrenByParent.get(camId) ?? [])];
+          const rtspKeys = familyIds.map((fid) => `cam:${fid}:rtsp_url`);
+          let deletedCount = 0;
+          try {
+            deletedCount = await this.redis.del(...rtspKeys);
+          } catch {
+            // Retry on next reconciliation pass
+          }
+          if (deletedCount > 0 || options.isBoot) {
+            await this.relay.removeCamera(camId).catch(() => false);
+          }
+        }
+      }
+
+      for (const pendingId of pendingSet) {
+        if (!knownRootIds.has(pendingId)) {
+          const proj = await this.projectCameraFamilyState(pendingId, { action: "removed" });
+          if (proj.redisSynced && proj.relaySynced) {
+            drainedPendingIds.push(pendingId);
+          }
+        }
+      }
+    }
+
+    return {
+      total: activeRoots.length,
+      syncedIds,
+      failedIds,
+      rtspTransport,
+      drainedPendingIds,
+    };
+  }
+
+  async syncActiveRootCamerasOnBoot(
+    options: SyncActiveRootCamerasOptions = {}
+  ): Promise<SyncActiveRootCamerasResult> {
+    return this.reconcileCameraProjections({
+      ...options,
+      isBoot: true,
+      maxAttempts: options.maxAttempts ?? 5,
+      retryBaseDelayMs: options.retryBaseDelayMs ?? 500,
+    });
+  }
+
+  async resyncActiveRootCamerasTransport(
+    rtspTransport: RtspTransportMode
+  ): Promise<SyncActiveRootCamerasResult> {
+    return this.syncActiveRootCamerasOnBoot({
+      rtspTransport,
+      maxAttempts: 1,
+      retryBaseDelayMs: 0,
+      syncRedis: false,
+    });
+  }
 
   async listCameras(options: { includeArchived?: boolean } = {}): Promise<any[]> {
     const sql = options.includeArchived
@@ -342,7 +875,9 @@ export class CameraProvisioningService {
     return formatCameraResponse(rows[0]);
   }
 
-  async createCamera(data: CreateCameraInput): Promise<{ camera: any; synced: boolean }> {
+  async createCamera(
+    data: CreateCameraInput
+  ): Promise<{ camera: any; synced: boolean; warnings: string[] }> {
     try {
       await assertSafeOutboundUrl(data.rtsp_url, { allowedProtocols: ["rtsp:", "rtsps:"] });
       if (data.onvif_xaddr) {
@@ -423,37 +958,26 @@ export class CameraProvisioningService {
       conn.release();
     }
 
-    await this.redis.set(`cam:${cameraId}:classes`, JSON.stringify(activeIds));
-    await this.redis.set(`cam:${cameraId}:conf`, String(conf));
-    await this.redis.set(`cam:${cameraId}:rev`, "1");
-    if (enabled) {
-      await this.redis.set(`cam:${cameraId}:rtsp_url`, encodeEncryptedRtspForRedis(encryptedBuf));
-    }
+    const projection = await this.projectCameraFamilyState(cameraId, {
+      action: "added",
+      rtspChanged: enabled,
+      rtspHint: enabled ? maskRtspUrl(data.rtsp_url) : undefined,
+      slicesChanged: sliceChanges.upsertedChildIds.length > 0,
+      syncRelay: enabled,
+    });
 
-    for (const childId of sliceChanges.upsertedChildIds) {
-      await this.redis.set(`cam:${childId}:classes`, JSON.stringify(activeIds));
-      await this.redis.set(`cam:${childId}:conf`, String(conf));
-      await this.redis.set(`cam:${childId}:rev`, "1");
-    }
-
-    await this.redis.publish(
-      "camera:changed",
-      JSON.stringify({
-        camera_id: cameraId,
-        action: "added",
-        enabled,
-        rtsp_url: enabled ? maskRtspUrl(data.rtsp_url) : undefined,
-        rtsp_changed: enabled,
-        slices_changed: sliceChanges.upsertedChildIds.length > 0,
-      })
-    );
-
-    const synced = enabled ? await syncCameraToMediaMTX(cameraId) : true;
     const camera = await this.getCameraById(cameraId);
-    return { camera, synced };
+    return {
+      camera,
+      synced: projection.redisSynced && projection.relaySynced,
+      warnings: projection.warnings,
+    };
   }
 
-  async updateCamera(id: number, data: UpdateCameraInput): Promise<{ camera: any; synced: boolean }> {
+  async updateCamera(
+    id: number,
+    data: UpdateCameraInput
+  ): Promise<{ camera: any; synced: boolean; warnings: string[] }> {
     if (data.rtsp_url !== undefined) {
       try {
         await assertSafeOutboundUrl(data.rtsp_url, { allowedProtocols: ["rtsp:", "rtsps:"] });
@@ -621,91 +1145,46 @@ export class CameraProvisioningService {
       for (const cid of childIdsAfterUpdate) invalidateOnvifCameraCache(cid);
     }
 
-    if (data.confidence_threshold !== undefined) {
-      await this.redis.set(`cam:${id}:conf`, String(data.confidence_threshold));
-    }
+    const rootId = existingRow.parent_camera_id ? Number(existingRow.parent_camera_id) : id;
+    const wasEnabled = Boolean(existingRow.enabled);
+    const nowEnabled = Boolean(updatedRow.enabled) && !updatedRow.archived_at;
+    const enabling = !wasEnabled && nowEnabled;
+    const disabling = wasEnabled && !nowEnabled;
+    const streamChanged =
+      !existingRow.parent_camera_id && (data.rtsp_url !== undefined || enabling);
 
-    for (const removedId of sliceChanges.removedChildIds) {
-      await removeCameraFromMediaMTX(removedId);
-      await this.redis.del(
-        `cam:${removedId}:rtsp_url`,
-        `cam:${removedId}:classes`,
-        `cam:${removedId}:conf`,
-        `cam:${removedId}:rev`
-      );
-      await this.redis.publish(
-        "camera:changed",
-        JSON.stringify({ camera_id: removedId, action: "removed" })
-      );
-    }
+    const projection = await this.projectCameraFamilyState(rootId, {
+      action: existingRow.parent_camera_id ? undefined : "updated",
+      rtspChanged: streamChanged,
+      rtspHint: streamChanged
+        ? data.rtsp_url
+          ? maskRtspUrl(data.rtsp_url)
+          : "enabled"
+        : undefined,
+      slicesChanged:
+        sliceChanges.upsertedChildIds.length > 0 || sliceChanges.removedChildIds.length > 0,
+      removedChildIds: sliceChanges.removedChildIds,
+      bumpRev: data.confidence_threshold !== undefined,
+      syncRelay:
+        nowEnabled || disabling || inMemoryPendingProjectionIds.has(rootId),
+    });
 
-    const parentResolvedIds = extractResolvedIdsFromJson(updatedRow.active_yolo_classes);
-    for (const childId of sliceChanges.upsertedChildIds) {
-      const existingClasses = await this.redis.get(`cam:${childId}:classes`);
-      if (!existingClasses) {
-        await this.redis.set(`cam:${childId}:classes`, JSON.stringify(parentResolvedIds));
-      }
-      const existingConf = await this.redis.get(`cam:${childId}:conf`);
-      if (!existingConf) {
-        await this.redis.set(`cam:${childId}:conf`, String(updatedRow.confidence_threshold));
-      }
-      const existingRev = await this.redis.get(`cam:${childId}:rev`);
-      if (!existingRev) {
-        await this.redis.set(`cam:${childId}:rev`, "1");
-      }
-    }
-
-    let synced = true;
-    if (!existingRow.parent_camera_id) {
-      const wasEnabled = Boolean(existingRow.enabled);
-      const nowEnabled = Boolean(updatedRow.enabled) && !updatedRow.archived_at;
-      const enabling = !wasEnabled && nowEnabled;
-      const disabling = wasEnabled && !nowEnabled;
-      const streamChanged = data.rtsp_url !== undefined || enabling;
-
-      if (disabling) {
-        await this.redis.del(`cam:${id}:rtsp_url`);
-        await removeCameraFromMediaMTX(id);
-      } else if (nowEnabled && streamChanged) {
-        if (updatedRow.rtsp_url_enc) {
-          await this.redis.set(
-            `cam:${id}:rtsp_url`,
-            encodeEncryptedRtspForRedis(Buffer.from(updatedRow.rtsp_url_enc))
-          );
-        }
-        synced = await syncCameraToMediaMTX(id);
-      } else if (!nowEnabled && data.rtsp_url !== undefined) {
-        await this.redis.del(`cam:${id}:rtsp_url`);
-      }
-
-      await this.redis.publish(
-        "camera:changed",
-        JSON.stringify({
-          camera_id: id,
-          action: "updated",
-          enabled: nowEnabled,
-          rtsp_url: streamChanged
-            ? data.rtsp_url
-              ? maskRtspUrl(data.rtsp_url)
-              : "enabled"
-            : undefined,
-          rtsp_changed: streamChanged,
-          slices_changed:
-            sliceChanges.upsertedChildIds.length > 0 || sliceChanges.removedChildIds.length > 0,
-        })
-      );
-    }
-
-    return { camera: formatCameraResponse(updatedRow), synced };
+    return {
+      camera: formatCameraResponse(updatedRow),
+      synced: projection.redisSynced && projection.relaySynced,
+      warnings: projection.warnings,
+    };
   }
 
-  async splitCamera(id: number, splitCount: number): Promise<any[]> {
+  async splitCamera(
+    id: number,
+    splitCount: number
+  ): Promise<{ cameras: any[]; camera: any | null; synced: boolean; warnings: string[] }> {
     const conn = await this.pool.getConnection();
     let sliceChanges: { upsertedChildIds: number[]; removedChildIds: number[] } = {
       upsertedChildIds: [],
       removedChildIds: [],
     };
-    let parentRow: any;
     try {
       await conn.beginTransaction();
       const [rows] = await conn.query<any[]>(
@@ -723,7 +1202,6 @@ export class CameraProvisioningService {
           "Child sensor slice cannot be split directly; split its parent camera"
         );
       }
-      parentRow = rows[0];
       sliceChanges = await syncCameraSlicesInTx(conn, id, splitCount);
       await conn.commit();
     } catch (err) {
@@ -733,41 +1211,24 @@ export class CameraProvisioningService {
       conn.release();
     }
 
-    for (const removedId of sliceChanges.removedChildIds) {
-      await removeCameraFromMediaMTX(removedId);
-      await this.redis.del(
-        `cam:${removedId}:rtsp_url`,
-        `cam:${removedId}:classes`,
-        `cam:${removedId}:conf`,
-        `cam:${removedId}:rev`
-      );
-      await this.redis.publish(
-        "camera:changed",
-        JSON.stringify({ camera_id: removedId, action: "removed" })
-      );
-    }
+    const projection = await this.projectCameraFamilyState(id, {
+      action: "updated",
+      slicesChanged: true,
+      removedChildIds: sliceChanges.removedChildIds,
+    });
 
-    const parentResolvedIds = extractResolvedIdsFromJson(parentRow.active_yolo_classes);
-    for (const childId of sliceChanges.upsertedChildIds) {
-      await this.redis.set(`cam:${childId}:classes`, JSON.stringify(parentResolvedIds));
-      await this.redis.set(`cam:${childId}:conf`, String(parentRow.confidence_threshold));
-      await this.redis.set(`cam:${childId}:rev`, "1");
-    }
-
-    await this.redis.publish(
-      "camera:changed",
-      JSON.stringify({
-        camera_id: id,
-        action: "updated",
-        enabled: Boolean(parentRow.enabled),
-        slices_changed: true,
-      })
-    );
-
-    return this.listCameras();
+    const cameras = await this.listCameras();
+    return {
+      cameras,
+      camera: cameras.find((c) => c.id === id) ?? null,
+      synced: projection.redisSynced && projection.relaySynced,
+      warnings: projection.warnings,
+    };
   }
 
-  async archiveCamera(id: number): Promise<{ archivedIds: number[] }> {
+  async archiveCamera(
+    id: number
+  ): Promise<{ camera: any | null; archivedIds: number[]; synced: boolean; warnings: string[] }> {
     const conn = await this.pool.getConnection();
     let archivedIds: number[] = [];
     try {
@@ -806,18 +1267,25 @@ export class CameraProvisioningService {
 
     for (const cid of archivedIds) {
       invalidateOnvifCameraCache(cid);
-      await this.redis.del(`cam:${cid}:rtsp_url`);
-      await removeCameraFromMediaMTX(cid);
-      await this.redis.publish(
-        "camera:changed",
-        JSON.stringify({ camera_id: cid, action: "removed", archived: true })
-      );
     }
 
-    return { archivedIds };
+    const projection = await this.projectCameraFamilyState(id, {
+      action: "removed",
+      archived: true,
+    });
+
+    const camera = await this.getCameraById(id);
+    return {
+      camera,
+      archivedIds,
+      synced: projection.redisSynced && projection.relaySynced,
+      warnings: projection.warnings,
+    };
   }
 
-  async restoreCamera(id: number): Promise<{ camera: any; restoredIds: number[]; synced: boolean }> {
+  async restoreCamera(
+    id: number
+  ): Promise<{ camera: any; restoredIds: number[]; synced: boolean; warnings: string[] }> {
     const conn = await this.pool.getConnection();
     let restoredIds: number[] = [];
     let parentRow: any;
@@ -857,26 +1325,135 @@ export class CameraProvisioningService {
       conn.release();
     }
 
-    if (parentRow?.rtsp_url_enc) {
-      await this.redis.set(
-        `cam:${id}:rtsp_url`,
-        encodeEncryptedRtspForRedis(Buffer.from(parentRow.rtsp_url_enc))
-      );
-    }
-    const synced = await syncCameraToMediaMTX(id);
-    await this.redis.publish(
-      "camera:changed",
-      JSON.stringify({
-        camera_id: id,
-        action: "added",
-        enabled: true,
-        rtsp_url: "restored",
-        rtsp_changed: true,
-        slices_changed: restoredIds.length > 1,
-      })
-    );
+    const projection = await this.projectCameraFamilyState(id, {
+      action: "added",
+      rtspChanged: true,
+      rtspHint: "restored",
+      slicesChanged: restoredIds.length > 1,
+    });
 
-    return { camera: formatCameraResponse(parentRow), restoredIds, synced };
+    return {
+      camera: formatCameraResponse(parentRow),
+      restoredIds,
+      synced: projection.redisSynced && projection.relaySynced,
+      warnings: projection.warnings,
+    };
+  }
+
+  async updateCameraClasses(
+    id: number,
+    input: {
+      preset_groups?: string[] | Record<string, boolean>;
+      custom_class_ids?: number[];
+      confidence_threshold?: number;
+    }
+  ): Promise<{
+    ok: true;
+    camera_id: number;
+    camera: any;
+    active_classes: number[];
+    active_yolo_classes: {
+      preset_groups: string[] | Record<string, boolean>;
+      custom_class_ids: number[];
+      resolved_active_ids: number[];
+    };
+    resolved_active_ids: number[];
+    confidence_threshold: number;
+    rev: number | null;
+    synced: boolean;
+    warnings: string[];
+  }> {
+    const rawCustomIds = input.custom_class_ids ?? [];
+    for (const cid of rawCustomIds) {
+      if (!Number.isInteger(cid) || cid < 0 || cid > 79) {
+        throw new CameraProvisioningError(
+          400,
+          `Invalid class id ${cid}: must be an integer between 0 and 79`
+        );
+      }
+    }
+
+    const conn = await this.pool.getConnection();
+    let updatedRow: any;
+    let conf = 0.35;
+    const resolvedActiveIds = resolveActiveClassIds(input.preset_groups, rawCustomIds);
+    const activePayload = {
+      preset_groups: input.preset_groups || {},
+      custom_class_ids: rawCustomIds,
+      resolved_active_ids: resolvedActiveIds,
+    };
+
+    try {
+      await conn.beginTransaction();
+      const [rows] = await conn.query<any[]>(
+        "SELECT * FROM cameras WHERE id = ? FOR UPDATE",
+        [id]
+      );
+      if (rows.length === 0) {
+        await conn.rollback();
+        throw new CameraProvisioningError(404, "Camera not found");
+      }
+
+      conf = input.confidence_threshold ?? Number(rows[0].confidence_threshold);
+      await conn.query(
+        "UPDATE cameras SET active_yolo_classes = ?, confidence_threshold = ? WHERE id = ?",
+        [JSON.stringify(activePayload), conf, id]
+      );
+      const [refreshed] = await conn.query<any[]>("SELECT * FROM cameras WHERE id = ?", [id]);
+      updatedRow = refreshed[0];
+      await conn.commit();
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+
+    const rootId = updatedRow.parent_camera_id ? Number(updatedRow.parent_camera_id) : id;
+    const warnings: string[] = [];
+    let rev: number | null = null;
+
+    const redisRes = await this.execRedisMulti((tx) => {
+      tx.incr(`cam:${id}:rev`);
+      tx.set(`cam:${id}:classes`, JSON.stringify(resolvedActiveIds));
+      tx.set(`cam:${id}:conf`, String(conf));
+    });
+
+    if (!redisRes.ok) {
+      warnings.push(`Redis AI class projection failed: ${redisRes.error}`);
+      await this.markProjectionPending(rootId);
+    } else {
+      const parsedRev = Number(redisRes.results?.[0]?.[1]);
+      rev = Number.isFinite(parsedRev) ? parsedRev : null;
+      const toggleMessage = {
+        rev,
+        camera_id: id,
+        parent_camera_id: updatedRow.parent_camera_id
+          ? Number(updatedRow.parent_camera_id)
+          : null,
+        resolved_active_ids: resolvedActiveIds,
+        confidence_threshold: conf,
+      };
+      try {
+        await this.redis.publish("ai:toggle", JSON.stringify(toggleMessage));
+      } catch (err: any) {
+        warnings.push(`Redis ai:toggle publish failed: ${err?.message || "unknown error"}`);
+        await this.markProjectionPending(rootId);
+      }
+    }
+
+    return {
+      ok: true,
+      camera_id: id,
+      camera: formatCameraResponse(updatedRow),
+      active_classes: resolvedActiveIds,
+      active_yolo_classes: activePayload,
+      resolved_active_ids: resolvedActiveIds,
+      confidence_threshold: conf,
+      rev,
+      synced: warnings.length === 0,
+      warnings,
+    };
   }
 
   async purgeCamera(id: number): Promise<{ deletedIds: number[]; filesDeleted: number }> {
@@ -949,7 +1526,7 @@ export class CameraProvisioningService {
         "camera:changed",
         JSON.stringify({ camera_id: cid, action: "removed", purged: true })
       );
-      await removeCameraFromMediaMTX(cid);
+      await this.relay.removeCamera(cid);
     }
 
     let filesDeleted = 0;
@@ -959,7 +1536,7 @@ export class CameraProvisioningService {
         try {
           await fsp.unlink(path.resolve(filePath));
           filesDeleted++;
-        } catch {}
+        } catch { }
       }
     }
 
@@ -975,7 +1552,7 @@ export class CameraProvisioningService {
         const sub = await resolveContainedSubdir(configuredSubdir).catch(() => null);
         if (sub) storageRootSet.add(sub.canonicalPath);
       }
-    } catch {}
+    } catch { }
     const storageRoots = Array.from(storageRootSet);
     for (const baseRoot of storageRoots) {
       try {
@@ -993,12 +1570,12 @@ export class CameraProvisioningService {
               try {
                 await fsp.unlink(entryPath);
                 filesDeleted++;
-              } catch {}
+              } catch { }
             }
           }
-          await fsp.rmdir(realCamDir).catch(() => {});
+          await fsp.rmdir(realCamDir).catch(() => { });
         }
-      } catch {}
+      } catch { }
     }
 
     return { deletedIds: allIds, filesDeleted };

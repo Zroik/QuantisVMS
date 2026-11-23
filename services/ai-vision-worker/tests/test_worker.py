@@ -4,6 +4,7 @@ import json
 from unittest.mock import MagicMock
 
 import numpy as np
+import pymysql
 
 from src.detector import YOLODetector
 from src.event_dedup import EventDeduplicator
@@ -259,3 +260,230 @@ def test_apply_ai_config_nested_weights_persists_for_new_and_existing_cameras(mo
     manager.apply_ai_config({"weights": {"person": 7}})
     assert p10.activity_indexer.person_weight == 7.0
     assert p10.activity_indexer.vehicle_weight == 4.0
+
+
+def test_pipeline_is_active_fn_respects_parent_and_child_slices():
+    """BACKEND-007: stream_reader.is_active_fn is True iff parent or any child slice has active classes."""
+    toggle_sync = ToggleSynchronizer()
+    pipeline = CameraWorkerPipeline(
+        camera_id=10,
+        rtsp_url="rtsp://localhost:8554/cam10",
+        detector=YOLODetector(model_path="yolov8n.pt"),
+        toggle_sync=toggle_sync,
+        event_dedup=EventDeduplicator(cooldown_sec=5.0),
+        redis_client=MagicMock(),
+        split_count=2,
+        child_slices=[{"id": 11, "slice_index": 1}],
+    )
+
+    assert pipeline.stream_reader.is_active_fn is not None
+    assert pipeline.stream_reader.is_active_fn() is True
+
+    # Disable parent only -> still active because child slice 11 uses defaults
+    toggle_sync.update_from_message({
+        "camera_id": 10,
+        "resolved_active_ids": [],
+        "confidence_threshold": 0.35,
+        "rev": 1,
+    })
+    assert pipeline.stream_reader.is_active_fn() is True
+
+    # Disable child slice 11 as well -> now inactive
+    toggle_sync.update_from_message({
+        "camera_id": 11,
+        "resolved_active_ids": [],
+        "confidence_threshold": 0.35,
+        "rev": 1,
+    })
+    assert pipeline.stream_reader.is_active_fn() is False
+
+    # Re-enable child slice 11 -> active again
+    toggle_sync.update_from_message({
+        "camera_id": 11,
+        "resolved_active_ids": [0],
+        "confidence_threshold": 0.35,
+        "rev": 2,
+    })
+    assert pipeline.stream_reader.is_active_fn() is True
+
+
+def test_pipeline_publishes_single_clear_on_active_to_inactive_edge(monkeypatch):
+    """Active->inactive transition emits a single empty boxes payload without spamming Redis."""
+    mock_redis = MagicMock()
+    detector = YOLODetector(model_path="yolov8n.pt")
+    detector.detect_frame = MagicMock(  # type: ignore[method-assign]
+        return_value={
+            "camera_id": 1,
+            "seq": 7,
+            "frame_ts_ms": 1000000,
+            "boxes": [{"cls": 0, "conf": 0.9, "x1": 0.1, "y1": 0.1, "x2": 0.2, "y2": 0.2}],
+            "latency_ms": 1.0,
+        }
+    )
+    toggle_sync = ToggleSynchronizer()
+    pipeline = CameraWorkerPipeline(
+        camera_id=1,
+        rtsp_url="rtsp://localhost:8554/cam1",
+        detector=detector,
+        toggle_sync=toggle_sync,
+        event_dedup=EventDeduplicator(cooldown_sec=5.0),
+        redis_client=mock_redis,
+    )
+
+    frame = np.zeros((32, 32, 3), dtype=np.uint8)
+    pipeline.process_single_frame(frame, timestamp=1000.0)
+    assert mock_redis.publish.call_count == 1
+
+    # Toggle all classes off so stream_reader stops enqueueing frames
+    toggle_sync.update_from_message({
+        "camera_id": 1,
+        "resolved_active_ids": [],
+        "confidence_threshold": 0.35,
+        "rev": 1,
+    })
+
+    # First idle tick clears overlay once; second idle tick does not spam Redis
+    mock_redis.reset_mock()
+    pipeline._flush_inactive_overlay_if_needed(1001.0)
+    pipeline._flush_inactive_overlay_if_needed(1002.0)
+
+    assert mock_redis.publish.call_count == 1
+    channel, payload_raw = mock_redis.publish.call_args[0]
+    assert channel == "ai:detections"
+    payload = json.loads(payload_raw)
+    assert payload["camera_id"] == 1
+    assert payload["boxes"] == []
+    assert payload["seq"] >= 1
+
+
+def test_db_skips_hot_path_ping_when_open_and_fresh():
+    """BACKEND-007: healthy open DB connection skips ping() on queries within 60s."""
+    mock_db = MagicMock()
+    mock_db.open = True
+    mock_cursor = MagicMock()
+    mock_cursor.fetchone.return_value = {"id": 42, "start_ts": 1000.0}
+    mock_db.cursor.return_value.__enter__.return_value = mock_cursor
+
+    pipeline = CameraWorkerPipeline(
+        camera_id=1,
+        rtsp_url="rtsp://localhost:8554/cam1",
+        detector=YOLODetector(model_path="yolov8n.pt"),
+        toggle_sync=ToggleSynchronizer(),
+        event_dedup=EventDeduplicator(cooldown_sec=5.0),
+        redis_client=MagicMock(),
+        db_connection=mock_db,
+    )
+
+    rec_id = pipeline._resolve_active_recording_id(timestamp=1000.0)
+    assert rec_id == 42
+
+    ok = pipeline.flush_detection_event({
+        "camera_id": 1,
+        "recording_id": 42,
+        "class_id": 0,
+        "class_name": "person",
+        "confidence": 0.9,
+        "bbox_json": [0.1, 0.1, 0.2, 0.2],
+        "detected_at": "2026-01-01 00:00:00",
+    })
+    assert ok is True
+    mock_db.ping.assert_not_called()
+
+
+def test_db_pings_when_closed_or_stale_and_retries_once_on_operational_error(monkeypatch):
+    """BACKEND-007: _ensure_db_open pings only when closed/stale; OperationalError triggers 1 reconnect + retry."""
+    from src import worker as worker_mod
+    from src.activity_indexer import ActivityWindow
+
+    mono_now = {"t": 100.0}
+    monkeypatch.setattr(worker_mod.time, "monotonic", lambda: mono_now["t"])
+
+    mock_db = MagicMock()
+    mock_db.open = True
+    mock_cursor = MagicMock()
+    mock_db.cursor.return_value.__enter__.return_value = mock_cursor
+
+    pipeline = CameraWorkerPipeline(
+        camera_id=1,
+        rtsp_url="rtsp://localhost:8554/cam1",
+        detector=YOLODetector(model_path="yolov8n.pt"),
+        toggle_sync=ToggleSynchronizer(),
+        event_dedup=EventDeduplicator(cooldown_sec=5.0),
+        redis_client=MagicMock(),
+        db_connection=mock_db,
+    )
+
+    # 1. Transient OperationalError during flush_detection_event -> ping(reconnect=True) once & retry succeeds
+    mock_cursor.execute.side_effect = [
+        pymysql.OperationalError(2006, "MySQL server has gone away"),
+        None,
+    ]
+    ok = pipeline.flush_detection_event({
+        "camera_id": 1,
+        "recording_id": 10,
+        "class_id": 0,
+        "class_name": "person",
+        "confidence": 0.88,
+        "bbox_json": [0.1, 0.2, 0.3, 0.4],
+        "detected_at": "2026-01-01 00:00:00",
+    })
+    assert ok is True
+    mock_db.ping.assert_called_once_with(reconnect=True)
+    assert mock_cursor.execute.call_count == 2
+
+    # 2. Transient InterfaceError during flush_activity_window preserves buffered window and retries cleanly
+    mock_db.ping.reset_mock()
+    mock_cursor.execute.reset_mock()
+    mock_cursor.execute.side_effect = [
+        pymysql.InterfaceError(0, "lost connection"),
+        None,
+        None,
+        None,
+        None,
+    ]
+    mock_cursor.fetchone.return_value = {"id": 55, "start_ts": 2000, "end_ts": None}
+    buffered_win = ActivityWindow(
+        window_index=0,
+        start_offset_sec=0,
+        duration_sec=20,
+        frames_processed=5,
+        person_count=1,
+        vehicle_count=0,
+        pet_count=0,
+        other_count=0,
+        weighted_activity_score=3.0,
+        window_start_ts=2000.0,
+    )
+    current_win = ActivityWindow(
+        window_index=1,
+        start_offset_sec=20,
+        duration_sec=20,
+        frames_processed=6,
+        person_count=1,
+        vehicle_count=0,
+        pet_count=0,
+        other_count=0,
+        weighted_activity_score=3.0,
+        window_start_ts=2020.0,
+    )
+    pipeline._buffered_windows.append(buffered_win)
+    pipeline.flush_activity_window(current_win)
+
+    mock_db.ping.assert_called_once_with(reconnect=True)
+    assert pipeline._buffered_windows == []
+    assert pipeline.dropped_activity_windows == 0
+    assert mock_cursor.execute.call_count == 5
+
+    # 3. Stale (>= 60s) or closed connection triggers proactive ping before query
+    mock_db.ping.reset_mock()
+    mock_cursor.execute.side_effect = None
+    mock_cursor.fetchone.return_value = {"id": 99, "start_ts": 3000.0}
+    mono_now["t"] = 165.0
+    assert pipeline._resolve_active_recording_id(timestamp=3005.0) == 99
+    mock_db.ping.assert_called_once_with(reconnect=True)
+
+    mock_db.ping.reset_mock()
+    mock_db.open = False
+    mono_now["t"] = 166.0
+    assert pipeline._resolve_active_recording_id(timestamp=3020.0) == 99
+    mock_db.ping.assert_called_once_with(reconnect=True)

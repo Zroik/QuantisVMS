@@ -9,7 +9,10 @@
           <h2>{{ i18n.t("cfg.security.cardTitle") }}</h2>
           <p>{{ i18n.t("cfg.security.cardDesc") }}</p>
         </div>
-        <span class="pill">{{ i18n.t("cfg.security.auditActiveBadge") }}</span>
+        <div class="q-own-group">
+          <Badge variant="success">{{ i18n.t("cfg.ownership.liveRuntime") }}</Badge>
+          <span class="pill">{{ i18n.t("cfg.security.auditActiveBadge") }}</span>
+        </div>
       </div>
 
       <div class="q-two-col">
@@ -26,6 +29,7 @@
       <div class="q-ro-strip">
         <div><small>{{ i18n.t("cfg.security.credentialCipher") }}</small><b class="mono">AES-256-GCM</b></div>
         <div><small>{{ i18n.t("cfg.security.auditStorage") }}</small><b>{{ i18n.t("cfg.security.mysqlPersistent") }}</b></div>
+        <Badge variant="secondary">{{ i18n.t("cfg.ownership.deploymentManaged") }}</Badge>
       </div>
     </article>
 
@@ -80,10 +84,10 @@
         <table class="q-table">
           <thead>
             <tr>
-              <th>{{ i18n.t("cfg.security.colTime") }}</th>
-              <th>{{ i18n.t("cfg.security.colUser") }}</th>
-              <th>{{ i18n.t("cfg.security.colAction") }}</th>
-              <th>{{ i18n.t("cfg.security.colTarget") }}</th>
+              <th scope="col">{{ i18n.t("cfg.security.colTime") }}</th>
+              <th scope="col">{{ i18n.t("cfg.security.colUser") }}</th>
+              <th scope="col">{{ i18n.t("cfg.security.colAction") }}</th>
+              <th scope="col">{{ i18n.t("cfg.security.colTarget") }}</th>
             </tr>
           </thead>
           <tbody>
@@ -116,6 +120,7 @@
 
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
+import Badge from "../../../components/ui/Badge.vue";
 import ConfirmDialog from "../../../components/ui/ConfirmDialog.vue";
 import { useI18n } from "../../../i18n/index.js";
 import { useSystemConfig } from "../../../modules/config/useSystemConfig.js";
@@ -217,7 +222,8 @@ onMounted(() => void loadAuditLogs());
 .q-field { display: grid; gap: 6px; }
 .q-field label { font-size: var(--fs-xs); font-weight: 600; color: var(--mu); }
 .q-input { width: 100%; min-height: 44px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--raised); color: var(--tx); }
-.q-ro-strip { margin-top: 14px; display: flex; gap: 24px; flex-wrap: wrap; padding: 12px 14px; border-radius: 14px; border: 1px solid var(--line); background: var(--raised); }
+.q-ro-strip { margin-top: 14px; display: flex; align-items: center; justify-content: space-between; gap: 24px; flex-wrap: wrap; padding: 12px 14px; border-radius: 14px; border: 1px solid var(--line); background: var(--raised); }
+.q-own-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .q-ro-strip small { display: block; font-size: var(--fs-xs); color: var(--mu); }
 .q-pass-actions { display: flex; align-items: flex-end; }
 .q-msg { margin-top: 10px; font-size: var(--fs-sm); font-weight: 600; }

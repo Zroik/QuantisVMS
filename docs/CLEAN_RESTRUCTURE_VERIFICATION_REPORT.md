@@ -2,6 +2,8 @@
 
 **Verification report** · 2026-11-03 · Host `192.168.100.29` (Windows 11 + WSL2 Ubuntu 24.04)
 
+> **Archival Notice (Historical Baseline — 2026-11-03):** This document is preserved as a historical verification snapshot from `2026-11-03`. It no longer reflects the current active dashboard route table: per Decision `D-010` (`2026-11-18`), `/vmaf` (`VmafTelemetryView.vue`) was subsequently restored as a first-class authenticated route and navigation item under `AppLayout` (`apps/web-dashboard/src/router/index.ts`, `apps/web-dashboard/src/components/AppLayout.vue`). See `docs/ARCHITECTURE.md` and `docs/VERSIONS.md` for current routes and model configuration.
+
 ---
 
 ## 1. Verdict

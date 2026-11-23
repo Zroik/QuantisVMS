@@ -76,6 +76,7 @@
               @pointerleave="dir.isCenter ? undefined : handlePointerLeave()"
               @pointercancel="dir.isCenter ? undefined : handlePointerStop()"
               @click="dir.isCenter ? stopPtz() : undefined"
+              @blur="handlePointerStop"
               @keydown.enter.prevent="dir.isCenter ? stopPtz() : startPtz(dir.x, dir.y)"
               @keyup.enter="dir.isCenter ? undefined : handlePointerStop()"
               @keydown.space.prevent="dir.isCenter ? stopPtz() : startPtz(dir.x, dir.y)"
@@ -105,8 +106,11 @@
               @pointerup="handlePointerStop"
               @pointerleave="handlePointerLeave"
               @pointercancel="handlePointerStop"
+              @blur="handlePointerStop"
               @keydown.enter.prevent="startZoom(-0.5)"
               @keyup.enter="handlePointerStop"
+              @keydown.space.prevent="startZoom(-0.5)"
+              @keyup.space="handlePointerStop"
             >
               <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M20 12H4" /></svg>
               {{ t('onvifCtrl.zoomOut') }}
@@ -118,8 +122,11 @@
               @pointerup="handlePointerStop"
               @pointerleave="handlePointerLeave"
               @pointercancel="handlePointerStop"
+              @blur="handlePointerStop"
               @keydown.enter.prevent="startZoom(0.5)"
               @keyup.enter="handlePointerStop"
+              @keydown.space.prevent="startZoom(0.5)"
+              @keyup.space="handlePointerStop"
             >
               <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4" /></svg>
               {{ t('onvifCtrl.zoomIn') }}
@@ -140,9 +147,16 @@
           <span class="text-[11px] text-zinc-600 dark:text-zinc-300 font-mono">{{ imagingForm.irCutFilter }}</span>
         </div>
 
-        <div class="grid grid-cols-3 gap-1.5 p-1 rounded-lg bg-zinc-200/70 dark:bg-zinc-950 border border-zinc-300 dark:border-zinc-800">
+        <div
+          class="grid grid-cols-3 gap-1.5 p-1 rounded-lg bg-zinc-200/70 dark:bg-zinc-950 border border-zinc-300 dark:border-zinc-800"
+          role="radiogroup"
+          :aria-label="t('onvifCtrl.irCutHeading')"
+        >
           <button
             type="button"
+            role="radio"
+            :aria-checked="imagingForm.irCutFilter === 'AUTO'"
+            :tabindex="imagingForm.irCutFilter === 'AUTO' ? 0 : -1"
             class="min-h-[38px] py-1.5 px-2 rounded text-xs font-semibold transition"
             :class="imagingForm.irCutFilter === 'AUTO' ? 'bg-[#1d5bbf] text-white' : 'text-zinc-700 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-zinc-100'"
             @click="setIrCut('AUTO')"
@@ -151,6 +165,9 @@
           </button>
           <button
             type="button"
+            role="radio"
+            :aria-checked="imagingForm.irCutFilter === 'ON'"
+            :tabindex="imagingForm.irCutFilter === 'ON' ? 0 : -1"
             class="min-h-[38px] py-1.5 px-2 rounded text-xs font-semibold transition flex items-center justify-center gap-1.5"
             :class="imagingForm.irCutFilter === 'ON' ? 'bg-[#9e4800] text-white' : 'text-zinc-700 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-zinc-100'"
             @click="setIrCut('ON')"
@@ -160,6 +177,9 @@
           </button>
           <button
             type="button"
+            role="radio"
+            :aria-checked="imagingForm.irCutFilter === 'OFF'"
+            :tabindex="imagingForm.irCutFilter === 'OFF' ? 0 : -1"
             class="min-h-[38px] py-1.5 px-2 rounded text-xs font-semibold transition flex items-center justify-center gap-1.5"
             :class="imagingForm.irCutFilter === 'OFF' ? 'bg-[#1d5bbf] text-white' : 'text-zinc-700 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-zinc-100'"
             @click="setIrCut('OFF')"

@@ -3,6 +3,7 @@ import type { Queue } from "bullmq";
 import type { Redis } from "ioredis";
 import fs from "node:fs/promises";
 import { enqueueRecording } from "./enqueue.js";
+import { resolveDefaultStorageRoot } from "../config/storage-dirs.js";
 
 export interface DiskUsage {
   totalBytes: number;
@@ -16,6 +17,14 @@ export interface WatermarkResult {
   usagePct: number;
   enqueuedCount: number;
   alertEmitted: boolean;
+}
+
+export interface DiskAdmissionResult {
+  allowed: boolean;
+  level: "normal" | "high" | "critical";
+  usagePct: number;
+  criticalWatermark: number;
+  highWatermark: number;
 }
 
 /**
@@ -147,5 +156,63 @@ export async function evaluateDiskWatermark(
   }
 
   return { level, usagePct, enqueuedCount, alertEmitted };
+}
+
+export async function checkDiskAdmission(
+  pool: Pool,
+  dataDir?: string
+): Promise<DiskAdmissionResult> {
+  let highWatermarkPct: number | undefined;
+  let criticalWatermarkPct: number | undefined;
+
+  try {
+    const [rows] = await pool.query<any[]>(
+      "SELECT config_value FROM system_config WHERE config_key = 'storage' LIMIT 1"
+    );
+    if (rows.length > 0 && rows[0].config_value) {
+      const parsed =
+        typeof rows[0].config_value === "string"
+          ? JSON.parse(rows[0].config_value)
+          : rows[0].config_value;
+      if (parsed?.highWatermarkPct != null && Number.isFinite(Number(parsed.highWatermarkPct))) {
+        highWatermarkPct = Number(parsed.highWatermarkPct);
+      }
+      if (
+        parsed?.criticalWatermarkPct != null &&
+        Number.isFinite(Number(parsed.criticalWatermarkPct))
+      ) {
+        criticalWatermarkPct = Number(parsed.criticalWatermarkPct);
+      }
+    }
+  } catch {
+    // Fall back to env/default thresholds when system_config is unavailable.
+  }
+
+  const { highWatermark, criticalWatermark } = resolveWatermarkThresholds({
+    highWatermarkPct,
+    criticalWatermarkPct,
+  });
+  const resolvedDataDir = dataDir || resolveDefaultStorageRoot();
+  const usage = await getDiskUsage(resolvedDataDir);
+  const usagePct = usage.usagePct;
+
+  if (!Number.isFinite(usagePct) || usagePct >= criticalWatermark) {
+    return {
+      allowed: false,
+      level: "critical",
+      usagePct,
+      criticalWatermark,
+      highWatermark,
+    };
+  }
+
+  const level = usagePct >= highWatermark ? "high" : "normal";
+  return {
+    allowed: true,
+    level,
+    usagePct,
+    criticalWatermark,
+    highWatermark,
+  };
 }
 

@@ -1,14 +1,30 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
 import { setActivePinia, createPinia } from "pinia";
 import { useThemeStore } from "./stores/theme.js";
 import { useAuthStore } from "./stores/auth.js";
 import { useTelemetryStore } from "./stores/telemetry.js";
 import { normalizeDetectionBox } from "./stores/socket.js";
 
+const socketHandlers = new Map<string, (...args: any[]) => void>();
+const mockSocket = {
+  on: vi.fn((event: string, cb: (...args: any[]) => void) => {
+    socketHandlers.set(event, cb);
+  }),
+  emit: vi.fn(),
+  connect: vi.fn(),
+  disconnect: vi.fn(),
+};
+
+vi.mock("socket.io-client", () => ({
+  io: vi.fn(() => mockSocket),
+}));
+
 describe("Pinia Dashboard Stores", () => {
   beforeEach(() => {
     setActivePinia(createPinia());
     localStorage.clear();
+    socketHandlers.clear();
+    vi.clearAllMocks();
   });
 
   describe("Theme Store (Spec §11 - Light/Dark & Manual Toggle)", () => {
@@ -24,6 +40,20 @@ describe("Pinia Dashboard Stores", () => {
 
       themeStore.toggleTheme();
       expect(themeStore.theme).toBe("light");
+    });
+
+    it("synchronizes dataset.theme, dataset.themeSetting, and colorScheme", () => {
+      const themeStore = useThemeStore();
+      themeStore.applyTheme("dark");
+      expect(document.documentElement.dataset.theme).toBe("dark");
+      expect(document.documentElement.dataset.themeSetting).toBe("dark");
+      expect(document.documentElement.style.colorScheme).toBe("dark");
+      expect(document.documentElement.classList.contains("dark")).toBe(true);
+
+      themeStore.applyTheme("system");
+      expect(themeStore.setting).toBe("system");
+      expect(document.documentElement.dataset.themeSetting).toBe("system");
+      expect(localStorage.getItem("vms_theme_mode")).toBe("system");
     });
 
     it("uses exact center of the theme button as animation coordinate, not the mouse cursor position", async () => {
@@ -91,6 +121,71 @@ describe("Pinia Dashboard Stores", () => {
       expect(authStore.token).toBeNull();
       expect(authStore.isAuthenticated).toBe(false);
     });
+
+    it("accepts a valid access token on cold refresh when token.value is null", async () => {
+      const authStore = useAuthStore();
+      expect(authStore.token).toBeNull();
+
+      const mockTransport = async () =>
+        new Response(JSON.stringify({ accessToken: "cold-restored-jwt", expiresIn: 900 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+
+      const ok = await authStore.refreshAccessToken(mockTransport);
+      expect(ok).toBe(true);
+      expect(authStore.token).toBe("cold-restored-jwt");
+      expect(authStore.isAuthenticated).toBe(true);
+    });
+
+    it("clears auth and returns false when refresh 200 OK omits accessToken", async () => {
+      const authStore = useAuthStore();
+      authStore.setTokens("stale-token");
+
+      const mockTransport = async () =>
+        new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+
+      const ok = await authStore.refreshAccessToken(mockTransport);
+      expect(ok).toBe(false);
+      expect(authStore.token).toBeNull();
+      expect(authStore.isAuthenticated).toBe(false);
+    });
+
+    it("discards late cold refresh response when logout() runs while refresh is in flight", async () => {
+      const authStore = useAuthStore();
+      expect(authStore.token).toBeNull();
+
+      let resolveRefresh!: (res: Response) => void;
+      const delayedTransport = () =>
+        new Promise<Response>((resolve) => {
+          resolveRefresh = resolve;
+        });
+
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = (async () => new Response("{}", { status: 200 })) as any;
+
+      try {
+        const refreshPending = authStore.refreshAccessToken(delayedTransport);
+        await authStore.logout();
+
+        resolveRefresh(
+          new Response(JSON.stringify({ accessToken: "late-jwt" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        );
+
+        const ok = await refreshPending;
+        expect(ok).toBe(false);
+        expect(authStore.token).toBeNull();
+        expect(authStore.isAuthenticated).toBe(false);
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    });
   });
 
   describe("Socket detection wire contract", () => {
@@ -110,28 +205,76 @@ describe("Pinia Dashboard Stores", () => {
   });
 
   describe("Telemetry Store (Spec §8)", () => {
-    it("adds and buffers probe steps with FIFO cap", () => {
+    it("buffers live hardware telemetry history with 30-sample FIFO cap and omits VMAF probe state", () => {
       const telemetryStore = useTelemetryStore();
-      expect(telemetryStore.probeSteps.length).toBe(0);
+      expect("probeSteps" in telemetryStore).toBe(false);
+      expect("fetchVmafProbes" in telemetryStore).toBe(false);
+      expect("triggerManualProbe" in telemetryStore).toBe(false);
 
-      telemetryStore.addProbeStep({
-        recording_id: 1,
-        chunk_index: 0,
-        iteration: 1,
-        cq: 32,
-        vmaf_mean: 84.5,
-        vmaf_p25: 80.2,
-        backend: "cuda",
-        duration_ms: 120,
+      for (let i = 1; i <= 35; i++) {
+        telemetryStore.applyLiveHwStats({
+          queue: { queued: i, probing: 1, encoding: 0, verifying: 0 },
+          savings: { totalRawBytes: 1000, totalCompressedBytes: 400, savingsPct: 60 },
+          hardware: {
+            cpuPercent: i,
+            gpuUtil: i * 2,
+            vramUsedMb: 1024,
+            network: { totalIngestMbps: 5.25, totalReceivedBytes: 1024, streams: [] },
+          },
+        });
+      }
+
+      expect(telemetryStore.historyCpu.length).toBe(30);
+      expect(telemetryStore.historyCpu[0]).toBe(6);
+      expect(telemetryStore.historyCpu[29]).toBe(35);
+      expect(telemetryStore.historyGpu.length).toBe(30);
+      expect(telemetryStore.historyVram.length).toBe(30);
+      expect(telemetryStore.historyNet.length).toBe(30);
+      expect(telemetryStore.queueStatus).toEqual({ queued: 35, probing: 1, encoding: 0, verifying: 0 });
+      expect(telemetryStore.savingsSummary).toEqual({
+        totalRawBytes: 1000,
+        totalCompressedBytes: 400,
+        savingsPct: 60,
       });
-
-      expect(telemetryStore.probeSteps.length).toBe(1);
-      expect(telemetryStore.probeSteps[0].cq).toBe(32);
-      expect(telemetryStore.probeSteps[0].vmaf_mean).toBe(84.5);
-      expect(telemetryStore.probeSteps[0].received_at).toBeDefined();
     });
 
-    it("clears cameras, telemetry, socket progress, and config draft state on clearAuth()", async () => {
+    it("registers recording, AI, alert, and hardware socket listeners without VMAF probe listeners", async () => {
+      const { useSocketStore } = await import("./stores/socket.js");
+      const authStore = useAuthStore();
+      authStore.setTokens("socket-jwt");
+
+      const socketStore = useSocketStore();
+      const telemetryStore = useTelemetryStore();
+      expect("vmafProgress" in socketStore).toBe(false);
+
+      socketStore.connect();
+
+      expect(socketHandlers.has("transcode:probe_step")).toBe(false);
+      expect(socketHandlers.has("vmaf:progress")).toBe(false);
+      expect(socketHandlers.has("recording:status")).toBe(true);
+      expect(socketHandlers.has("ai:detections")).toBe(true);
+      expect(socketHandlers.has("system:alert")).toBe(true);
+      expect(socketHandlers.has("ai:class_state")).toBe(true);
+      expect(socketHandlers.has("hw:stats")).toBe(true);
+
+      socketHandlers.get("recording:status")?.({ recording_id: 42, status: "ENCODING" });
+      expect(socketStore.recordingStatusUpdates[42]).toBe("ENCODING");
+
+      socketHandlers.get("ai:detections")?.({
+        camera_id: 7,
+        boxes: [{ cls: 0, conf: 0.9, x1: 0.1, y1: 0.1, x2: 0.4, y2: 0.4 }],
+      });
+      expect(socketStore.cameraDetections[7]?.boxes).toHaveLength(1);
+
+      socketHandlers.get("system:alert")?.({ level: "warn", type: "disk_high", message: "High disk" });
+      expect(socketStore.systemAlerts[0]?.message).toBe("High disk");
+
+      socketHandlers.get("hw:stats")?.({ hardware: { cpuPercent: 18, gpuUtil: 22, vramUsedMb: 2048 } });
+      expect(telemetryStore.hwStats.cpuPercent).toBe(18);
+      expect(telemetryStore.isStale).toBe(false);
+    });
+
+    it("clears cameras, telemetry, socket state, and config draft state on clearAuth()", async () => {
       const { useCamerasStore } = await import("./stores/cameras.js");
       const { useSocketStore } = await import("./stores/socket.js");
       const { useSystemConfig } = await import("./modules/config/useSystemConfig.js");
@@ -144,27 +287,101 @@ describe("Pinia Dashboard Stores", () => {
 
       authStore.setTokens("session-token");
       camerasStore.cameras = [{ id: 9, name: "Vault Cam" } as any];
-      telemetryStore.addProbeStep({
-        recording_id: 99,
-        chunk_index: 0,
-        iteration: 1,
-        cq: 28,
-        vmaf_mean: 88,
-        vmaf_p25: 84,
-        backend: "cuda",
-        duration_ms: 50,
+      telemetryStore.applyLiveHwStats({
+        queue: { queued: 3, probing: 1, encoding: 0, verifying: 0 },
+        savings: { totalRawBytes: 500, totalCompressedBytes: 250, savingsPct: 50 },
+        hardware: { cpuPercent: 25, gpuUtil: 40, vramUsedMb: 1024 },
       });
-      socketStore.vmafProgress[99] = { recording_id: 99, percent: 42 };
+      socketStore.recordingStatusUpdates[99] = "PROBING";
       sysCfg.isLoaded.value = true;
       sysCfg.lastError.value = "Admin role required";
 
       authStore.clearAuth();
 
       expect(camerasStore.cameras).toEqual([]);
-      expect(telemetryStore.probeSteps).toEqual([]);
-      expect(socketStore.vmafProgress).toEqual({});
+      expect(telemetryStore.historyCpu).toEqual([]);
+      expect(telemetryStore.historyGpu).toEqual([]);
+      expect(telemetryStore.queueStatus).toEqual({ queued: 0, probing: 0, encoding: 0, verifying: 0 });
+      expect(telemetryStore.savingsSummary).toEqual({
+        totalRawBytes: 0,
+        totalCompressedBytes: 0,
+        savingsPct: 0,
+      });
+      expect(telemetryStore.isStale).toBe(true);
+      expect(socketStore.recordingStatusUpdates).toEqual({});
       expect(sysCfg.isLoaded.value).toBe(false);
       expect(sysCfg.lastError.value).toBeNull();
+    });
+
+    it("prevents delayed /api/auth/me or refresh from reinstating credentials after logout", async () => {
+      const authStore = useAuthStore();
+      authStore.setTokens("active-token");
+
+      let resolveMe!: (val: any) => void;
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = ((input: any) => {
+        const url = String(input);
+        if (url === "/api/auth/me") {
+          return new Promise((resolve) => {
+            resolveMe = () => {
+              resolve(
+                new Response(
+                  JSON.stringify({ user: { id: 1, username: "admin", role: "admin" } }),
+                  { status: 200 }
+                )
+              );
+            };
+          });
+        }
+        if (url === "/api/auth/logout") {
+          return Promise.resolve(new Response("{}", { status: 200 }));
+        }
+        return Promise.resolve(new Response("{}", { status: 200 }));
+      }) as any;
+
+      try {
+        const fetchUserPromise = authStore.fetchCurrentUser();
+        // User logs out while fetchCurrentUser is in flight
+        await authStore.logout();
+        expect(authStore.isAuthenticated).toBe(false);
+        expect(authStore.token).toBeNull();
+        expect(authStore.user).toBeNull();
+
+        // Late response arrives
+        resolveMe(null);
+        await fetchUserPromise;
+
+        // Credentials must NOT be reinstated
+        expect(authStore.token).toBeNull();
+        expect(authStore.user).toBeNull();
+        expect(authStore.isAuthenticated).toBe(false);
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    });
+
+    it("marks telemetry as stale and clears detections when socket disconnects", async () => {
+      const { useSocketStore } = await import("./stores/socket.js");
+      const socketStore = useSocketStore();
+      const telemetryStore = useTelemetryStore();
+
+      telemetryStore.applyLiveHwStats({
+        hardware: { cpuPercent: 25, gpuUtil: 10, vramUsedMb: 500 },
+      });
+      expect(telemetryStore.isStale).toBe(false);
+      expect(telemetryStore.lastReceivedAt).not.toBeNull();
+
+      socketStore.cameraDetections[1] = {
+        cameraId: 1,
+        timestamp: Date.now(),
+        boxes: [],
+      };
+      expect(socketStore.cameraDetections[1]).toBeDefined();
+
+      socketStore.disconnect();
+
+      expect(telemetryStore.isStale).toBe(true);
+      expect(socketStore.cameraDetections).toEqual({});
     });
   });
 });

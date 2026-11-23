@@ -2,43 +2,8 @@ import { defineStore } from "pinia";
 import { ref } from "vue";
 import { useAuthStore, onAuthCleared } from "./auth.js";
 import { apiClient } from "../services/apiClient.js";
-import { t } from "../i18n/index.js";
 
 const apiFetch = (input: RequestInfo | URL, init?: RequestInit) => apiClient.rawFetch(input, init);
-
-export interface ProbeStep {
-  recording_id: number;
-  chunk_index: number;
-  iteration: number;
-  cq: number;
-  vmaf_mean: number;
-  vmaf_p25: number;
-  backend: string;
-  duration_ms: number;
-  received_at?: number;
-}
-
-export interface HistoricalProbeLog {
-  id: number;
-  recording_id: number;
-  camera_id: number;
-  camera_name: string;
-  iteration_num: number;
-  tested_cq: number;
-  sample_vmaf_mean: number;
-  sample_vmaf_p25: number;
-  backend: string;
-  duration_ms: number;
-  created_at: string;
-}
-
-export interface VmafCurvePoint {
-  cq: number;
-  vmaf: number;
-  vmaf_p25: number;
-  sample_count: number;
-  gateMet: boolean;
-}
 
 export interface DiskBreakdown {
   rawBytes: number;
@@ -99,7 +64,6 @@ export interface HardwareStats {
 
 export const useTelemetryStore = defineStore("telemetry", () => {
   const authStore = useAuthStore();
-  const probeSteps = ref<ProbeStep[]>([]);
   const queueStatus = ref<{
     queued: number;
     probing: number;
@@ -168,51 +132,28 @@ export const useTelemetryStore = defineStore("telemetry", () => {
   const historyVram = ref<number[]>([]);
   const historyNet = ref<number[]>([]);
 
-  const historicalProbes = ref<HistoricalProbeLog[]>([]);
-  const curvePoints = ref<VmafCurvePoint[]>([]);
-  const isTriggeringProbe = ref<boolean>(false);
+  const isStale = ref<boolean>(false);
+  const lastReceivedAt = ref<number | null>(null);
+
+  const markStale = () => {
+    isStale.value = true;
+  };
 
   onAuthCleared(() => {
-    probeSteps.value = [];
-    historicalProbes.value = [];
-    curvePoints.value = [];
     historyCpu.value = [];
     historyGpu.value = [];
     historyVram.value = [];
     historyNet.value = [];
     queueStatus.value = { queued: 0, probing: 0, encoding: 0, verifying: 0 };
     savingsSummary.value = { totalRawBytes: 0, totalCompressedBytes: 0, savingsPct: 0 };
+    isStale.value = true;
+    lastReceivedAt.value = null;
   });
-
-  const addProbeStep = (step: ProbeStep) => {
-    probeSteps.value.unshift({
-      ...step,
-      received_at: Date.now(),
-    });
-    if (probeSteps.value.length > 100) {
-      probeSteps.value.pop();
-    }
-
-    historicalProbes.value.unshift({
-      id: Date.now(),
-      recording_id: step.recording_id,
-      camera_id: 0,
-      camera_name: `#${step.recording_id}`,
-      iteration_num: step.iteration,
-      tested_cq: step.cq,
-      sample_vmaf_mean: step.vmaf_mean,
-      sample_vmaf_p25: step.vmaf_p25,
-      backend: step.backend,
-      duration_ms: step.duration_ms,
-      created_at: new Date().toISOString(),
-    });
-    if (historicalProbes.value.length > 100) {
-      historicalProbes.value.pop();
-    }
-  };
 
   function applyLiveHwStats(data: any): void {
     if (!data) return;
+    isStale.value = false;
+    lastReceivedAt.value = Date.now();
     if (data.queue) queueStatus.value = data.queue;
     if (data.savings) savingsSummary.value = data.savings;
     const hw = data.hardware ?? data;
@@ -247,47 +188,6 @@ export const useTelemetryStore = defineStore("telemetry", () => {
     }
   }
 
-  const fetchVmafProbes = async (cameraId?: number) => {
-    if (!authStore.token) return;
-    try {
-      const url = cameraId ? `/api/stats/vmaf-probes?cameraId=${cameraId}` : "/api/stats/vmaf-probes";
-      const res = await apiFetch(url);
-      if (res.ok) {
-        const data = await res.json();
-        if (data.probes) historicalProbes.value = data.probes;
-        if (data.curve) curvePoints.value = data.curve;
-        if (data.queue) queueStatus.value = data.queue;
-      }
-    } catch {
-      // Ignore transient network errors
-    }
-  };
-
-  const triggerManualProbe = async (cameraId?: number): Promise<{ ok: boolean; message: string }> => {
-    if (!authStore.token) return { ok: false, message: t("vmaf.probeFailed") };
-    isTriggeringProbe.value = true;
-    try {
-      const res = await apiFetch("/api/stats/trigger-probe", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cameraId }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok) {
-        setTimeout(() => {
-          void fetchVmafProbes(cameraId);
-          void fetchStats();
-        }, 1000);
-        return { ok: true, message: data.message || t("vmaf.probeTriggered") };
-      }
-      return { ok: false, message: data.error || t("vmaf.probeFailed") };
-    } catch (err: any) {
-      return { ok: false, message: err?.message || t("vmaf.probeFailed") };
-    } finally {
-      isTriggeringProbe.value = false;
-    }
-  };
-
   const fetchStats = async () => {
     if (!authStore.token) return;
     try {
@@ -302,10 +202,6 @@ export const useTelemetryStore = defineStore("telemetry", () => {
   };
 
   return {
-    probeSteps,
-    historicalProbes,
-    curvePoints,
-    isTriggeringProbe,
     queueStatus,
     savingsSummary,
     hwStats,
@@ -313,10 +209,10 @@ export const useTelemetryStore = defineStore("telemetry", () => {
     historyGpu,
     historyVram,
     historyNet,
-    addProbeStep,
+    isStale,
+    lastReceivedAt,
+    markStale,
     applyLiveHwStats,
-    fetchVmafProbes,
-    triggerManualProbe,
     fetchStats,
   };
 });

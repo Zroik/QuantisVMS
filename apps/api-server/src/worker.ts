@@ -2,19 +2,48 @@ import dotenv from "dotenv";
 import path from "node:path";
 import { getDbPool, closeDbPool } from "./db/connection.js";
 import { getRedisClient, getRedisSubClient, closeRedisClients } from "./redis/client.js";
+import { handleConfigChangedInvalidation, systemConfigStore } from "./config/store.js";
 import { assertSecureConfig } from "./config/validate.js";
 import {
   createTranscodeWorker,
   createTranscodeQueue,
   runSchedulerTick,
+  cleanupOrphanedScratchDirs,
 } from "./transcode/worker.js";
-import { cleanupOrphanedConsolidatorFiles } from "./transcode/consolidator.js";
+import { cleanupOrphanedConsolidatorFiles, reconcileConsolidatorJournals } from "./transcode/consolidator.js";
 import { killActiveProcesses } from "./transcode/media-runner.js";
 import { closeTranscodeQueue } from "./transcode/queue-singleton.js";
 
 dotenv.config({ path: path.resolve(process.cwd(), ".env"), quiet: true });
 dotenv.config({ path: path.resolve(process.cwd(), "../.env"), quiet: true });
 dotenv.config({ path: path.resolve(process.cwd(), "../../.env"), quiet: true });
+
+export function applyTranscodeWorkerConfigChanged(
+  message: string,
+  worker: { concurrency: number },
+  currentTickMs: number
+): number | null {
+  try {
+    const payload = JSON.parse(message);
+    const perf = payload?.performance ?? payload?.config?.performance;
+    if (!perf || typeof perf !== "object") return null;
+    if (perf.transcodeWorkers != null) {
+      const nextWorkers = Number(perf.transcodeWorkers);
+      if (Number.isInteger(nextWorkers) && nextWorkers >= 1 && nextWorkers <= 8 && worker.concurrency !== nextWorkers) {
+        worker.concurrency = nextWorkers;
+        console.log(`[Transcode Worker] Updated BullMQ concurrency to ${nextWorkers}`);
+      }
+    }
+    if (perf.schedulerTickSec != null) {
+      const nextTickMs = Math.round(Number(perf.schedulerTickSec) * 1000);
+      if (Number.isFinite(nextTickMs) && nextTickMs >= 5000 && nextTickMs <= 300_000 && nextTickMs !== currentTickMs) {
+        console.log(`[Transcode Worker] Updated scheduler tick interval to ${nextTickMs / 1000}s`);
+        return nextTickMs;
+      }
+    }
+  } catch { }
+  return null;
+}
 
 export async function startWorker() {
   assertSecureConfig(process.env, { mysql: true, redis: true });
@@ -24,7 +53,10 @@ export async function startWorker() {
   const redisSub = getRedisSubClient();
 
   let concurrency = Math.max(1, Math.min(8, Number(process.env.TRANSCODE_CONCURRENCY) || 1));
-  let schedulerIntervalMs = Math.max(5000, Number(process.env.SCHEDULER_INTERVAL_MS) || 15000);
+  let schedulerIntervalMs = Math.min(
+    300_000,
+    Math.max(5000, Number(process.env.SCHEDULER_INTERVAL_MS) || 15000)
+  );
 
   try {
     const [perfRows] = await pool.query<any[]>(
@@ -61,9 +93,25 @@ export async function startWorker() {
   let tickInProgress = false;
   let timerId: NodeJS.Timeout | null = null;
 
+  const startupScratchDir =
+    process.env.TRANSCODE_SCRATCH_DIR?.trim() || path.join(dataDir, "tmp");
+
   try {
-    await cleanupOrphanedConsolidatorFiles(dataDir);
-  } catch {}
+    await reconcileConsolidatorJournals(pool, dataDir);
+  } catch { }
+
+  try {
+    await cleanupOrphanedConsolidatorFiles(dataDir, undefined, {
+      scratchDir: startupScratchDir,
+    });
+  } catch { }
+
+  try {
+    await cleanupOrphanedScratchDirs(pool, startupScratchDir);
+    if (path.resolve(startupScratchDir) !== path.resolve(path.join(dataDir, "tmp"))) {
+      await cleanupOrphanedScratchDirs(pool, path.join(dataDir, "tmp"));
+    }
+  } catch { }
 
   const runTickSafely = async () => {
     if (isShuttingDown || tickInProgress) return;
@@ -97,26 +145,12 @@ export async function startWorker() {
   });
   redisSub.on("message", (channel, message) => {
     if (channel !== "system:config_changed" || isShuttingDown) return;
-    try {
-      const payload = JSON.parse(message);
-      const perf = payload?.performance ?? payload?.config?.performance;
-      if (!perf || typeof perf !== "object") return;
-      if (perf.transcodeWorkers != null) {
-        const nextWorkers = Number(perf.transcodeWorkers);
-        if (Number.isInteger(nextWorkers) && nextWorkers >= 1 && nextWorkers <= 8 && worker.concurrency !== nextWorkers) {
-          worker.concurrency = nextWorkers;
-          console.log(`[Transcode Worker] Updated BullMQ concurrency to ${nextWorkers}`);
-        }
-      }
-      if (perf.schedulerTickSec != null) {
-        const nextTickMs = Math.round(Number(perf.schedulerTickSec) * 1000);
-        if (Number.isFinite(nextTickMs) && nextTickMs >= 5000 && nextTickMs <= 300_000 && nextTickMs !== schedulerIntervalMs) {
-          schedulerIntervalMs = nextTickMs;
-          scheduleNext();
-          console.log(`[Transcode Worker] Updated scheduler tick interval to ${schedulerIntervalMs / 1000}s`);
-        }
-      }
-    } catch {}
+    handleConfigChangedInvalidation(systemConfigStore, message);
+    const nextTickMs = applyTranscodeWorkerConfigChanged(message, worker, schedulerIntervalMs);
+    if (nextTickMs !== null) {
+      schedulerIntervalMs = nextTickMs;
+      scheduleNext();
+    }
   });
 
   const shutdown = async () => {
@@ -128,8 +162,8 @@ export async function startWorker() {
       timerId = null;
     }
     killActiveProcesses();
-    await worker.close().catch(() => {});
-    await queue.close().catch(() => {});
+    await worker.close().catch(() => { });
+    await queue.close().catch(() => { });
     await closeTranscodeQueue();
     await closeDbPool();
     await closeRedisClients();

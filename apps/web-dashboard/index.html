@@ -3,8 +3,27 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Quantis</title>
+    <meta name="color-scheme" content="dark light" />
+    <title>Quantis VMS</title>
     <link rel="icon" type="image/png" href="/quantis-symbol.png" />
+    <script>
+      (function() {
+        try {
+          var stored = localStorage.getItem("vms_theme_mode") || localStorage.getItem("vms_theme");
+          var mql = window.matchMedia("(prefers-color-scheme: dark)");
+          var resolved = (stored === "dark" || stored === "light") ? stored : (mql.matches ? "dark" : "light");
+          var root = document.documentElement;
+          root.dataset.theme = resolved;
+          root.dataset.themeSetting = stored || "system";
+          root.style.colorScheme = resolved;
+          if (resolved === "dark") {
+            root.classList.add("dark");
+          } else {
+            root.classList.remove("dark");
+          }
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body class="min-h-screen antialiased transition-colors duration-150" style="background:var(--bg);color:var(--text);font-family:var(--sans)">
     <div id="app"></div>

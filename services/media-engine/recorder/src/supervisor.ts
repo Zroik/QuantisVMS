@@ -68,7 +68,14 @@ export function parseTimestampFromFilename(filename: string): Date | null {
   );
 }
 
-const MAX_KNOWN_FILES = 512;
+function isTrackableSegmentFilename(filename: string): boolean {
+  return Boolean(
+    filename &&
+      filename.endsWith(".mp4") &&
+      !filename.includes("_merged") &&
+      !filename.startsWith(".")
+  );
+}
 
 /**
  * FFmpeg Supervisor for camera fragmented MP4 segmentation (Spec §8.1, §9.2, Gates G3.6, G3.7).
@@ -101,16 +108,6 @@ export class FFmpegSupervisor extends EventEmitter {
     return next;
   }
 
-  private pruneKnownFiles(): void {
-    if (this.knownFiles.size <= MAX_KNOWN_FILES) return;
-    for (const candidate of this.knownFiles) {
-      if (this.knownFiles.size <= MAX_KNOWN_FILES) break;
-      if (candidate !== this.currentSegmentPath) {
-        this.knownFiles.delete(candidate);
-      }
-    }
-  }
-
   constructor(public readonly config: SupervisorConfig) {
     super();
   }
@@ -124,13 +121,21 @@ export class FFmpegSupervisor extends EventEmitter {
 
     try {
       const existing = await fsp.readdir(this.config.outputDir);
+      existing.sort();
+      const diskPaths = new Set<string>();
       for (const f of existing) {
-        if (f.endsWith(".mp4")) {
-          this.knownFiles.add(path.join(this.config.outputDir, f));
+        if (isTrackableSegmentFilename(f)) {
+          const fullPath = path.join(this.config.outputDir, f);
+          this.knownFiles.add(fullPath);
+          diskPaths.add(fullPath);
         }
       }
-      this.pruneKnownFiles();
-    } catch {}
+      for (const tracked of this.knownFiles) {
+        if (tracked !== this.currentSegmentPath && !diskPaths.has(tracked)) {
+          this.knownFiles.delete(tracked);
+        }
+      }
+    } catch { }
 
     this.startDirectoryWatch();
     this.spawnFfmpeg();
@@ -172,7 +177,7 @@ export class FFmpegSupervisor extends EventEmitter {
         const killTimer = setTimeout(() => {
           try {
             proc.kill("SIGKILL");
-          } catch {}
+          } catch { }
         }, 3000);
         const settleTimer = setTimeout(finish, 5000);
         killTimer.unref?.();
@@ -188,12 +193,7 @@ export class FFmpegSupervisor extends EventEmitter {
 
     // Drain any in-flight file discoveries and serialize finalization on fileEventChain (HIGH-17)
     await this.enqueueFileTask(async () => {
-      try {
-        const files = await fsp.readdir(this.config.outputDir);
-        for (const file of files) {
-          await this.processNewFile(file);
-        }
-      } catch {}
+      await this.syncDirectoryFiles();
 
       if (this.currentSegmentPath && this.config.onFinalizeSegment) {
         const finalizePath = this.currentSegmentPath;
@@ -219,13 +219,27 @@ export class FFmpegSupervisor extends EventEmitter {
     return this.consecutiveFailures;
   }
 
+  private async syncDirectoryFiles(): Promise<void> {
+    try {
+      const files = await fsp.readdir(this.config.outputDir);
+      files.sort();
+      const liveMp4Paths = new Set<string>();
+      for (const file of files) {
+        if (isTrackableSegmentFilename(file)) {
+          liveMp4Paths.add(path.join(this.config.outputDir, file));
+        }
+        await this.processNewFile(file);
+      }
+      for (const tracked of this.knownFiles) {
+        if (tracked !== this.currentSegmentPath && !liveMp4Paths.has(tracked)) {
+          this.knownFiles.delete(tracked);
+        }
+      }
+    } catch { }
+  }
+
   private async processNewFile(filename: string): Promise<void> {
-    if (
-      !filename ||
-      !filename.endsWith(".mp4") ||
-      filename.includes("_merged") ||
-      filename.startsWith(".")
-    ) {
+    if (!isTrackableSegmentFilename(filename)) {
       return;
     }
 
@@ -233,7 +247,6 @@ export class FFmpegSupervisor extends EventEmitter {
 
     if (!this.knownFiles.has(fullPath)) {
       this.knownFiles.add(fullPath);
-      this.pruneKnownFiles();
 
       if (this.currentSegmentPath && this.currentSegmentPath !== fullPath) {
         const prevPath = this.currentSegmentPath;
@@ -268,8 +281,18 @@ export class FFmpegSupervisor extends EventEmitter {
   private startDirectoryWatch(): void {
     try {
       this.dirWatcher = fs.watch(this.config.outputDir, (_event, filename) => {
-        if (filename) {
-          void this.enqueueFileTask(() => this.processNewFile(filename));
+        if (filename && isTrackableSegmentFilename(filename)) {
+          void this.enqueueFileTask(async () => {
+            if (this.isStopping) return;
+            const fullPath = path.join(this.config.outputDir, filename);
+            if (this.knownFiles.has(fullPath)) return;
+            try {
+              await fsp.access(fullPath);
+            } catch {
+              return;
+            }
+            await this.processNewFile(filename);
+          });
         }
       });
       this.dirWatcher.on("error", (err) => {
@@ -286,21 +309,8 @@ export class FFmpegSupervisor extends EventEmitter {
 
     this.dirPoller = setInterval(() => {
       void this.enqueueFileTask(async () => {
-        try {
-          const files = await fsp.readdir(this.config.outputDir);
-          const liveMp4Paths = new Set<string>();
-          for (const file of files) {
-            if (file.endsWith(".mp4")) {
-              liveMp4Paths.add(path.join(this.config.outputDir, file));
-            }
-            await this.processNewFile(file);
-          }
-          for (const tracked of this.knownFiles) {
-            if (tracked !== this.currentSegmentPath && !liveMp4Paths.has(tracked)) {
-              this.knownFiles.delete(tracked);
-            }
-          }
-        } catch {}
+        if (this.isStopping) return;
+        await this.syncDirectoryFiles();
       });
     }, 1000);
   }

@@ -390,8 +390,10 @@ const ringOffset = (pct: number) => {
 
 const dateStr = ref<string>("");
 const greetingStr = ref<string>("");
-let clockTimer: ReturnType<typeof setInterval> | null = null;
 let pollTimer: ReturnType<typeof setInterval> | null = null;
+let pollInFlight = false;
+let isUnmounted = false;
+let lastObservedChartWidth = -1;
 
 const toastMessage = ref<string>("");
 const isToastOn = ref<boolean>(false);
@@ -907,11 +909,19 @@ const setCur = (k: string) => {
 };
 
 const updateTelemetryAndChart = async () => {
+  if (isUnmounted || pollInFlight) return;
   if (typeof document !== "undefined" && document.hidden) return;
+  pollInFlight = true;
   try {
     await telemetryStore.fetchStats();
-  } catch {}
-  renderChart();
+  } catch {
+    // Poll errors are handled without interrupting future telemetry ticks
+  } finally {
+    pollInFlight = false;
+  }
+  if (!isUnmounted) {
+    renderChart();
+  }
 };
 
 let resizeObs: ResizeObserver | null = null;
@@ -939,13 +949,25 @@ const handleVisibilityChange = () => {
 };
 
 onMounted(() => {
+  isUnmounted = false;
   updateClock();
-  clockTimer = setInterval(updateClock, 1000);
 
   nextTick(() => {
+    if (isUnmounted) return;
+    lastObservedChartWidth = chartContainerRef.value?.clientWidth ?? 0;
     renderChart();
     if (chartContainerRef.value && typeof ResizeObserver !== "undefined") {
-      resizeObs = new ResizeObserver(() => renderChart());
+      resizeObs = new ResizeObserver((entries) => {
+        if (isUnmounted) return;
+        const observed = entries[0]?.contentRect?.width;
+        const nextWidth =
+          typeof observed === "number" && observed > 0
+            ? Math.round(observed)
+            : chartContainerRef.value?.clientWidth ?? 0;
+        if (nextWidth === lastObservedChartWidth) return;
+        lastObservedChartWidth = nextWidth;
+        renderChart();
+      });
       resizeObs.observe(chartContainerRef.value);
     }
   });
@@ -959,17 +981,30 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
-  if (clockTimer) clearInterval(clockTimer);
+  isUnmounted = true;
   stopPolling();
   if (typeof document !== "undefined") {
     document.removeEventListener("visibilitychange", handleVisibilityChange);
   }
-  if (resizeObs) resizeObs.disconnect();
-  if (toastTimer) clearTimeout(toastTimer);
+  if (resizeObs) {
+    resizeObs.disconnect();
+    resizeObs = null;
+  }
+  if (toastTimer) {
+    clearTimeout(toastTimer);
+    toastTimer = null;
+  }
 });
 
 watch(
-  () => [locale.value, activeTimezone.value, telemetryStore.historyGpu.length],
+  () => [liveServerClock.value, activeTimezone.value, authStore.user?.username],
+  () => {
+    updateClock();
+  }
+);
+
+watch(
+  () => locale.value,
   () => {
     updateClock();
     renderChart();

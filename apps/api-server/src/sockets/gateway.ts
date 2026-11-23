@@ -4,7 +4,10 @@ import { verifyAccessTokenWithClaims, type UserPayload } from "../auth/service.j
 import { getAllowedOrigins } from "../auth/middleware.js";
 import { getUserSessionGen } from "../auth/media-ticket.js";
 import { getRedisClient, getRedisSubClient } from "../redis/client.js";
-import { resolveActiveClassIds } from "../yolo/classes.js";
+import {
+  CameraProvisioningError,
+  CameraProvisioningService,
+} from "../cameras/provisioning.service.js";
 import { getDbPool } from "../db/connection.js";
 
 export interface AuthenticatedSocket extends Socket {
@@ -109,11 +112,15 @@ export function setupSocketGateway(httpServer: HttpServer): SocketIOServer {
       try {
         const pool = getDbPool();
         const [rows] = await pool.query<any[]>(
-          "SELECT id, enabled FROM cameras WHERE id = ? LIMIT 1",
+          "SELECT id, enabled, archived_at FROM cameras WHERE id = ? LIMIT 1",
           [cameraId]
         );
-        if (rows.length === 0) {
+        if (rows.length === 0 || (rows[0].archived_at && role !== "admin")) {
           ack?.({ ok: false, error: `Camera ${cameraId} not found` });
+          return;
+        }
+        if (rows[0].archived_at) {
+          ack?.({ ok: false, error: `Camera ${cameraId} is archived` });
           return;
         }
         if (!rows[0].enabled && role !== "admin") {
@@ -123,8 +130,9 @@ export function setupSocketGateway(httpServer: HttpServer): SocketIOServer {
 
         socket.join(`camera:${cameraId}`);
         ack?.({ ok: true, room: `camera:${cameraId}` });
-      } catch (err: any) {
-        ack?.({ ok: false, error: err.message });
+      } catch (err) {
+        console.error("[SocketGateway] join:camera failed:", err);
+        ack?.({ ok: false, error: "Failed to join camera room" });
       }
     });
 
@@ -151,14 +159,15 @@ export function setupSocketGateway(httpServer: HttpServer): SocketIOServer {
           return;
         }
 
+        const payload = data && typeof data === "object" ? data : {};
         const {
           preset_groups,
-          custom_class_ids = [],
+          custom_class_ids,
           confidence_threshold,
           active_classes,
           active_class_ids,
-        } = data || {};
-        const id = Number(data?.cameraId || data?.camera_id);
+        } = payload;
+        const id = Number(payload.cameraId ?? payload.camera_id);
         if (!id || !Number.isInteger(id) || id <= 0) {
           ack?.({ ok: false, error: "Invalid cameraId" });
           return;
@@ -175,21 +184,44 @@ export function setupSocketGateway(httpServer: HttpServer): SocketIOServer {
           return;
         }
 
+        if (active_classes !== undefined && !Array.isArray(active_classes)) {
+          ack?.({ ok: false, error: "Invalid class ID: active_classes must be an array" });
+          return;
+        }
+        if (active_class_ids !== undefined && !Array.isArray(active_class_ids)) {
+          ack?.({ ok: false, error: "Invalid class ID: active_class_ids must be an array" });
+          return;
+        }
+        if (custom_class_ids !== undefined && !Array.isArray(custom_class_ids)) {
+          ack?.({ ok: false, error: "Invalid class ID: custom_class_ids must be an array" });
+          return;
+        }
+        if (
+          preset_groups !== undefined &&
+          (typeof preset_groups !== "object" ||
+            preset_groups === null ||
+            (Array.isArray(preset_groups)
+              ? !preset_groups.every((g: unknown) => typeof g === "string")
+              : !Object.values(preset_groups).every((v) => typeof v === "boolean")))
+        ) {
+          ack?.({ ok: false, error: "Invalid preset_groups" });
+          return;
+        }
+
         const explicitClasses = Array.isArray(active_classes)
           ? active_classes
           : Array.isArray(active_class_ids)
             ? active_class_ids
             : null;
-        if (explicitClasses) {
-          for (const cid of explicitClasses) {
-            if (!Number.isInteger(cid) || cid < 0 || cid > 79) {
-              ack?.({ ok: false, error: "Invalid class ID: must be between 0 and 79" });
-              return;
-            }
+        const normalizedCustomIds = custom_class_ids ?? [];
+
+        for (const cid of explicitClasses ?? []) {
+          if (!Number.isInteger(cid) || cid < 0 || cid > 79) {
+            ack?.({ ok: false, error: "Invalid class ID: must be between 0 and 79" });
+            return;
           }
         }
-
-        for (const cid of custom_class_ids) {
+        for (const cid of normalizedCustomIds) {
           if (!Number.isInteger(cid) || cid < 0 || cid > 79) {
             ack?.({ ok: false, error: "Invalid class ID: must be between 0 and 79" });
             return;
@@ -197,58 +229,55 @@ export function setupSocketGateway(httpServer: HttpServer): SocketIOServer {
         }
 
         const pool = getDbPool();
-        const [rows] = await pool.query<any[]>("SELECT * FROM cameras WHERE id = ?", [id]);
+        const [rows] = await pool.query<any[]>(
+          "SELECT id, archived_at FROM cameras WHERE id = ? LIMIT 1",
+          [id]
+        );
         if (rows.length === 0) {
           ack?.({ ok: false, error: "Camera not found" });
           return;
         }
+        if (rows[0].archived_at) {
+          ack?.({ ok: false, error: `Camera ${id} is archived` });
+          return;
+        }
 
-        const currentCam = rows[0];
-        const conf = confidence_threshold ?? Number(currentCam.confidence_threshold);
-        const resolvedActiveIds = explicitClasses
+        const normalizedExplicitClasses = explicitClasses
           ? Array.from(new Set(explicitClasses.map(Number))).sort((a, b) => a - b)
-          : resolveActiveClassIds(preset_groups, custom_class_ids);
+          : null;
 
-        const activePayload = {
-          preset_groups: preset_groups || {},
-          custom_class_ids,
-          resolved_active_ids: resolvedActiveIds,
-          active_classes: resolvedActiveIds,
-        };
-
-        await pool.query(
-          "UPDATE cameras SET active_yolo_classes = ?, confidence_threshold = ? WHERE id = ?",
-          [JSON.stringify(activePayload), conf, id]
-        );
-
-        const redis = getRedisClient();
-        const rev = await redis.incr(`cam:${id}:rev`);
-        await redis.set(`cam:${id}:classes`, JSON.stringify(resolvedActiveIds));
-        await redis.set(`cam:${id}:conf`, String(conf));
-
-        const toggleMessage = {
-          rev,
-          camera_id: id,
-          resolved_active_ids: resolvedActiveIds,
-          confidence_threshold: conf,
-        };
-        await redis.publish("ai:toggle", JSON.stringify(toggleMessage));
-
-        io.to(`camera:${id}`).emit("ai:class_state", {
-          camera_id: id,
-          active_classes: resolvedActiveIds,
-          confidence_threshold: conf,
-          rev,
+        const service = new CameraProvisioningService(pool, getRedisClient());
+        const result = await service.updateCameraClasses(id, {
+          preset_groups: normalizedExplicitClasses ? undefined : preset_groups,
+          custom_class_ids: normalizedExplicitClasses ?? normalizedCustomIds,
+          confidence_threshold,
         });
+
+        if (result.rev !== null) {
+          io.to(`camera:${id}`).emit("ai:class_state", {
+            camera_id: id,
+            active_classes: result.resolved_active_ids,
+            confidence_threshold: result.confidence_threshold,
+            rev: result.rev,
+          });
+        }
 
         ack?.({
           ok: true,
-          resolved_active_ids: resolvedActiveIds,
-          active_classes: resolvedActiveIds,
-          rev,
+          resolved_active_ids: result.resolved_active_ids,
+          active_classes: result.resolved_active_ids,
+          rev: result.rev,
+          ...(result.warnings.length > 0
+            ? { warning: result.warnings.join("; "), projection_synced: false }
+            : {}),
         });
-      } catch (err: any) {
-        ack?.({ ok: false, error: err.message });
+      } catch (err) {
+        if (err instanceof CameraProvisioningError) {
+          ack?.({ ok: false, error: err.message });
+          return;
+        }
+        console.error("[SocketGateway] ai:toggle_class failed:", err);
+        ack?.({ ok: false, error: "Failed to toggle camera detection classes" });
       }
     });
   });
@@ -260,6 +289,7 @@ export function setupSocketGateway(httpServer: HttpServer): SocketIOServer {
     "vmaf:progress",
     "system:alert",
     "recording:status",
+    "recording:control",
     "hw:stats",
     (err) => {
       if (err) {
@@ -275,6 +305,10 @@ export function setupSocketGateway(httpServer: HttpServer): SocketIOServer {
         const cameraId = payload.camera_id;
         if (cameraId) {
           io.to(`camera:${cameraId}`).emit("ai:detections", payload);
+        }
+      } else if (channel === "recording:control") {
+        if (typeof payload?.enabled === "boolean") {
+          io.to("system").emit("recording:state", { enabled: payload.enabled });
         }
       } else if (
         channel === "transcode:probe_step" ||

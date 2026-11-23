@@ -65,7 +65,7 @@ eventsRouter.get("/", async (req: Request, res: Response): Promise<void> => {
   const selectSql =
     "SELECT id, camera_id, recording_id, class_id, class_name, confidence, bbox_json, snapshot_path, detected_at FROM ai_detection_events WHERE " +
     whereSql +
-    " ORDER BY detected_at DESC LIMIT ? OFFSET ?";
+    " ORDER BY detected_at DESC, id DESC LIMIT ? OFFSET ?";
 
   const [countResult] = await pool.query<any[]>(countSql, params);
   const total = Number(countResult[0]?.total || 0);
