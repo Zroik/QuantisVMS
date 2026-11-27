@@ -10,7 +10,7 @@
 [![NVIDIA CUDA](https://img.shields.io/badge/NVIDIA-CUDA_12.4-76B900.svg)](https://developer.nvidia.com/cuda-toolkit)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-b5421b.svg)](LICENSE)
 
-*Zero-CPU Fragmented MP4 Capture · Sub-Second YOLOv8 Class Filtering · AI-Guided VMAF-Verified AV1/HEVC Compression · Hardened LAN Appliance*
+*Zero-CPU Fragmented MP4 Capture · Sub-Second YOLO26n Class Filtering · AI-Guided VMAF-Verified AV1/HEVC Compression · Hardened LAN Appliance*
 
 </div>
 
@@ -19,12 +19,12 @@
 ## Key Capabilities
 
 - **Zero-CPU Crash-Safe RTSP Capture**: Pulls each camera stream once through `rtsp-proxy` + `MediaMTX` into fragmented MP4 segments (`frag_keyframe+empty_moov+default_base_moof`) playable immediately while recording and automatically reconciled after crashes (`D-006`).
-- **Real-Time YOLOv8 Vision & Forensic Activity Indexing**: Runs CUDA/TensorRT inference at configurable FPS, streams live bounding boxes over authenticated Socket.IO rooms, supports `< 1s` per-camera COCO class toggling without model reload, and indexes 20-second weighted activity windows.
+- **Real-Time YOLO26n Vision & Forensic Activity Indexing**: Runs CUDA/TensorRT inference at configurable FPS, streams live bounding boxes over authenticated Socket.IO rooms, supports `< 1s` per-camera COCO class toggling without model reload, and indexes 20-second weighted activity windows.
 - **AI-Guided, VMAF-Verified NVENC Compression**:
   - Selects peak forensic activity windows per chunk and runs 8-bit parity CQ bisection (`18..48`) using `libvmaf_cuda` (with automatic CPU `libvmaf` fallback) to meet perceptual targets (`Mean >= 85.0`, `P25 >= 81.0`).
-  - Enforces a 5-point verification contract (`ffprobe`, frame parity, full decode, sample VMAF re-check, and size reduction) before any raw segment becomes eligible for post-grace cleanup.
+  - Enforces a 5-point verification contract (`ffprobe`, per-chunk frame parity within `2 * chunks` frames, exact 0-tolerance full-decode frame verification via `verifyDecodeIntegrity`, sample VMAF re-check, and size reduction) before any raw segment becomes eligible for post-grace cleanup.
 - **Hardened Security Architecture**: AES-256-GCM encrypted camera credentials at rest, short-lived `sessionGen`-bound media/stream tickets, `HttpOnly; SameSite=Strict` refresh cookies with CSRF protection, DNS-pinned SSRF & bounded safe XML guards on ONVIF/RTSP endpoints, `/data` `realpath` storage sandboxing, and self-hosted fonts for air-gapped LAN operation.
-- **Accessible Bilingual Console (`ID` / `EN`)**: Responsive desktop/mobile Vue 3 interface (`Live Matrix`, `Forensic Playback`, `System Monitor`, `VMAF Telemetry`, and admin-only `System Configuration`) verified to WCAG 2.1 AA contrast (`0` `axe-core` violations in light and dark themes).
+- **Accessible Bilingual Console (`ID` / `EN`)**: Responsive desktop/mobile Vue 3 interface (`Live Matrix`, `Forensic Playback`, `System Monitor`, `Processing Queue`, and admin-only `System Configuration`) verified to WCAG 2.1 AA contrast (`0` `axe-core` violations in light and dark themes).
 
 ---
 
@@ -38,7 +38,7 @@
 | **RTSP Proxy** | `vms-rtsp-proxy` | Internal (`vms-net`) | Decrypts camera credentials from Redis; handles RTSP/RTSPS Basic & Digest auth |
 | **Recorder** | `vms-recorder` | Internal (`vms-net`) | Supervised FFmpeg `-c copy` segmenter & startup crash reconciler |
 | **Transcode Worker** | `vms-transcode-worker` | Internal (`vms-net`, GPU) | BullMQ v6 CQ bisection, NVENC AV1/HEVC encode, 5-point VMAF verification |
-| **AI Vision Worker** | `vms-ai-vision-worker` | Internal (`vms-net`, GPU) | Python 3.12 PyAV + YOLOv8 CUDA/TensorRT inference & NVML telemetry |
+| **AI Vision Worker** | `vms-ai-vision-worker` | Internal (`vms-net`, GPU) | Python 3.12 PyAV + YOLO26n CUDA/TensorRT inference & NVML telemetry |
 | **MySQL 8.4** | `vms-mysql` | Internal (`vms-net`) | UTC transactional store with least-privilege per-service DB accounts |
 | **Redis 7.4** | `vms-redis` | Internal (`vms-net`) | Authenticated (`--requirepass`) BullMQ broker, pub/sub bus, and rate-limit store |
 
@@ -57,7 +57,7 @@
 # Generate cryptographically random secrets in .env
 pnpm env
 
-# Fetch and SHA-256 verify yolov8n.pt into ./data/models/
+# Fetch and SHA-256 verify yolo26n.pt into ./data/models/
 node scripts/fetch-yolo-model.mjs
 
 # Install dependencies and verify build
@@ -92,5 +92,5 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/RUNBOOK.md`](docs/RUN
 
 ## Licensing & Legal Compliance
 
-- **Ultralytics YOLO (`AGPL-3.0`)**: The AI Vision Worker uses Ultralytics YOLOv8 under the [GNU Affero General Public License v3.0 (AGPL-3.0)](https://www.gnu.org/licenses/agpl-3.0.html). Network-accessible deployments or modifications must comply with AGPL-3.0 source availability requirements (or hold a separate commercial license from Ultralytics).
+- **Ultralytics YOLO (`AGPL-3.0`)**: The AI Vision Worker uses Ultralytics YOLO26n under the [GNU Affero General Public License v3.0 (AGPL-3.0)](https://www.gnu.org/licenses/agpl-3.0.html). Network-accessible deployments or modifications must comply with AGPL-3.0 source availability requirements (or hold a separate commercial license from Ultralytics).
 - **FFmpeg Nonfree Local Build (`--enable-nonfree`)**: Building `apps/api-server/Dockerfile.worker` (and legacy `services/media-engine/Dockerfile.ffmpeg`) with `--enable-nonfree` (linking NVIDIA CUDA/NVENC headers alongside `libvmaf_cuda`) produces binaries that are **non-redistributable**. Build these images locally on the target host and never publish compiled `--enable-nonfree` FFmpeg images to public registries.

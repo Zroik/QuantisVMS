@@ -292,4 +292,102 @@ describe("Stats routes: VMAF-001 endpoint removal & BACKEND-006 overlap guard", 
     expect(res.body.items[1].recordingId).toBe(2387);
     expect(res.body.items[1].progressPct).toBe(100);
   });
+
+  it("Finding #13: exposes queuedAt, processingStartedAt, stageStartedAt and granular stage details", async () => {
+    const stageStartMs = Date.UTC(2026, 10, 27, 12, 0, 5);
+    vi.spyOn(redisClient, "getRedisClient").mockReturnValue({
+      hgetall: vi.fn().mockResolvedValue({
+        "3001": JSON.stringify({
+          phase: "PROBING",
+          percent: 12,
+          detail: "timeline_source",
+          stage_started_at: stageStartMs,
+          updated_at: Date.now(),
+        }),
+        "3002": JSON.stringify({
+          phase: "VERIFYING",
+          percent: 99,
+          detail: "verify_decode_full",
+          stage_started_at: stageStartMs + 1000,
+          updated_at: Date.now(),
+        }),
+      }),
+      get: vi.fn().mockResolvedValue(String(Date.now())),
+    } as any);
+
+    vi.spyOn(dbConnection, "getDbPool").mockReturnValue({
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes("WHERE r.status IN")) {
+          return [
+            [
+              {
+                id: 3001,
+                camera_id: 1,
+                camera_name: "Cam 1",
+                status: "PROBING",
+                raw_path: "/data/raw/cam1/a.mp4",
+                compressed_path: null,
+                duration_sec: 60,
+                raw_size_bytes: 1000000,
+                compressed_size_bytes: null,
+                optimal_cq: null,
+                vmaf_mean: null,
+                vmaf_p25: null,
+                attempts: 0,
+                failure_reason: null,
+                started_at: "2026-11-27T11:50:00.000Z",
+                ended_at: "2026-11-27T11:51:00.000Z",
+                queued_at: "2026-11-27T11:55:00.000Z",
+                processing_started_at: "2026-11-27T12:00:00.000Z",
+                updated_at: "2026-11-27T12:00:05.000Z",
+              },
+              {
+                id: 3002,
+                camera_id: 1,
+                camera_name: "Cam 1",
+                status: "VERIFYING",
+                raw_path: "/data/raw/cam1/b.mp4",
+                compressed_path: "/data/compressed/cam1/b.mp4.partial",
+                duration_sec: 60,
+                raw_size_bytes: 1000000,
+                compressed_size_bytes: null,
+                optimal_cq: 28,
+                vmaf_mean: null,
+                vmaf_p25: null,
+                attempts: 0,
+                failure_reason: null,
+                started_at: "2026-11-27T11:40:00.000Z",
+                ended_at: "2026-11-27T11:41:00.000Z",
+                queued_at: "2026-11-27T11:45:00.000Z",
+                processing_started_at: "2026-11-27T11:50:00.000Z",
+                updated_at: "2026-11-27T12:00:06.000Z",
+              },
+            ],
+          ];
+        }
+        return [[]];
+      }),
+    } as any);
+
+    const res = await request(app)
+      .get("/api/stats/processes")
+      .set("Authorization", `Bearer ${viewerToken}`);
+
+    expect(res.status).toBe(200);
+    const byId = new Map<number, any>(res.body.items.map((it: any) => [it.recordingId, it]));
+    expect(byId.get(3001)).toMatchObject({
+      stageDetail: "Scanning source video timeline",
+      progressPct: 12,
+      queuedAt: "2026-11-27T11:55:00.000Z",
+      processingStartedAt: "2026-11-27T12:00:00.000Z",
+      stageStartedAt: new Date(stageStartMs).toISOString(),
+    });
+    expect(byId.get(3002)).toMatchObject({
+      stageDetail: "Running final decode integrity check",
+      progressPct: 99,
+      queuedAt: "2026-11-27T11:45:00.000Z",
+      processingStartedAt: "2026-11-27T11:50:00.000Z",
+      stageStartedAt: new Date(stageStartMs + 1000).toISOString(),
+    });
+  });
 });

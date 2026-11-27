@@ -521,7 +521,28 @@ interface ActiveStageCache {
   cq?: number | null;
   iteration?: number | null;
   detail?: string | null;
+  stage_started_at?: number | string | null;
+  started_at?: number | string | null;
   updated_at?: number;
+}
+
+function toIsoTimestampOrNull(value: unknown): string | null {
+  if (value == null) return null;
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? null : value.toISOString();
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value <= 0) return null;
+    const d = new Date(value);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const d = new Date(trimmed);
+    return Number.isNaN(d.getTime()) ? trimmed : d.toISOString();
+  }
+  return null;
 }
 
 const PROCESS_STATUS_RANK: Record<string, number> = {
@@ -562,7 +583,8 @@ statsRouter.get("/processes", async (_req: Request, res: Response): Promise<void
     const [activeRows] = await pool.query<any[]>(
       `SELECT r.id, r.camera_id, c.name AS camera_name, r.status, r.raw_path, r.compressed_path,
               r.duration_sec, r.raw_size_bytes, r.compressed_size_bytes, r.optimal_cq,
-              r.vmaf_mean, r.vmaf_p25, r.attempts, r.failure_reason, r.started_at, r.ended_at, r.updated_at
+              r.vmaf_mean, r.vmaf_p25, r.attempts, r.failure_reason, r.started_at, r.ended_at,
+              r.queued_at, r.processing_started_at, r.updated_at
        FROM recordings r
        LEFT JOIN cameras c ON c.id = r.camera_id
        WHERE r.status IN ('RECORDING', 'QUEUED', 'PROBING', 'ENCODING', 'VERIFYING')
@@ -573,7 +595,8 @@ statsRouter.get("/processes", async (_req: Request, res: Response): Promise<void
     const [recentRows] = await pool.query<any[]>(
       `SELECT r.id, r.camera_id, c.name AS camera_name, r.status, r.raw_path, r.compressed_path,
               r.duration_sec, r.raw_size_bytes, r.compressed_size_bytes, r.optimal_cq,
-              r.vmaf_mean, r.vmaf_p25, r.attempts, r.failure_reason, r.started_at, r.ended_at, r.updated_at
+              r.vmaf_mean, r.vmaf_p25, r.attempts, r.failure_reason, r.started_at, r.ended_at,
+              r.queued_at, r.processing_started_at, r.updated_at
        FROM recordings r
        LEFT JOIN cameras c ON c.id = r.camera_id
        ORDER BY r.updated_at DESC, r.id DESC
@@ -736,7 +759,13 @@ statsRouter.get("/processes", async (_req: Request, res: Response): Promise<void
         } else if (latestProbe) {
           progressPct = 20;
         }
-        if (liveStage?.cq != null && liveStage?.iteration != null) {
+        if (liveStage?.detail === "stage_source_ext4") {
+          stageDetail = "Staging source file to scratch";
+        } else if (liveStage?.detail === "probe_metadata") {
+          stageDetail = "Probing media metadata";
+        } else if (liveStage?.detail === "timeline_source") {
+          stageDetail = "Scanning source video timeline";
+        } else if (liveStage?.cq != null && liveStage?.iteration != null) {
           stageDetail = `Probing CQ ${liveStage.cq} (iter ${liveStage.iteration})`;
         } else if (latestProbe?.testedCq != null) {
           stageDetail = `Probing CQ ${latestProbe.testedCq} (iter ${latestProbe.iterationNum}, ${latestProbe.backend || "cuda"})`;
@@ -771,7 +800,7 @@ statsRouter.get("/processes", async (_req: Request, res: Response): Promise<void
           stageDetail = "Encoding video chunks";
         }
       } else if (status === "VERIFYING") {
-        if (liveStage?.detail === "decode_verify") {
+        if (liveStage?.detail === "decode_verify" || liveStage?.detail === "verify_decode_full") {
           progressPct = liveStage.percent ?? 99;
           stageDetail = "Running final decode integrity check";
         } else if (liveStage?.detail === "verify_retry") {
@@ -813,6 +842,9 @@ statsRouter.get("/processes", async (_req: Request, res: Response): Promise<void
         vmafMean: row.vmaf_mean != null ? Number(row.vmaf_mean) : null,
         vmafP25: row.vmaf_p25 != null ? Number(row.vmaf_p25) : null,
         attempts: Number(row.attempts || 0),
+        queuedAt: toIsoTimestampOrNull(row.queued_at),
+        processingStartedAt: toIsoTimestampOrNull(row.processing_started_at),
+        stageStartedAt: toIsoTimestampOrNull(liveStage?.stage_started_at ?? liveStage?.started_at),
         updatedAt: row.updated_at || row.ended_at || row.started_at || null,
       };
     });

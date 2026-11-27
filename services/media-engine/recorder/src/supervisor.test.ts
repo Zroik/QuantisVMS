@@ -453,4 +453,36 @@ describe("BACKEND-005: FFmpegSupervisor knownFiles disk synchronization", () => 
       await sup.stop();
     }
   });
+
+  it("Finding #1: computes -segment_clocktime_wrap_duration = Math.min(30, Math.floor(segmentSec / 2)) when clockAligned", () => {
+    const sup60 = new FFmpegSupervisor({
+      cameraId: 21,
+      rtspUrl: "rtsp://127.0.0.1:8554/cam21",
+      outputDir: tmpRoot,
+      segmentSec: 60,
+      clockAligned: true,
+    });
+    const args60 = sup60.buildFfmpegArgs("out.mp4");
+    expect(args60[args60.indexOf("-segment_clocktime_wrap_duration") + 1]).toBe("30");
+
+    const sup30 = new FFmpegSupervisor({
+      cameraId: 22,
+      rtspUrl: "rtsp://127.0.0.1:8554/cam22",
+      outputDir: tmpRoot,
+      segmentSec: 30,
+      clockAligned: true,
+    });
+    const args30 = sup30.buildFfmpegArgs("out.mp4");
+    expect(args30[args30.indexOf("-segment_clocktime_wrap_duration") + 1]).toBe("15");
+
+    const supUnaligned = new FFmpegSupervisor({
+      cameraId: 23,
+      rtspUrl: "rtsp://127.0.0.1:8554/cam23",
+      outputDir: tmpRoot,
+      segmentSec: 60,
+      clockAligned: false,
+    });
+    const argsUnaligned = supUnaligned.buildFfmpegArgs("out.mp4");
+    expect(argsUnaligned).not.toContain("-segment_clocktime_wrap_duration");
+  });
 });

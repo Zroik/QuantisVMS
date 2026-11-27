@@ -4,6 +4,9 @@ import path from "node:path";
 import fsp from "node:fs/promises";
 import { createApp } from "../app.js";
 import { getDbPool, closeDbPool } from "../db/connection.js";
+import * as dbConnection from "../db/connection.js";
+import * as redisClient from "../redis/client.js";
+import { InMemoryConfigAdapter, MysqlRedisConfigAdapter, systemConfigStore } from "../config/store.js";
 import { closeRedisClients, getRedisClient } from "../redis/client.js";
 import { closeTranscodeQueue } from "../transcode/queue-singleton.js";
 import { hashPassword, generateTokens } from "../auth/service.js";
@@ -456,5 +459,160 @@ describe("Task 3.2 (Q-08): GET /api/recordings deterministic pagination tie-brea
     ];
     expect(new Set(pageIds).size).toBe(3);
     expect(pageIds).toEqual([...recordingIds].sort((a, b) => b - a));
+  });
+});
+
+describe("Finding #3: Playback & Download Gate during VERIFYING (unit-mocked)", () => {
+  const app = createApp();
+  const rawBaseDir = path.resolve(process.env.RAW_DIR || "data/raw");
+  const compBaseDir = path.resolve(process.env.COMPRESSED_DIR || "data/compressed");
+  const rawFile = path.join(rawBaseDir, "finding3_raw_test.mp4");
+  const partialFile = path.join(compBaseDir, "finding3_comp_test.mp4.partial");
+  const cleanCompFile = path.join(compBaseDir, "finding3_comp_test.mp4");
+  const rawPayload = Buffer.from("RAW_VIDEO_BYTES_123456");
+  const compPayload = Buffer.from("COMPRESSED_BYTES_99999");
+
+  let viewerToken: string;
+
+  beforeAll(async () => {
+    await fsp.mkdir(rawBaseDir, { recursive: true });
+    await fsp.mkdir(compBaseDir, { recursive: true });
+    await fsp.writeFile(rawFile, rawPayload);
+    await fsp.writeFile(partialFile, compPayload);
+    await fsp.writeFile(cleanCompFile, compPayload);
+    systemConfigStore.setPersistence(new InMemoryConfigAdapter());
+    vi.spyOn(redisClient, "getRedisClient").mockReturnValue({
+      get: vi.fn().mockResolvedValue(null),
+      set: vi.fn().mockResolvedValue("OK"),
+      sadd: vi.fn().mockResolvedValue(1),
+      expire: vi.fn().mockResolvedValue(1),
+    } as any);
+    const tokens = await generateTokens({
+      userId: 9001,
+      username: "finding3_viewer",
+      role: "viewer",
+    });
+    viewerToken = tokens.accessToken;
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    systemConfigStore.setPersistence(new MysqlRedisConfigAdapter());
+  });
+
+  afterAll(async () => {
+    await fsp.unlink(rawFile).catch(() => {});
+    await fsp.unlink(partialFile).catch(() => {});
+    await fsp.unlink(cleanCompFile).catch(() => {});
+  });
+
+  function mockRecordingsDb(rows: any[]) {
+    systemConfigStore.setPersistence(new InMemoryConfigAdapter());
+    vi.spyOn(redisClient, "getRedisClient").mockReturnValue({
+      get: vi.fn().mockResolvedValue(null),
+      set: vi.fn().mockResolvedValue("OK"),
+    } as any);
+    vi.spyOn(dbConnection, "getDbPool").mockReturnValue({
+      query: vi.fn(async (sql: string, params: any[] = []) => {
+        if (sql.includes("SELECT COUNT(*) as total FROM recordings")) {
+          return [[{ total: rows.length }], []];
+        }
+        if (sql.includes("FROM recordings WHERE id = ?")) {
+          const id = Number(params[0]);
+          const found = rows.filter((r) => r.id === id);
+          return [found, []];
+        }
+        if (sql.includes("FROM recordings WHERE")) {
+          return [rows, []];
+        }
+        if (sql.includes("FROM recording_chunks") || sql.includes("FROM vmaf_probe_logs")) {
+          return [[], []];
+        }
+        return [[], []];
+      }),
+    } as any);
+  }
+
+  it("hides compressed_path and reports has_compressed=false during VERIFYING, falling back to RAW on /stream and /download", async () => {
+    const verifyingRow = {
+      id: 501,
+      camera_id: 1,
+      started_at: "2026-11-27T10:00:00.000Z",
+      status: "VERIFYING",
+      raw_path: rawFile,
+      compressed_path: partialFile,
+    };
+    const verifyingCleanNameRow = {
+      id: 502,
+      camera_id: 1,
+      started_at: "2026-11-27T10:05:00.000Z",
+      status: "VERIFYING",
+      raw_path: rawFile,
+      compressed_path: cleanCompFile,
+    };
+    const completedPartialRow = {
+      id: 503,
+      camera_id: 1,
+      started_at: "2026-11-27T10:10:00.000Z",
+      status: "COMPLETED",
+      raw_path: rawFile,
+      compressed_path: partialFile,
+    };
+    const completedCleanRow = {
+      id: 504,
+      camera_id: 1,
+      started_at: "2026-11-27T10:15:00.000Z",
+      status: "COMPLETED",
+      raw_path: rawFile,
+      compressed_path: cleanCompFile,
+    };
+
+    mockRecordingsDb([verifyingRow, verifyingCleanNameRow, completedPartialRow, completedCleanRow]);
+
+    // 1. Listing gates has_compressed
+    const listRes = await request(app)
+      .get("/api/recordings")
+      .set("Authorization", `Bearer ${viewerToken}`);
+    expect(listRes.status).toBe(200);
+    const byId = new Map<number, any>(listRes.body.recordings.map((r: any) => [r.id, r]));
+    expect(byId.get(501)).toMatchObject({ has_raw: true, has_compressed: false, playable: true });
+    expect(byId.get(502)).toMatchObject({ has_raw: true, has_compressed: false, playable: true });
+    expect(byId.get(503)).toMatchObject({ has_raw: true, has_compressed: false, playable: true });
+    expect(byId.get(504)).toMatchObject({ has_raw: true, has_compressed: true, playable: true });
+
+    // 2. Detail endpoint gates has_compressed
+    const detailRes = await request(app)
+      .get("/api/recordings/501")
+      .set("Authorization", `Bearer ${viewerToken}`);
+    expect(detailRes.status).toBe(200);
+    expect(detailRes.body.has_compressed).toBe(false);
+    expect(detailRes.body.has_raw).toBe(true);
+
+    // 3. Stream during VERIFYING falls back to RAW even when mode=compressed
+    const streamDefault = await request(app)
+      .get("/api/recordings/501/stream")
+      .set("Authorization", `Bearer ${viewerToken}`);
+    expect(streamDefault.status).toBe(200);
+    expect(Buffer.from(streamDefault.body).toString()).toBe(rawPayload.toString());
+
+    const streamCompMode = await request(app)
+      .get("/api/recordings/502/stream?mode=compressed")
+      .set("Authorization", `Bearer ${viewerToken}`);
+    expect(streamCompMode.status).toBe(200);
+    expect(Buffer.from(streamCompMode.body).toString()).toBe(rawPayload.toString());
+
+    // 4. Download during VERIFYING falls back to RAW even when mode=compressed
+    const dlRes = await request(app)
+      .get("/api/recordings/501/download?mode=compressed")
+      .set("Authorization", `Bearer ${viewerToken}`);
+    expect(dlRes.status).toBe(200);
+    expect(Buffer.from(dlRes.body).toString()).toBe(rawPayload.toString());
+
+    // 5. Completed with clean compressed_path serves compressed
+    const streamCompleted = await request(app)
+      .get("/api/recordings/504/stream")
+      .set("Authorization", `Bearer ${viewerToken}`);
+    expect(streamCompleted.status).toBe(200);
+    expect(Buffer.from(streamCompleted.body).toString()).toBe(compPayload.toString());
   });
 });

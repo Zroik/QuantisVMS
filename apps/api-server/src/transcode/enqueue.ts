@@ -329,79 +329,103 @@ export async function reconcileOrphanedQueued(
   staleSeconds = 600,
   options: ReconcileOrphanedOptions = {}
 ): Promise<number> {
-  const [rows] = await pool.query<any[]>(
-    `SELECT id, camera_id, raw_path, compressed_path, compressed_size_bytes,
-            raw_size_bytes, optimal_cq, vmaf_mean, vmaf_p25, quality_gate_met, status
-     FROM recordings
-     WHERE status IN ('QUEUED', 'PROBING', 'ENCODING', 'VERIFYING')
-       AND updated_at < DATE_SUB(UTC_TIMESTAMP(3), INTERVAL ? SECOND)
-     ORDER BY updated_at ASC
-     LIMIT 50`,
-    [staleSeconds]
-  );
+  const PAGE_SIZE = 50;
+  const MAX_SCAN_ROWS = 1000;
+  const seenIds = new Set<number>();
+  let offset = 0;
 
   let recoveryDirs: { compressedDir: string; tmpDir: string; dataDir: string } | null = null;
   const executor = options.executor ?? defaultProcessExecutor;
   let recovered = 0;
 
-  for (const row of rows) {
-    try {
-      const job = await queue.getJob(`rec-${row.id}`);
-      if (job) {
-        const state = await job.getState();
-        if (
-          state === "waiting" ||
-          state === "active" ||
-          state === "delayed" ||
-          state === "waiting-children" ||
-          state === "prioritized"
-        ) {
-          continue; // Job is alive; leave it alone.
-        }
-        await job.remove().catch(() => {});
-      }
+  while (offset < MAX_SCAN_ROWS) {
+    const [rows] = await pool.query<any[]>(
+      `SELECT id, camera_id, raw_path, compressed_path, compressed_size_bytes,
+              raw_size_bytes, optimal_cq, vmaf_mean, vmaf_p25, quality_gate_met, status
+       FROM recordings
+       WHERE status IN ('QUEUED', 'PROBING', 'ENCODING', 'VERIFYING')
+         AND updated_at < DATE_SUB(UTC_TIMESTAMP(3), INTERVAL ? SECOND)
+       ORDER BY CASE WHEN status IN ('PROBING', 'ENCODING', 'VERIFYING') THEN 0 ELSE 1 END ASC,
+                updated_at ASC,
+                id ASC
+       LIMIT ? OFFSET ?`,
+      [staleSeconds, PAGE_SIZE, offset]
+    );
 
-      if (row.status === "VERIFYING") {
-        if (!recoveryDirs) {
-          recoveryDirs = await resolveRecoveryStorageDirs(pool, options);
-        }
-        const ok = await recoverVerifyingRecording(pool, row, recoveryDirs, executor);
-        if (ok) recovered++;
-        continue;
-      }
+    if (!Array.isArray(rows) || rows.length === 0) {
+      break;
+    }
 
-      if (!row.raw_path || !fs.existsSync(row.raw_path)) {
-        if (!recoveryDirs) {
-          recoveryDirs = await resolveRecoveryStorageDirs(pool, options);
+    let newRowsInPage = 0;
+    for (const row of rows) {
+      const rowId = Number(row.id);
+      if (seenIds.has(rowId)) continue;
+      seenIds.add(rowId);
+      newRowsInPage++;
+
+      try {
+        const job = await queue.getJob(`rec-${row.id}`);
+        if (job) {
+          const state = await job.getState();
+          if (
+            state === "waiting" ||
+            state === "active" ||
+            state === "delayed" ||
+            state === "waiting-children" ||
+            state === "prioritized"
+          ) {
+            continue; // Job is alive; leave it alone.
+          }
+          await job.remove().catch(() => {});
         }
-        const mountHealthy = await isStorageMountHealthy(row.raw_path, recoveryDirs.dataDir);
-        if (!mountHealthy) {
-          console.warn(
-            `[Transcode Enqueue] Skipping orphan #${row.id}: storage mount unavailable (${recoveryDirs.dataDir})`
-          );
+
+        if (row.status === "VERIFYING") {
+          if (!recoveryDirs) {
+            recoveryDirs = await resolveRecoveryStorageDirs(pool, options);
+          }
+          const ok = await recoverVerifyingRecording(pool, row, recoveryDirs, executor);
+          if (ok) recovered++;
           continue;
         }
-        const jobTmpDir = path.join(recoveryDirs.tmpDir, `rec_${row.id}`);
-        await fsp.rm(jobTmpDir, { recursive: true, force: true }).catch(() => {});
-        await transitionRecordingStatus(pool, row.id, "SKIPPED", {
-          failure_reason: MISSING_RAW_ON_HEALTHY_MOUNT_REASON,
-        });
-        console.warn(
-          `[Transcode Enqueue] Marked orphaned ${row.status} recording #${row.id} SKIPPED: ${MISSING_RAW_ON_HEALTHY_MOUNT_REASON}`
-        );
-        recovered++;
-        continue;
-      }
 
-      const ok = await enqueueRecording(pool, queue, {
-        recordingId: row.id,
-        cameraId: row.camera_id,
-        rawPath: row.raw_path,
-      });
-      if (ok) recovered++;
-    } catch (err: any) {
-      console.warn(`[Transcode Enqueue] Orphan reconcile failed for #${row.id}: ${err?.message}`);
+        if (!row.raw_path || !fs.existsSync(row.raw_path)) {
+          if (!recoveryDirs) {
+            recoveryDirs = await resolveRecoveryStorageDirs(pool, options);
+          }
+          const mountHealthy = await isStorageMountHealthy(row.raw_path, recoveryDirs.dataDir);
+          if (!mountHealthy) {
+            console.warn(
+              `[Transcode Enqueue] Skipping orphan #${row.id}: storage mount unavailable (${recoveryDirs.dataDir})`
+            );
+            continue;
+          }
+          const jobTmpDir = path.join(recoveryDirs.tmpDir, `rec_${row.id}`);
+          await fsp.rm(jobTmpDir, { recursive: true, force: true }).catch(() => {});
+          await transitionRecordingStatus(pool, row.id, "SKIPPED", {
+            failure_reason: MISSING_RAW_ON_HEALTHY_MOUNT_REASON,
+          });
+          console.warn(
+            `[Transcode Enqueue] Marked orphaned ${row.status} recording #${row.id} SKIPPED: ${MISSING_RAW_ON_HEALTHY_MOUNT_REASON}`
+          );
+          recovered++;
+          continue;
+        }
+
+        const ok = await enqueueRecording(pool, queue, {
+          recordingId: row.id,
+          cameraId: row.camera_id,
+          rawPath: row.raw_path,
+        });
+        if (ok) recovered++;
+      } catch (err: any) {
+        console.warn(`[Transcode Enqueue] Orphan reconcile failed for #${row.id}: ${err?.message}`);
+      }
     }
+
+    if (rows.length < PAGE_SIZE || newRowsInPage === 0) {
+      break;
+    }
+    offset += PAGE_SIZE;
   }
 
   return recovered;

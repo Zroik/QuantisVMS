@@ -14,6 +14,8 @@ export interface ConsolidatorDeps {
   runFfmpegConcat?: (args: string[], timeoutMs?: number) => Promise<{ exitCode: number; stderr: string }>;
   probeDurationSec?: (filePath: string, timeoutMs?: number) => Promise<number>;
   verifyTailDecodable?: (filePath: string, seconds: number, timeoutMs?: number) => Promise<boolean>;
+  verifyFullIntegrity?: (filePath: string, timeoutMs?: number) => Promise<boolean>;
+  maxGroupsPerRun?: number;
   scratchDir?: string;
 }
 
@@ -32,6 +34,7 @@ export function resolveConsolidatorScratchDir(dataDir: string, explicitScratchDi
 const FAILURE_COOLDOWN_TTL_SEC = 300;
 const MAX_FAILURE_COOLDOWN_ENTRIES = 1000;
 const ACTIVITY_REBASE_CHUNK_SIZE = 200;
+const DEFAULT_MAX_GROUPS_PER_RUN = 5;
 
 // In-process concurrency mutex to guarantee never running multiple consolidation loops simultaneously
 let isConsolidating = false;
@@ -139,14 +142,13 @@ async function runFfmpegConcat(
   return { exitCode: res.exitCode ?? -1, stderr: res.stderr };
 }
 
-async function verifyTailDecodable(
+async function verifyFullIntegrity(
   filePath: string,
-  seconds: number,
-  timeoutMs: number = 30000
+  timeoutMs: number = 300000
 ): Promise<boolean> {
   const res = await defaultProcessExecutor(
     "ffmpeg",
-    ["-v", "error", "-sseof", `-${Math.max(1, Math.ceil(seconds))}`, "-i", filePath, "-f", "null", "-"],
+    ["-v", "error", "-i", filePath, "-map", "0:v:0", "-f", "null", "-"],
     timeoutMs
   );
   return !res.timedOut && res.exitCode === 0 && !res.stderr.trim();
@@ -473,7 +475,15 @@ export async function consolidateHourlyRecordings(
 
   const execConcat = deps.runFfmpegConcat ?? runFfmpegConcat;
   const execProbeDuration = deps.probeDurationSec ?? probeDurationSec;
-  const execVerifyTail = deps.verifyTailDecodable ?? verifyTailDecodable;
+  const execVerifyIntegrity =
+    deps.verifyFullIntegrity ??
+    (deps.verifyTailDecodable
+      ? (filePath: string) => deps.verifyTailDecodable!(filePath, 10)
+      : verifyFullIntegrity);
+  const maxGroupsPerRun =
+    deps.maxGroupsPerRun !== undefined
+      ? Math.max(1, Math.floor(deps.maxGroupsPerRun))
+      : DEFAULT_MAX_GROUPS_PER_RUN;
   const scratchDir = resolveConsolidatorScratchDir(dataDir, deps.scratchDir);
 
   isConsolidating = true;
@@ -500,7 +510,13 @@ export async function consolidateHourlyRecordings(
        ORDER BY hour_bucket ASC`
     );
 
+    let attemptedGroups = 0;
+
     for (const group of groups) {
+      if (attemptedGroups >= maxGroupsPerRun) {
+        break;
+      }
+
       const cameraId = Number(group.camera_id);
       const hourBucket = String(group.hour_bucket);
       const hourTimestamp = hourBucket.replace(/[- :]/g, "").slice(0, 10) + "0000";
@@ -538,6 +554,7 @@ export async function consolidateHourlyRecordings(
       const journalPath = getConsolidationJournalPath(mergedFilePath);
 
       let committed = false;
+      attemptedGroups++;
 
       try {
         await fsp.mkdir(tmpDir, { recursive: true });
@@ -641,9 +658,9 @@ export async function consolidateHourlyRecordings(
           );
         }
 
-        const decodable = await execVerifyTail(tempOutputFile, Math.min(10, exactDuration));
-        if (!decodable) {
-          throw new Error("Merged file failed tail-decode validation");
+        const integrityOk = await execVerifyIntegrity(tempOutputFile);
+        if (!integrityOk) {
+          throw new Error("Merged file failed full integrity validation");
         }
 
         // Stage validated artifact onto the destination filesystem before entering the DB transaction

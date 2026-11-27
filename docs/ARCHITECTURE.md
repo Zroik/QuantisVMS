@@ -19,7 +19,7 @@ flowchart TD
     end
 
     subgraph ComputePlane ["GPU Analytics & Compression"]
-        Vision["vms-ai-vision-worker (Python 3.12)\nYOLOv8n FP16 / Fingerprinted TensorRT\nSub-Second Class Toggle & 20s Activity Indexer"]
+        Vision["vms-ai-vision-worker (Python 3.12)\nYOLO26n FP16 / Fingerprinted TensorRT\nSub-Second Class Toggle & 20s Activity Indexer"]
         Transcoder["vms-transcode-worker (BullMQ v6)\n8-Bit VMAF Bisection Search (libvmaf_cuda)\nChunked NVENC AV1/HEVC + 5-Point Verification"]
     end
 
@@ -63,7 +63,7 @@ flowchart TD
 | `/live` | `live` | `LiveMatrixView.vue` | `AppLayout` (`requiresAuth: true`) | `/`, `/matrix`, `/:pathMatch(.*)*` |
 | `/playback` | `playback` | `TimelineView.vue` | `AppLayout` (`requiresAuth: true`) | `/timeline` |
 | `/monitor` | `monitor` | `HardwareMonitorView.vue` | `AppLayout` (`requiresAuth: true`) | `/hardware` |
-| `/vmaf` | `vmaf-telemetry` | `VmafTelemetryView.vue` | `AppLayout` (`requiresAuth: true`) | — |
+| `/processes` | `processes` | `ProcessingMonitorView.vue` | `AppLayout` (`requiresAuth: true`) | — |
 | `/configuration` | `configuration` | `ConfigurationShell.vue` | `AppLayout` (`requiresAuth: true`, `requiresAdmin: true`) | `/settings` |
 
 ---
@@ -88,14 +88,14 @@ flowchart TD
 3. On startup after an unclean exit (`SIGKILL`), `reconciler.ts` inspects interrupted `RECORDING` rows: valid fragments transition to `RAW`, while 0-byte/unreadable fragments transition to `SKIPPED` (`D-006`).
 
 ### B. AI Vision & Sub-Second Class Filtering
-1. `vms-ai-vision-worker` decodes frames via PyAV and runs Ultralytics object detection using default shipped weights `yolov8n.pt` (provisioned and SHA-256-verified by `scripts/fetch-yolo-model.mjs` into `/data/models/yolov8n.pt`; configurable via `AI_MODEL_NAME` / `MODEL_PATH` and `MODEL_DIR`), verifying GPU/TensorRT/Ultralytics SHA-256 engine fingerprints before loading cached `.engine` files.
+1. `vms-ai-vision-worker` decodes frames via PyAV and runs Ultralytics object detection using default shipped weights `yolo26n.pt` (provisioned and SHA-256-verified by `scripts/fetch-yolo-model.mjs` into `/data/models/yolo26n.pt`; configurable via `AI_MODEL_NAME` / `MODEL_PATH` and `MODEL_DIR`), verifying GPU/TensorRT/Ultralytics SHA-256 engine fingerprints before loading cached `.engine` files.
 2. `ToggleSync` listens to `ai:toggle` pub/sub and performs periodic `mget` revision reconciliation (`cam:{id}:rev`), updating per-camera class masks and confidence thresholds in `< 1s` without reloading model weights.
 3. Detections are aggregated into 20-second `recording_activity_windows` (`person=3, vehicle=2, pet=1, other=1`) and deduplicated in `ai_detection_events`.
 
 ### C. Smart Probing & 5-Point Verified Compression
 1. Eligible `RAW` segments (past `compressionDelayHours` or accelerated by `highWatermarkPct`) are enqueued into BullMQ v6 with shortest-job-first + aging + activity priority (`D-011`).
 2. Each 10-minute chunk's peak 20s activity window is probed in 8-bit `yuv420p` parity via CQ bisection (`18..48`) using `libvmaf_cuda` (with bounded watchdog fallback to CPU `libvmaf`) until `targetVmafMean` and `targetVmafP25` are satisfied.
-3. Before any original raw MP4 can be reclaimed after `retentionGraceHours`, all 5 verification gates must pass: (1) `ffprobe` container/stream validity, (2) frame count parity (`<= 1%` delta), (3) full decode error check, (4) post-encode sample VMAF verification at exact `start_offset_sec`, and (5) strict size reduction (`compressed < raw`, otherwise `SKIPPED`).
+3. Before any original raw MP4 can be reclaimed after `retentionGraceHours`, all 5 verification gates must pass: (1) `ffprobe` container/stream validity, (2) per-chunk frame count parity (`<= 2 * chunks` frames), (3) full decode error check with exact 0-tolerance frame-count verification (`verifyDecodeIntegrity`), (4) post-encode sample VMAF verification at exact `start_offset_sec`, and (5) strict size reduction (`compressed < raw`, otherwise `SKIPPED`).
 
 ---
 

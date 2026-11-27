@@ -4,8 +4,10 @@ import { calculateP25, calculatePercentile } from "./percentile.js";
 import { parseVmafJson } from "./parser.js";
 import {
   buildVmafArgs,
+  classifyVmafError,
   expectedVmafFrames,
   runVmafWithFallback,
+  VmafUnrecoverableError,
   type ProcessExecutor,
   type ProcessExecutionResult,
 } from "./runner.js";
@@ -360,5 +362,49 @@ describe("VMAF Runner, Watchdog & Fallback (Gate G1.4, G1.5)", () => {
     } finally {
       warnSpy.mockRestore();
     }
+  });
+
+  it("classifies deterministic invalid_input, gpu_unavailable, timeout, and transient errors", () => {
+    expect(classifyVmafError({ exitCode: 1, timedOut: false, stderr: "dist.mp4: No such file or directory" })).toBe("invalid_input");
+    expect(classifyVmafError({ exitCode: 187, timedOut: false, stderr: "" })).toBe("gpu_unavailable");
+    expect(classifyVmafError({ exitCode: 1, timedOut: false, stderr: "cuInit failed: no CUDA-capable device" })).toBe("gpu_unavailable");
+    expect(classifyVmafError({ exitCode: null, timedOut: true, stderr: "" })).toBe("timeout");
+    expect(classifyVmafError({ exitCode: 1, timedOut: false, stderr: "temporary I/O glitch" })).toBe("transient");
+  });
+
+  it("fails fast on invalid_input with VmafUnrecoverableError without CUDA retry or CPU fallback", async () => {
+    const executor = vi.fn<ProcessExecutor>(async () => ({
+      exitCode: 1,
+      timedOut: false,
+      stdout: "",
+      stderr: "ref.nut: No such file or directory",
+    }));
+
+    await expect(
+      runVmafWithFallback("dist.nut", "ref.nut", { executor, context: "recording=77" })
+    ).rejects.toBeInstanceOf(VmafUnrecoverableError);
+    expect(executor).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips duplicate CUDA retry on gpu_unavailable (exit 187 / cuInit) and falls back directly to CPU", async () => {
+    let calls = 0;
+    const executor = vi.fn<ProcessExecutor>(async (_cmd, args) => {
+      calls++;
+      const isCuda = args.some((a) => a.includes("libvmaf_cuda"));
+      if (isCuda) {
+        return { exitCode: 187, timedOut: false, stdout: "", stderr: "cuInit failed" };
+      }
+      const graph = args[args.indexOf("-filter_complex") + 1]!;
+      const logPath = graph.split("log_path='")[1]!.split("'")[0]!.replace(/\\:/g, ":");
+      await fs.writeFile(logPath, createMockVmafJson(50, 89.5));
+      return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+    });
+
+    const result = await runVmafWithFallback("dist.nut", "ref.nut", {
+      referenceFrames: 100,
+      executor,
+    });
+    expect(result.backend).toBe("cpu");
+    expect(calls).toBe(2);
   });
 });

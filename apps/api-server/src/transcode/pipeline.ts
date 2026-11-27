@@ -192,6 +192,64 @@ export function assertSourceTimelineCompleteness(
   return rawFrameCount;
 }
 
+export interface EstimateScratchBudgetOptions {
+  rawSizeBytes: number;
+  durationSec: number;
+  probeSampleSec: number;
+  chunkCount: number;
+  stageSource: boolean;
+  concurrencySlots?: number;
+}
+
+/**
+ * Estimates peak scratch disk bytes required for one or more concurrent transcode jobs:
+ * optional staged source + chunk MP4s + candidate FFV1 + cached reference FFV1s.
+ */
+export function estimateScratchBudgetBytes(options: EstimateScratchBudgetOptions): number {
+  const {
+    rawSizeBytes,
+    durationSec,
+    probeSampleSec,
+    chunkCount,
+    stageSource,
+  } = options;
+  const envConcurrency = Number(process.env.TRANSCODE_CONCURRENCY);
+  const concurrencySlots = Math.max(
+    1,
+    options.concurrencySlots ??
+      (Number.isFinite(envConcurrency) && envConcurrency > 0 ? Math.floor(envConcurrency) : 1)
+  );
+  const safeDuration = Math.max(1, Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 1);
+  const safeSampleSec = Math.min(safeDuration, Math.max(1, probeSampleSec));
+  const estimatedSampleFfv1Bytes = Math.ceil((rawSizeBytes / safeDuration) * safeSampleSec * 4);
+  const stagedSourceBytes = stageSource ? rawSizeBytes : 0;
+  const estimatedChunkMp4Bytes = rawSizeBytes;
+  const candidateFfv1Bytes = estimatedSampleFfv1Bytes;
+  const cachedReferenceFfv1Bytes = estimatedSampleFfv1Bytes * Math.max(1, chunkCount) * 2;
+  const perSlotBytes =
+    stagedSourceBytes + estimatedChunkMp4Bytes + candidateFfv1Bytes + cachedReferenceFfv1Bytes;
+  return perSlotBytes * concurrencySlots;
+}
+
+async function getDirectorySizeBytes(dirPath: string): Promise<number> {
+  let total = 0;
+  try {
+    const entries = await fsp.readdir(dirPath, { withFileTypes: true });
+    for (const entry of entries) {
+      const fullPath = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        total += await getDirectorySizeBytes(fullPath);
+      } else if (entry.isFile()) {
+        const st = await fsp.stat(fullPath).catch(() => null);
+        if (st) total += st.size;
+      }
+    }
+  } catch {
+    // ignore transient unlink/readdir races
+  }
+  return total;
+}
+
 export interface TranscodeJobOptions {
   pool: Pool;
   redis?: Redis | null;
@@ -214,6 +272,8 @@ export interface TranscodeJobOptions {
   stageRemoteRaw?: boolean | "reactive";
   mountInfoContent?: string;
   mountPlatform?: NodeJS.Platform;
+  statfsFn?: typeof fsp.statfs;
+  concurrencySlots?: number;
 }
 
 export interface TranscodeChunkPlanEntry {
@@ -692,6 +752,74 @@ export async function processRecordingTranscode(
       };
     }
 
+    const envStageMode = process.env.TRANSCODE_STAGE_REMOTE_RAW?.trim().toLowerCase();
+    const stagePolicy =
+      options.stageRemoteRaw !== undefined
+        ? options.stageRemoteRaw
+        : envStageMode === "false"
+          ? false
+          : envStageMode === "reactive"
+            ? "reactive"
+            : true;
+    const mountStageInfo = await shouldStageSourceToScratch(rawPath, effectiveTmpDir, {
+      mountInfoContent: options.mountInfoContent,
+      platform: options.mountPlatform,
+    });
+    const scratchIsLocal = !(
+      mountStageInfo.scratchFsType && NON_LOCAL_FS_TYPES.has(mountStageInfo.scratchFsType)
+    );
+    const willProactivelyStage =
+      stagePolicy === true &&
+      (options.stageRemoteRaw === true || mountStageInfo.stage);
+
+    const estDurationSec = Number(rec.duration_sec) > 0 ? Number(rec.duration_sec) : 600;
+    const estChunkPlan = computeTranscodeChunkPlan(estDurationSec, {
+      probeIntervalSec: options.probeIntervalSec,
+      maxChunksPerRecording: options.maxChunksPerRecording,
+      minTailChunkSec: options.minTailChunkSec,
+    });
+    const requiredScratchBytes = estimateScratchBudgetBytes({
+      rawSizeBytes,
+      durationSec: estDurationSec,
+      probeSampleSec,
+      chunkCount: estChunkPlan.chunks.length || 1,
+      stageSource: willProactivelyStage,
+      concurrencySlots: options.concurrencySlots,
+    });
+    await fsp.mkdir(effectiveTmpDir, { recursive: true });
+    const statfsFn = options.statfsFn ?? fsp.statfs;
+    const scratchStatfs = await statfsFn(effectiveTmpDir).catch(() => null);
+    if (scratchStatfs) {
+      const scratchFreeBytes = Number(scratchStatfs.bsize) * Number(scratchStatfs.bavail);
+      if (!Number.isFinite(scratchFreeBytes) || scratchFreeBytes < requiredScratchBytes) {
+        if (currentStatus === "QUEUED") {
+          await transitionRecordingStatus(pool, recordingId, "RAW");
+        }
+        if (redis) {
+          await redis
+            .publish(
+              "system:alert",
+              JSON.stringify({
+                level: "critical",
+                type: "scratch_budget_exceeded",
+                recording_id: recordingId,
+                free_bytes: Number.isFinite(scratchFreeBytes) ? scratchFreeBytes : null,
+                required_bytes: requiredScratchBytes,
+                timestamp: new Date().toISOString(),
+              })
+            )
+            .catch(() => {});
+        }
+        return {
+          recordingId,
+          status: "SKIPPED",
+          rawSizeBytes,
+          qualityGateMet: false,
+          failureReason: "SCRATCH_BUDGET_INSUFFICIENT",
+        };
+      }
+    }
+
     if (currentStatus !== "PROBING") {
       if (currentStatus !== "QUEUED") {
         await transitionRecordingStatus(pool, recordingId, "QUEUED");
@@ -711,41 +839,40 @@ export async function processRecordingTranscode(
     );
 
     const stageTimings: Record<string, number> = {};
+    let peakScratchBytes = 0;
+    const scratchMeasuredStages = new Set([
+      "stage_source_ext4",
+      "stage_reference",
+      "encode_probe",
+      "encode_final",
+      "verify_pair_staging",
+      "concat",
+      "publish_single_chunk",
+    ]);
     const measure = async <T>(stage: string, run: () => Promise<T>): Promise<T> => {
       const started = performance.now();
       try {
         return await run();
       } finally {
         stageTimings[stage] = (stageTimings[stage] ?? 0) + performance.now() - started;
+        if (scratchMeasuredStages.has(stage)) {
+          peakScratchBytes = Math.max(peakScratchBytes, await getDirectorySizeBytes(jobTmpDir));
+        }
       }
     };
 
-    const envStageMode = process.env.TRANSCODE_STAGE_REMOTE_RAW?.trim().toLowerCase();
-    const stagePolicy =
-      options.stageRemoteRaw !== undefined
-        ? options.stageRemoteRaw
-        : envStageMode === "false"
-          ? false
-          : envStageMode === "reactive"
-            ? "reactive"
-            : true;
-    const mountStageInfo = await shouldStageSourceToScratch(rawPath, effectiveTmpDir, {
-      mountInfoContent: options.mountInfoContent,
-      platform: options.mountPlatform,
-    });
-    const scratchIsLocal = !(
-      mountStageInfo.scratchFsType && NON_LOCAL_FS_TYPES.has(mountStageInfo.scratchFsType)
-    );
     let effectiveSourcePath = rawPath;
 
     const stageIntoJobScratch = async (reason: string): Promise<void> => {
       if (stagedSourcePath !== null) return;
+      await emitProgress("PROBING", 1, { detail: "stage_source_ext4" });
       const staged = await measure("stage_source_ext4", () =>
         stageSourceToScratch({
           rawPath,
           rawSizeBytes: rawStat.size,
           jobTmpDir,
           scratchRootDir: effectiveTmpDir,
+          statfsFn: options.statfsFn,
         })
       );
       stagedSourcePath = staged.stagedPath;
@@ -755,17 +882,17 @@ export async function processRecordingTranscode(
       );
     };
 
-    if (
-      stagePolicy === true &&
-      (options.stageRemoteRaw === true || mountStageInfo.stage)
-    ) {
+    if (willProactivelyStage) {
       await stageIntoJobScratch(
         mountStageInfo.sourceFsType ? `mount:${mountStageInfo.sourceFsType}` : "forced"
       );
     }
 
     const loadSourceMetadataAndTimeline = async (sourcePath: string) => {
-      const probe = await mediaRunner.probeMedia(sourcePath);
+      await emitProgress("PROBING", 2, { detail: "probe_metadata" });
+      const probe = await measure("probe_metadata", () =>
+        mediaRunner.probeMedia(sourcePath, { skipPacketCount: true })
+      );
       const durationSec =
         Number.isFinite(probe.duration) && probe.duration > 0
           ? probe.duration
@@ -773,7 +900,8 @@ export async function processRecordingTranscode(
       if (!Number.isFinite(durationSec) || durationSec <= 0) {
         throw new Error(`Invalid raw recording duration: ${durationSec}`);
       }
-      const timeline = await measure("timeline_source", () =>
+      await emitProgress("PROBING", 3, { detail: "timeline_source" });
+      const timeline = await measure("timeline_packets", () =>
         mediaRunner.probeVideoTimeline(sourcePath, {
           decodeTimeoutMs: Math.max(120_000, durationSec * 1000),
           threads: options.timelineThreads ?? (stagedSourcePath ? 6 : 2),
@@ -829,6 +957,16 @@ export async function processRecordingTranscode(
       optimalCq: number;
       chunkVideoPath: string;
       source: VideoWindow;
+      probeRef?: {
+        path: string;
+        sourcePath: string;
+        timelineOrigin: number;
+        timelineTick: number;
+        first: number;
+        last: number;
+        start: number;
+        end: number;
+      };
     }> = [];
     let droppedEmptyTail = false;
 
@@ -899,6 +1037,16 @@ export async function processRecordingTranscode(
       let gateMet: boolean | null = null;
       let chunkVmafMean: number | null = null;
       let chunkVmafP25: number | null = null;
+      let chunkProbeRef: {
+        path: string;
+        sourcePath: string;
+        timelineOrigin: number;
+        timelineTick: number;
+        first: number;
+        last: number;
+        start: number;
+        end: number;
+      } | undefined;
 
       if (winResult.samplingMode === "static_cache" && winResult.cachedCq) {
         optimalCq = winResult.cachedCq;
@@ -1018,7 +1166,17 @@ export async function processRecordingTranscode(
         chunkVmafMean = cqSearchRes.score.mean;
         chunkVmafP25 = cqSearchRes.score.p25;
 
-        await fsp.unlink(referencePath);
+        // Retain reference.nut until verification completes for potential reuse in primary check (#7)
+        chunkProbeRef = {
+          path: referencePath,
+          sourcePath: effectiveSourcePath,
+          timelineOrigin: rawTimeline.origin,
+          timelineTick: rawTimeline.tick,
+          first: sample.first,
+          last: sample.last,
+          start: sample.start,
+          end: sample.end,
+        };
 
         // Persist calibrated static CQ cache on static scene (HIGH-08)
         if (winResult.isStaticScene && gateMet) {
@@ -1041,6 +1199,7 @@ export async function processRecordingTranscode(
         optimalCq,
         chunkVideoPath: path.join(jobTmpDir, `chunk_${k}.mp4`),
         source,
+        probeRef: chunkProbeRef,
       });
 
       await pool.query(
@@ -1069,6 +1228,7 @@ export async function processRecordingTranscode(
         durationSec: chunk.durationSec,
         pixelFormat: finalPixelFormat,
         audioMode: chunkAudioMode,
+        faststart: chunkResults.length === 1,
         window: chunk.source,
       }));
     };
@@ -1108,8 +1268,20 @@ export async function processRecordingTranscode(
       encoder,
       totalDurationSec: mergedDurationSec,
     };
-    await emitProgress("ENCODING", 79, { total_chunks: chunkResults.length, detail: "concat" });
-    await measure("concat", () => mediaRunner.concatChunks(concatOptions));
+    const publishCandidateArtifact = async () => {
+      if (chunkResults.length === 1) {
+        await measure("publish_single_chunk", () =>
+          fsp.copyFile(chunkResults[0]!.chunkVideoPath, partialFinalPath!)
+        );
+      } else {
+        await measure("concat", () => mediaRunner.concatChunks(concatOptions));
+      }
+    };
+    await emitProgress("ENCODING", 79, {
+      total_chunks: chunkResults.length,
+      detail: chunkResults.length === 1 ? "single_chunk_publish" : "concat",
+    });
+    await publishCandidateArtifact();
 
     // 5. Verification Phase (Spec §8.6)
     await transitionRecordingStatus(pool, recordingId, "VERIFYING", {
@@ -1173,10 +1345,16 @@ export async function processRecordingTranscode(
 
     const recheckResults: Array<{ chunkIndex: number; mean: number; p25: number; gateMet: boolean; cq: number; backend: "cuda" | "cpu"; frames: number }> =
       [];
+    const verifiedChunkCache = new Map<
+      number,
+      {
+        key: string;
+        result: { chunkIndex: number; mean: number; p25: number; gateMet: boolean; cq: number; backend: "cuda" | "cpu"; frames: number };
+        backends: { cuda: number; cpu: number };
+      }
+    >();
     let failingChunks: typeof chunkResults = [];
     let verifyAttempt = 0;
-    let lastBackend: "cuda" | "cpu" = "cuda";
-    let lastFramesScored = 0;
     const verificationBackends = { cuda: 0, cpu: 0 };
 
     const independentWindows = new Map<number, VideoWindow | null>();
@@ -1199,9 +1377,39 @@ export async function processRecordingTranscode(
         if (outputLast > finalTimeline.pts.length) throw new Error(context + ": incomplete concat timeline");
         assertVideoCadence(chunkWindow, sliceVideoWindow(finalTimeline, outputFirst, outputLast), context + " concat");
 
+        const chunkStat = await fsp.stat(chunk.chunkVideoPath).catch(() => null);
+        const bitstreamKey = `${chunk.chunkIndex}:${chunk.optimalCq}:${chunkStat?.size ?? 0}:${Math.round(chunkStat?.mtimeMs ?? 0)}:${chunkTimeline.pts.length}`;
+        const cachedChunk = verifyAttempt > 0 ? verifiedChunkCache.get(chunk.chunkIndex) : undefined;
+        if (cachedChunk && cachedChunk.key === bitstreamKey && cachedChunk.result.gateMet) {
+          outputFirst = outputLast;
+          verificationBackends.cuda += cachedChunk.backends.cuda;
+          verificationBackends.cpu += cachedChunk.backends.cpu;
+          recheckResults.push(cachedChunk.result);
+          console.info("[VMAF verification]", JSON.stringify({
+            recordingId, chunkIndex: chunk.chunkIndex, pass: verifyAttempt,
+            reused: true, cq: cachedChunk.result.cq, scoredFrames: cachedChunk.result.frames,
+            backend: cachedChunk.result.backend, mean: cachedChunk.result.mean, p25: cachedChunk.result.p25,
+            gateMet: true,
+          }));
+          const reuseProgressPct = Math.min(
+            97,
+            85 + Math.round((recheckResults.length / Math.max(1, chunkResults.length)) * 12)
+          );
+          await emitProgress("VERIFYING", reuseProgressPct, {
+            chunk_index: chunk.chunkIndex,
+            total_chunks: chunkResults.length,
+            vmaf_mean: cachedChunk.result.mean,
+            vmaf_p25: cachedChunk.result.p25,
+            backend: cachedChunk.result.backend,
+            detail: "reused_passing_chunk",
+          });
+          continue;
+        }
+
         const absStart = computeChunkVerifyStartSec(chunk, verifySampleSec, expectedDurationSec);
         const duration = Math.min(verifySampleSec, chunk.startOffsetSec + chunk.durationSec - absStart);
         const primaryWindow = videoWindow(rawTimeline, absStart, duration);
+        const chunkBackends = { cuda: 0, cpu: 0 };
         const scoreWindow = async (reference: VideoWindow, sampleDurationSec: number, sampleRole: "primary" | "independent") => {
           const sampleContext = context + " role=" + sampleRole;
           const started = performance.now();
@@ -1211,7 +1419,20 @@ export async function processRecordingTranscode(
             outputFirst + reference.last - chunk.source.first);
           assertVideoCadence(reference, distorted, sampleContext + " verification sample");
 
-          const refCachePath = path.join(jobTmpDir, `c${chunk.chunkIndex}_${sampleRole}_verify-raw.nut`);
+          const canReuseProbeRef =
+            sampleRole === "primary" &&
+            chunk.probeRef !== undefined &&
+            chunk.probeRef.sourcePath === effectiveSourcePath &&
+            chunk.probeRef.timelineOrigin === rawTimeline.origin &&
+            chunk.probeRef.timelineTick === rawTimeline.tick &&
+            chunk.probeRef.first === reference.first &&
+            chunk.probeRef.last === reference.last &&
+            chunk.probeRef.start === reference.start &&
+            chunk.probeRef.end === reference.end &&
+            fs.existsSync(chunk.probeRef.path);
+          const refCachePath = canReuseProbeRef
+            ? chunk.probeRef!.path
+            : path.join(jobTmpDir, `c${chunk.chunkIndex}_${sampleRole}_verify-raw.nut`);
           let vmaf;
           try {
             await measure("verify_pair_staging", async () => {
@@ -1244,11 +1465,13 @@ export async function processRecordingTranscode(
           }
           const gateMet = vmaf.mean >= targetVmafMean && vmaf.p25 >= targetVmafP25;
           verificationBackends[vmaf.backend]++;
+          chunkBackends[vmaf.backend]++;
           console.info("[VMAF verification]", JSON.stringify({
             recordingId, chunkIndex: chunk.chunkIndex, pass: verifyAttempt, sampleRole,
             sourceFirst: reference.first, sourceLastExclusive: reference.last,
             sampleSec: sampleDurationSec, scoredFrames: vmaf.framesScored, backend: vmaf.backend,
-            mean: vmaf.mean, p25: vmaf.p25, gateMet, elapsedMs: Math.round(performance.now() - started),
+            mean: vmaf.mean, p25: vmaf.p25, gateMet, reusedProbeRef: canReuseProbeRef,
+            elapsedMs: Math.round(performance.now() - started),
           }));
           return { ...vmaf, gateMet };
         };
@@ -1283,16 +1506,16 @@ export async function processRecordingTranscode(
           ) : null;
         }
         outputFirst = outputLast;
-        lastBackend = (secondary ?? primary).backend;
-        lastFramesScored = primary.framesScored + (secondary?.framesScored ?? 0);
+        const chunkBackend: "cuda" | "cpu" = chunkBackends.cpu > 0 ? "cpu" : "cuda";
+        const chunkFramesScored = primary.framesScored + (secondary?.framesScored ?? 0);
         const gateMet = primary.gateMet && (secondary?.gateMet ?? true);
         const vmaf = {
           mean: Math.min(primary.mean, secondary?.mean ?? Infinity),
           p25: Math.min(primary.p25, secondary?.p25 ?? Infinity),
-          backend: lastBackend,
-          framesScored: lastFramesScored,
+          backend: chunkBackend,
+          framesScored: chunkFramesScored,
         };
-        recheckResults.push({
+        const chunkResultEntry = {
           chunkIndex: chunk.chunkIndex,
           mean: vmaf.mean,
           p25: vmaf.p25,
@@ -1300,13 +1523,21 @@ export async function processRecordingTranscode(
           cq: chunk.optimalCq,
           backend: vmaf.backend,
           frames: vmaf.framesScored,
-        });
+        };
+        recheckResults.push(chunkResultEntry);
+        if (gateMet) {
+          verifiedChunkCache.set(chunk.chunkIndex, {
+            key: bitstreamKey,
+            result: chunkResultEntry,
+            backends: chunkBackends,
+          });
+        }
         const verifyProgressPct =
           !gateMet && verifyAttempt < MAX_VERIFY_RETRIES
             ? verifyAttempt === 0
               ? 88
               : 93
-            : 85 + Math.round((recheckResults.length / Math.max(1, chunkResults.length)) * 13);
+            : Math.min(97, 85 + Math.round((recheckResults.length / Math.max(1, chunkResults.length)) * 12));
         await emitProgress(
           "VERIFYING",
           verifyProgressPct,
@@ -1348,12 +1579,22 @@ export async function processRecordingTranscode(
         );
       }
 
-      await measure("concat", () => mediaRunner.concatChunks(concatOptions));
+      await emitProgress("VERIFYING", verifyAttempt === 1 ? 90 : 95, {
+        total_chunks: chunkResults.length,
+        pass: verifyAttempt,
+        detail: "verify_retry",
+      });
+      await publishCandidateArtifact();
     }
 
+    const totalFramesScored = recheckResults.reduce((total, sample) => total + sample.frames, 0);
+    const sqlBackend: "cuda" | "cpu" = verificationBackends.cpu > 0 ? "cpu" : "cuda";
+    const summaryBackendLabel =
+      verificationBackends.cuda > 0 && verificationBackends.cpu > 0 ? "cuda+cpu" : sqlBackend;
     const reportVerificationTiming = () => console.info("[VMAF timing]", JSON.stringify({
       recordingId, retries: verifyAttempt, verificationBackends,
-      framesScored: recheckResults.reduce((total, sample) => total + sample.frames, 0),
+      framesScored: totalFramesScored,
+      peak_scratch_bytes: peakScratchBytes,
       stageMs: Object.fromEntries(
         Object.entries(stageTimings).map(([stage, milliseconds]) => [stage, Math.round(milliseconds)])
       ),
@@ -1447,14 +1688,11 @@ export async function processRecordingTranscode(
     const chunkDurationByIndex = new Map(
       chunkResults.map((c) => [c.chunkIndex, c.durationSec || 1])
     );
-    const totalWeightedDuration = chunkResults.reduce((acc, c) => acc + (c.durationSec || 1), 0);
-    const avgVmafMean = Number(
-      (
-        recheckResults.reduce(
-          (acc, r) => acc + r.mean * (chunkDurationByIndex.get(r.chunkIndex) || 1),
-          0
-        ) / Math.max(1, totalWeightedDuration)
-      ).toFixed(2)
+    const avgVmafMean = calculateWeightedVmafMean(
+      recheckResults.map((r) => ({
+        vmafMean: r.mean,
+        durationSec: chunkDurationByIndex.get(r.chunkIndex),
+      }))
     );
     const minVmafP25 = Number(Math.min(...recheckResults.map((r) => r.p25)).toFixed(2));
 
@@ -1482,8 +1720,8 @@ export async function processRecordingTranscode(
           minVmafP25,
           null,
           null,
-          lastBackend,
-          lastFramesScored,
+          sqlBackend,
+          totalFramesScored,
           recheckDurationMs,
         ]
       );
@@ -1551,7 +1789,8 @@ export async function processRecordingTranscode(
       vmaf_mean: avgVmafMean,
       vmaf_p25: minVmafP25,
       cq: minOptimalCq,
-      backend: lastBackend,
+      backend: summaryBackendLabel,
+      verification_backends: verificationBackends,
     });
 
     if (deleteRawAfterVerify && rawDeleteGraceSec === 0) {

@@ -72,20 +72,9 @@ export interface ExtractProbeReferenceOptions {
   timeoutMs?: number;
 }
 
-export interface ResolveProbeSampleSliceOptions {
-  inputPath: string;
-  sampleStartSec: number;
-  durationSec: number;
-  chunkStartSec?: number;
-  chunkDurationSec?: number;
-  chunkIndex?: number;
-  streamStartSec?: number;
+export interface ProbeMediaOptions {
   timeoutMs?: number;
-}
-
-export interface ProbeSampleSliceResult {
-  startOffsetSec: number;
-  frames: number;
+  skipPacketCount?: boolean;
 }
 
 export interface CountSliceFramesOptions {
@@ -118,6 +107,7 @@ export interface EncodeFinalChunkOptions {
   durationSec: number;
   pixelFormat: "nv12" | "p010le";
   audioMode?: EncoderAudioMode;
+  faststart?: boolean;
   timeoutMs?: number;
   window?: VideoWindow;
 }
@@ -467,11 +457,18 @@ export class TranscodeMediaRunner {
     return result.stdout;
   }
 
-  async probeMedia(filePath: string, timeoutMs = 60_000): Promise<ProbeMediaResult> {
+  async probeMedia(
+    filePath: string,
+    timeoutOrOptions: number | ProbeMediaOptions = 60_000
+  ): Promise<ProbeMediaResult> {
+    const timeoutMs =
+      typeof timeoutOrOptions === "number" ? timeoutOrOptions : (timeoutOrOptions.timeoutMs ?? 60_000);
+    const skipPacketCount =
+      typeof timeoutOrOptions === "object" ? Boolean(timeoutOrOptions.skipPacketCount) : false;
     const args = [
       "-v",
       "error",
-      "-count_packets",
+      ...(skipPacketCount ? [] : ["-count_packets"]),
       "-show_entries",
       "stream=codec_type,width,height,nb_frames,nb_read_packets,nb_read_frames,r_frame_rate,avg_frame_rate,duration,start_time",
       "-show_entries",
@@ -726,68 +723,6 @@ export class TranscodeMediaRunner {
   }
 
   /**
-   * Resolves a decodable probe slice directly on the source video without `-c copy`
-   * sample extraction, staying strictly within chunk bounds for `k > 0`.
-   */
-  async resolveProbeSampleSlice(
-    options: ResolveProbeSampleSliceOptions
-  ): Promise<ProbeSampleSliceResult> {
-    const {
-      inputPath,
-      sampleStartSec,
-      durationSec,
-      chunkStartSec,
-      chunkDurationSec,
-      chunkIndex,
-      streamStartSec,
-      timeoutMs = 30_000,
-    } = options;
-
-    let bestStart = sampleStartSec;
-    let bestFrames = await this.countSliceDecodableFrames({
-      filePath: inputPath,
-      startOffsetSec: sampleStartSec,
-      durationSec,
-      streamStartSec,
-      timeoutMs,
-    });
-
-    if (bestFrames < 0 || bestFrames > 1) {
-      return { startOffsetSec: bestStart, frames: bestFrames };
-    }
-
-    const fallbackStarts = buildProbeSampleFallbackStarts({
-      sampleStartSec,
-      durationSec,
-      chunkStartSec,
-      chunkDurationSec,
-      chunkIndex,
-    });
-
-    for (const fallbackStart of fallbackStarts) {
-      const frames = await this.countSliceDecodableFrames({
-        filePath: inputPath,
-        startOffsetSec: fallbackStart,
-        durationSec,
-        streamStartSec,
-        timeoutMs,
-      });
-      if (frames < 0) {
-        return { startOffsetSec: sampleStartSec, frames: -1 };
-      }
-      if (frames > bestFrames) {
-        bestStart = fallbackStart;
-        bestFrames = frames;
-      }
-      if (frames > 1) {
-        return { startOffsetSec: fallbackStart, frames };
-      }
-    }
-
-    return { startOffsetSec: bestStart, frames: bestFrames };
-  }
-
-  /**
    * Counts decodable video frames within `[startOffsetSec, startOffsetSec + durationSec)`
    * (offset by positive stream `start_time` when reported). Returns -1 when ffprobe output
    * does not expose frame or stream counts so callers never misclassify an unreadable stream
@@ -942,6 +877,9 @@ export class TranscodeMediaRunner {
           args.splice(-1, 0, "-af", 'atrim=start=' + shift.toFixed(6) + ':end=' + end.toFixed(6) + ',asetpts=PTS-(' + shift.toFixed(6) + ')/TB');
         }
       }
+    }
+    if (options.faststart) {
+      args.splice(-1, 0, "-movflags", "+faststart");
     }
     await this.runCommand(this.ffmpegBin, args, timeoutMs);
   }

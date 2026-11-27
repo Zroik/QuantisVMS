@@ -115,4 +115,112 @@ describe("ProcessingMonitorView", () => {
     expect(alert.exists()).toBe(true);
     expect(alert.text()).toContain("Network offline");
   });
+
+  it("renders Phase 2/3 stage tokens and timing metadata gracefully", async () => {
+    vi.spyOn(apiClient, "request").mockResolvedValue({
+      summary: {
+        activeCount: 4,
+        queuedCount: 0,
+        waitingRawCount: 0,
+        workerOnline: true,
+        compressionDelayHours: 1,
+      },
+      items: [
+        {
+          recordingId: 3001,
+          cameraId: 1,
+          cameraName: "Cam 1",
+          fileName: "a.mp4",
+          status: "PROBING",
+          stageDetail: "stage_source_ext4",
+          progressPct: 12,
+          chunkCurrent: null,
+          chunkTotal: null,
+          durationSec: 60,
+          rawSizeBytes: 100_000_000,
+          compressedSizeBytes: null,
+          optimalCq: null,
+          vmafMean: null,
+          vmafP25: null,
+          attempts: 0,
+          updatedAt: "2026-11-23T06:24:57.000Z",
+          queued_at: "2026-11-23T06:20:00.000Z",
+          processing_started_at: "2026-11-23T06:24:00.000Z",
+          stage_started_at: "2026-11-23T06:24:30.000Z",
+        },
+        {
+          recordingId: 3002,
+          cameraId: 1,
+          cameraName: "Cam 1",
+          fileName: "b.mp4",
+          status: "PROBING",
+          stageDetail: "probe_metadata",
+          progressPct: 15,
+          chunkCurrent: null,
+          chunkTotal: null,
+          durationSec: 60,
+          rawSizeBytes: 100_000_000,
+          compressedSizeBytes: null,
+          optimalCq: null,
+          vmafMean: null,
+          vmafP25: null,
+          attempts: 0,
+          updatedAt: "2026-11-23T06:24:57.000Z",
+          processing_started_at: "2026-11-23T06:24:10.000Z",
+        },
+        {
+          recordingId: 3003,
+          cameraId: 1,
+          cameraName: "Cam 1",
+          fileName: "c.mp4",
+          status: "PROBING",
+          stageDetail: "timeline_source",
+          progressPct: 18,
+          chunkCurrent: null,
+          chunkTotal: null,
+          durationSec: 60,
+          rawSizeBytes: 100_000_000,
+          compressedSizeBytes: null,
+          optimalCq: null,
+          vmafMean: null,
+          vmafP25: null,
+          attempts: 0,
+          updatedAt: "2026-11-23T06:24:57.000Z",
+          queued_at: "2026-11-23T06:21:00.000Z",
+        },
+        {
+          recordingId: 3004,
+          cameraId: 1,
+          cameraName: "Cam 1",
+          fileName: "d.mp4",
+          status: "VERIFYING",
+          stageDetail: "verify_retry",
+          progressPct: 90,
+          chunkCurrent: 2,
+          chunkTotal: 4,
+          durationSec: 60,
+          rawSizeBytes: 100_000_000,
+          compressedSizeBytes: null,
+          optimalCq: 28,
+          vmafMean: null,
+          vmafP25: null,
+          attempts: 1,
+          updatedAt: "2026-11-23T06:24:57.000Z",
+        },
+      ],
+    });
+
+    const wrapper = mount(ProcessingMonitorView);
+    await flushPromises();
+
+    const rows = wrapper.findAll("tbody tr");
+    expect(rows).toHaveLength(4);
+    expect(rows[0]!.text()).toContain("Staging source to scratch");
+    expect(rows[0]!.text()).toContain("Stage ");
+    expect(rows[1]!.text()).toContain("Probing media metadata");
+    expect(rows[1]!.text()).toContain("Started ");
+    expect(rows[2]!.text()).toContain("Scanning source timeline");
+    expect(rows[2]!.text()).toContain("Queued ");
+    expect(rows[3]!.text()).toContain("Re-encoding chunk 2/4 for VMAF retry");
+  });
 });

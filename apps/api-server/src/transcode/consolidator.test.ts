@@ -1652,3 +1652,116 @@ describe("Worker scratch headroom & mount-loss retry protection", () => {
     ).toBe(true);
   });
 });
+
+describe("Finding #4 & #11: Consolidator full integrity check & batch cap", () => {
+  let tempTestDir: string;
+
+  beforeEach(async () => {
+    clearConsolidatorFailureCooldowns();
+    tempTestDir = await fsp.mkdtemp(path.join(os.tmpdir(), "quantis-consolidator-f4-"));
+    await fsp.mkdir(path.join(tempTestDir, "raw", "cam1"), { recursive: true });
+    await fsp.mkdir(path.join(tempTestDir, "tmp"), { recursive: true });
+  });
+
+  afterEach(async () => {
+    await fsp.rm(tempTestDir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  it("aborts consolidation and preserves supersededRawPaths when mid-file corruption fails full integrity check", async () => {
+    const seg1 = path.join(tempTestDir, "raw", "cam1", "20261102_040000.mp4");
+    const seg2 = path.join(tempTestDir, "raw", "cam1", "20261102_043000.mp4");
+    await fsp.writeFile(seg1, Buffer.alloc(2048, 0x01));
+    await fsp.writeFile(seg2, Buffer.alloc(2048, 0x02));
+
+    const { pool, recordings, getCounts } = createConsolidatorMockPool({
+      recordings: [
+        {
+          id: 101,
+          camera_id: 1,
+          started_at: "2026-11-02 04:00:00",
+          ended_at: "2026-11-02 04:30:00",
+          duration_sec: 1800,
+          raw_path: seg1,
+          raw_size_bytes: 2048,
+          status: "RAW",
+        },
+        {
+          id: 102,
+          camera_id: 1,
+          started_at: "2026-11-02 04:30:00",
+          ended_at: "2026-11-02 05:00:00",
+          duration_sec: 1800,
+          raw_path: seg2,
+          raw_size_bytes: 2048,
+          status: "RAW",
+        },
+      ],
+    });
+
+    const result = await consolidateHourlyRecordings(pool, tempTestDir, undefined, {
+      runFfmpegConcat: async (args) => {
+        const outPath = args[args.length - 1]!;
+        await fsp.writeFile(outPath, Buffer.alloc(4096, 0xaa));
+        return { exitCode: 0, stderr: "" };
+      },
+      probeDurationSec: async () => 3600,
+      // Tail decode would have passed, but full integrity catches mid-file corruption
+      verifyTailDecodable: async () => true,
+      verifyFullIntegrity: async () => false,
+    });
+
+    expect(result).toEqual({ hoursConsolidated: 0, segmentsMerged: 0 });
+    expect(getCounts()).toEqual({ commitCount: 0, rollbackCount: 0 });
+    // Superseded raw segments must remain intact on disk
+    await expect(fsp.stat(seg1)).resolves.toBeDefined();
+    await expect(fsp.stat(seg2)).resolves.toBeDefined();
+    expect(recordings).toHaveLength(2);
+  });
+
+  it("caps consolidation groups per run via maxGroupsPerRun", async () => {
+    const recs: MockRecording[] = [];
+    for (let h = 1; h <= 3; h++) {
+      const hh = String(h).padStart(2, "0");
+      const s1 = path.join(tempTestDir, "raw", "cam1", `20261102_${hh}0000.mp4`);
+      const s2 = path.join(tempTestDir, "raw", "cam1", `20261102_${hh}3000.mp4`);
+      await fsp.writeFile(s1, Buffer.alloc(2048, 0x01));
+      await fsp.writeFile(s2, Buffer.alloc(2048, 0x02));
+      recs.push(
+        {
+          id: h * 10 + 1,
+          camera_id: 1,
+          started_at: `2026-11-02 ${hh}:00:00`,
+          ended_at: `2026-11-02 ${hh}:30:00`,
+          duration_sec: 1800,
+          raw_path: s1,
+          raw_size_bytes: 2048,
+          status: "RAW",
+        },
+        {
+          id: h * 10 + 2,
+          camera_id: 1,
+          started_at: `2026-11-02 ${hh}:30:00`,
+          ended_at: `2026-11-02 ${hh}:59:00`,
+          duration_sec: 1740,
+          raw_path: s2,
+          raw_size_bytes: 2048,
+          status: "RAW",
+        }
+      );
+    }
+
+    const { pool } = createConsolidatorMockPool({ recordings: recs });
+    const result = await consolidateHourlyRecordings(pool, tempTestDir, undefined, {
+      maxGroupsPerRun: 2,
+      runFfmpegConcat: async (args) => {
+        const outPath = args[args.length - 1]!;
+        await fsp.writeFile(outPath, Buffer.alloc(4096, 0xaa));
+        return { exitCode: 0, stderr: "" };
+      },
+      probeDurationSec: async () => 3540,
+      verifyFullIntegrity: async () => true,
+    });
+
+    expect(result).toEqual({ hoursConsolidated: 2, segmentsMerged: 4 });
+  });
+});

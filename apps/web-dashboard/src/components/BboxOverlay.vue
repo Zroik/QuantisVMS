@@ -1,5 +1,13 @@
 <template>
   <div class="absolute inset-0 pointer-events-none overflow-hidden" ref="containerRef">
+    <div
+      v-if="isHls"
+      class="absolute top-2 left-2 px-2 py-0.5 rounded bg-black/75 text-zinc-200 text-[11px] font-medium select-none"
+      role="status"
+    >
+      {{ t("matrix.hlsOverlayDisabled") }}
+    </div>
+
     <!-- SVG Layer for Bounding Boxes -->
     <svg
       v-if="!isHls && videoRect.width > 0 && videoRect.height > 0"
@@ -46,7 +54,10 @@
 
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch } from "vue";
+import { useI18n } from "../i18n/index.js";
 import type { DetectionBox } from "../stores/socket.js";
+
+const { t } = useI18n();
 
 const props = withDefaults(
   defineProps<{

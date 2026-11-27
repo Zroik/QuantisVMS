@@ -6,7 +6,11 @@ import os from "node:os";
 import path from "node:path";
 import type { Pool } from "mysql2/promise";
 import type { ProcessExecutor } from "../vmaf/runner.js";
-import { computeTranscodeChunkPlan, processRecordingTranscode } from "./pipeline.js";
+import {
+  computeTranscodeChunkPlan,
+  estimateScratchBudgetBytes,
+  processRecordingTranscode,
+} from "./pipeline.js";
 
 interface FakeRecording {
   id: number;
@@ -781,8 +785,8 @@ describe("Pipeline chunking, tail guards, mount-aware ENOENT, and immediate scra
     ).toBe(false);
     // Every previous dist_cq*.mp4 was unlinked before the next bisection probe ran
     expect(leftoversOnSubsequentProbe.every((n) => n === 0)).toBe(true);
-    // Both dist_cq*.mp4 and vmaf_*.json were unlinked before ENCODING started
-    expect(leftoversDuringEncoding).toEqual([]);
+    // Both dist_cq*.mp4 and vmaf_*.json were unlinked before ENCODING started; reference.nut is retained for primary verification
+    expect(leftoversDuringEncoding).toEqual(["reference.nut"]);
     // Check 5 vmaf_*.json unlinked before chunk 1 verification starts
     expect(verifyLeftoversAfterChunk0).toEqual([]);
     expect(check5VmafCalls).toBe(4);
@@ -1402,7 +1406,235 @@ describe("Pipeline chunking, tail guards, mount-aware ENOENT, and immediate scra
     // Check 5 scores the certified pair without independently seeking either input.
     for (const args of multiWithAudio.check5VmafCmds) {
       expect(args).not.toContain("-ss");
-      expect(args.some(arg => arg.endsWith("verify-raw.nut"))).toBe(true);
+      expect(args.some(arg => arg.endsWith("verify-raw.nut") || arg.endsWith("reference.nut"))).toBe(true);
     }
+  });
+
+  it("accumulates totalFramesScored & mixed-backend summary, reuses passing chunks on retry, skips duplicate -count_packets, emits granular progress, and enforces scratch budget", async () => {
+    const rawPath = path.join(rawDir, "rec_multi_remediation.mp4");
+    await fsp.writeFile(rawPath, Buffer.alloc(1024 * 1024, 0x11));
+
+    const { pool, probeLogs } = createUnitPool({
+      id: 218,
+      camera_id: 1,
+      raw_path: rawPath,
+      compressed_path: null,
+      raw_size_bytes: 1024 * 1024,
+      compressed_size_bytes: null,
+      duration_sec: 120,
+      status: "QUEUED",
+      failure_reason: null,
+    });
+
+    const publishedEvents: Array<{ channel: string; payload: any }> = [];
+    const fakeRedis = {
+      publish: async (channel: string, msg: string) => {
+        publishedEvents.push({ channel, payload: JSON.parse(msg) });
+        return 1;
+      },
+      hset: async () => 1,
+      hdel: async () => 1,
+      expire: async () => 1,
+    } as any;
+
+    const sourceProbeCmds: string[][] = [];
+    const finalEncodeChunks: string[] = [];
+    const verifyVmafChunks: Array<{ chunk: number; pass: number; isCuda: boolean; refPath: string }> = [];
+    const concatCmds: string[][] = [];
+    const infoLogs: string[] = [];
+    const origInfo = console.info;
+    console.info = (...args: any[]) => {
+      infoLogs.push(args.map(String).join(" "));
+    };
+
+    try {
+      const executor: ProcessExecutor = async (cmd, args) => {
+        if (cmd.includes("ffprobe")) {
+          if (args.at(-1) === rawPath || args.at(-1)?.endsWith("source_input.mp4")) {
+            if (!args.includes("-show_frames")) {
+              sourceProbeCmds.push(args);
+            }
+          }
+          return {
+            exitCode: 0,
+            timedOut: false,
+            stdout: JSON.stringify({
+              streams: [
+                {
+                  codec_type: "video",
+                  width: 1280,
+                  height: 720,
+                  nb_frames: "3000",
+                  avg_frame_rate: "25/1",
+                  start_time: "0",
+                },
+              ],
+              format: { duration: "120.0", size: "500000", start_time: "0" },
+            }),
+            stderr: "",
+          };
+        }
+        if (args.includes("-filter_complex")) {
+          const filter = args[args.indexOf("-filter_complex") + 1]!;
+          const logPath = filter.split("log_path='")[1]!.split("'")[0]!.replace(/\\:/g, ":");
+          const isCuda = filter.includes("libvmaf_cuda");
+          const isVerify = args.some((a) => a.endsWith("verify-dist.nut"));
+          const refPath = args[args.lastIndexOf("-i") + 1]!;
+          if (isVerify) {
+            const isChunk0 = refPath.includes("chunk_0") || refPath.includes("c0_");
+            const chunkIdx = isChunk0 ? 0 : 1;
+            const passMatch = refPath.includes("chunk_") ? 0 : 0;
+            const priorForChunk = verifyVmafChunks.filter((v) => v.chunk === chunkIdx).length;
+            verifyVmafChunks.push({ chunk: chunkIdx, pass: passMatch, isCuda, refPath });
+            if (chunkIdx === 1 && isCuda) {
+              // Force mixed backend: chunk 1 falls back to CPU
+              return { exitCode: 187, timedOut: false, stdout: "", stderr: "cuInit failed" };
+            }
+            const framesCount = isCuda ? 250 : 125;
+            // Chunk 1 fails on first verify pass, passes on retry
+            const failChunk1 = chunkIdx === 1 && priorForChunk === 1;
+            const mean = failChunk1 ? 78.0 : 92.0;
+            const p25 = failChunk1 ? 74.0 : 90.0;
+            const frames = Array.from({ length: framesCount }, (_, i) => ({
+              frameNum: isCuda ? i : i * 2,
+              metrics: { vmaf: i === 0 ? p25 : mean },
+            }));
+            await fsp.writeFile(logPath, JSON.stringify({ pooled_metrics: { vmaf: { mean } }, frames }));
+            return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+          }
+          // CQ probe phase
+          const frames = Array.from({ length: 250 }, (_, i) => ({
+            frameNum: i,
+            metrics: { vmaf: 91.0 },
+          }));
+          await fsp.writeFile(logPath, JSON.stringify({ pooled_metrics: { vmaf: { mean: 91.0 } }, frames }));
+          return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+        }
+        if (args.includes("-f") && args.includes("null")) {
+          return { exitCode: 0, timedOut: false, stdout: "frame=3000\nprogress=end\n", stderr: "" };
+        }
+        if (args.includes("-f") && args.includes("concat")) {
+          concatCmds.push(args);
+          await fsp.writeFile(args[args.length - 1]!, Buffer.alloc(400 * 1024, 0x22));
+          return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+        }
+        const outPath = args[args.length - 1]!;
+        if (path.basename(outPath).startsWith("chunk_")) {
+          finalEncodeChunks.push(path.basename(outPath));
+        }
+        if (outPath.endsWith(".mp4") || outPath.endsWith(".nut")) {
+          await fsp.writeFile(outPath, Buffer.alloc(400 * 1024, 0x33));
+        }
+        return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+      };
+
+      const res = await processRecordingTranscode(218, {
+        pool,
+        redis: fakeRedis,
+        compressedDir,
+        tmpDir,
+        probeIntervalSec: 60,
+        probeSampleSec: 10,
+        stageRemoteRaw: true,
+        statfsFn: async () => ({
+          type: 0,
+          bsize: 4096,
+          blocks: 10_000_000,
+          bfree: 5_000_000,
+          bavail: 5_000_000,
+          files: 1000,
+          ffree: 1000,
+        }) as any,
+        executor: withVideoTimeline(executor),
+      });
+
+      expect(res.status).toBe("COMPLETED");
+
+      // #6 & #8: source probeMedia omits -count_packets
+      expect(sourceProbeCmds).toHaveLength(1);
+      expect(sourceProbeCmds[0]).not.toContain("-count_packets");
+
+      // #5: pass 0 encodes chunk_0 and chunk_1; retry pass 1 re-encodes ONLY chunk_1; concat runs twice
+      expect(finalEncodeChunks).toEqual(["chunk_0.mp4", "chunk_1.mp4", "chunk_1.mp4"]);
+      expect(concatCmds).toHaveLength(2);
+      // Chunk 0 primary+independent scored once on pass 0 and NOT re-scored on pass 1
+      const chunk0VerifyCalls = verifyVmafChunks.filter((v) => v.chunk === 0);
+      expect(chunk0VerifyCalls.length).toBe(2); // primary + independent (60s chunk >= 60s) on pass 0 only
+      expect(chunk0VerifyCalls[0]!.refPath).toContain("reference.nut"); // #7: reused reference.nut
+
+      // #12: SQL iteration_num=0 row accumulates frames across ALL chunks (500 + 250 = 750)
+      const iter0Log = probeLogs.find((p: any[]) => p[2] === 0);
+      expect(iter0Log).toBeDefined();
+      expect(iter0Log![9]).toBe(750);
+      expect(["cuda", "cpu"]).toContain(iter0Log![8]);
+
+      const completedEvent = publishedEvents.find(
+        (e) => e.channel === "vmaf:progress" && e.payload.phase === "COMPLETED"
+      );
+      expect(completedEvent?.payload.backend).toBe("cuda+cpu");
+      expect(completedEvent?.payload.verification_backends).toEqual({ cuda: 2, cpu: 2 });
+
+      // #13: Granular progress details and [VMAF timing] fields
+      const details = publishedEvents
+        .filter((e) => e.channel === "vmaf:progress")
+        .map((e) => e.payload.detail)
+        .filter(Boolean);
+      expect(details).toEqual(
+        expect.arrayContaining([
+          "stage_source_ext4",
+          "probe_metadata",
+          "timeline_source",
+          "verify_retry",
+          "decode_verify",
+        ])
+      );
+      const timingLine = infoLogs.find((l) => l.startsWith("[VMAF timing]"));
+      expect(timingLine).toBeDefined();
+      const timingJson = JSON.parse(timingLine!.replace("[VMAF timing] ", ""));
+      expect(timingJson.peak_scratch_bytes).toBeGreaterThan(0);
+      expect(timingJson.stageMs.probe_metadata).toBeGreaterThanOrEqual(0);
+      expect(timingJson.stageMs.timeline_packets).toBeGreaterThanOrEqual(0);
+    } finally {
+      console.info = origInfo;
+    }
+
+    // #10: Comprehensive scratch budget admission
+    const singleBudget = estimateScratchBudgetBytes({
+      rawSizeBytes: 100 * 1024 * 1024,
+      durationSec: 600,
+      probeSampleSec: 10,
+      chunkCount: 1,
+      stageSource: true,
+      concurrencySlots: 1,
+    });
+    const twoSlotBudget = estimateScratchBudgetBytes({
+      rawSizeBytes: 100 * 1024 * 1024,
+      durationSec: 600,
+      probeSampleSec: 10,
+      chunkCount: 1,
+      stageSource: true,
+      concurrencySlots: 2,
+    });
+    expect(twoSlotBudget).toBe(singleBudget * 2);
+
+    const budgetSkip = await processRecordingTranscode(218, {
+      pool,
+      redis: fakeRedis,
+      compressedDir,
+      tmpDir,
+      probeSampleSec: 10,
+      concurrencySlots: 2,
+      statfsFn: async () => ({
+        type: 0,
+        bsize: 4096,
+        blocks: 1000,
+        bfree: 10,
+        bavail: 10, // 40KB free << required scratch budget
+        files: 1000,
+        ffree: 1000,
+      }) as any,
+    });
+    expect(budgetSkip.status).toBe("SKIPPED");
+    expect(budgetSkip.failureReason).toBe("SCRATCH_BUDGET_INSUFFICIENT");
   });
 });

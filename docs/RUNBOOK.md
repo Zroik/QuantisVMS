@@ -11,7 +11,7 @@ This runbook documents deployment, secret rotation, MySQL backup/restore, GPU ve
 # 1. Generate strong random secrets in .env (refuses to overwrite without --force)
 pnpm env
 
-# 2. Download and SHA-256 verify YOLOv8n weights into ./data/models/yolov8n.pt
+# 2. Download and SHA-256 verify YOLO26n weights into ./data/models/yolo26n.pt
 node scripts/fetch-yolo-model.mjs
 
 # 3. Install dependencies and build workspace bundles

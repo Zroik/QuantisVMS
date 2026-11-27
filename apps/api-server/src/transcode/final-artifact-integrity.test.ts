@@ -249,7 +249,7 @@ describe("Final-artifact decode integrity across quality retries", () => {
       failure_reason: null,
     });
 
-    let concatCount = 0;
+    let finalEncodeCount = 0;
     let postConcatVmafCount = 0;
     let decodeCount = 0;
 
@@ -271,8 +271,8 @@ describe("Final-artifact decode integrity across quality retries", () => {
       if (args.includes("-f") && args.includes("null") && !args.includes("-filter_complex")) {
         decodeCount++;
         expect(args).toContain("-xerror");
-        // The second concat produced a file with corruption outside the VMAF sample range
-        if (concatCount >= 2) {
+        // The second final encode produced a file with corruption outside the VMAF sample range
+        if (finalEncodeCount >= 2) {
           return {
             exitCode: 1,
             timedOut: false,
@@ -285,13 +285,13 @@ describe("Final-artifact decode integrity across quality retries", () => {
       if (args.includes("-filter_complex")) {
         const filter = args[args.indexOf("-filter_complex") + 1]!;
         const logPath = filter.split("log_path='")[1]!.split("'")[0]!.replace(/\\:/g, ":");
-        if (concatCount === 0) {
+        if (finalEncodeCount === 0) {
           // CQ probe phase: pass gate
           await fsp.writeFile(logPath, makeVmafJson(100, 90.0, 86.0));
         } else {
           postConcatVmafCount++;
-          // First post-concat check fails gate -> forces retry re-encode + re-concat.
-          // Second post-concat check passes gate (corruption is outside sample window).
+          // First post-encode check fails gate -> forces retry re-encode.
+          // Second post-encode check passes gate (corruption is outside sample window).
           if (postConcatVmafCount === 1) {
             await fsp.writeFile(logPath, makeVmafJson(100, 78.0, 74.0));
           } else {
@@ -300,13 +300,10 @@ describe("Final-artifact decode integrity across quality retries", () => {
         }
         return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
       }
-      if (args.includes("-f") && args.includes("concat")) {
-        concatCount++;
-        const outPath = args[args.length - 1]!;
-        await fsp.writeFile(outPath, Buffer.alloc(400 * 1024, 0x22));
-        return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
-      }
       const outPath = args[args.length - 1]!;
+      if (path.basename(outPath).startsWith("chunk_")) {
+        finalEncodeCount++;
+      }
       if (outPath.endsWith(".mp4")) {
         await fsp.writeFile(outPath, Buffer.alloc(400 * 1024, 0x33));
       }
@@ -323,7 +320,7 @@ describe("Final-artifact decode integrity across quality retries", () => {
       })
     ).rejects.toThrow(/Corrupt frame outside VMAF sample window/);
 
-    expect(concatCount).toBe(2);
+    expect(finalEncodeCount).toBe(2);
     expect(postConcatVmafCount).toBe(2);
     expect(decodeCount).toBe(1);
     expect(rec.status).toBe("FAILED");
@@ -350,9 +347,9 @@ describe("Final-artifact decode integrity across quality retries", () => {
       quality_gate_met: null,
     });
 
-    let concatCount = 0;
+    let finalEncodeCount = 0;
     let postConcatVmafCount = 0;
-    let decodeAtConcat = 0;
+    let decodeAtFinalEncode = 0;
 
     const executor: ProcessExecutor = async (cmd, args) => {
       if (cmd.includes("ffprobe")) {
@@ -370,14 +367,14 @@ describe("Final-artifact decode integrity across quality retries", () => {
         };
       }
       if (args.includes("-f") && args.includes("null") && !args.includes("-filter_complex")) {
-        decodeAtConcat = concatCount;
+        decodeAtFinalEncode = finalEncodeCount;
         expect(args).toContain("-xerror");
         return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
       }
       if (args.includes("-filter_complex")) {
         const filter = args[args.indexOf("-filter_complex") + 1]!;
         const logPath = filter.split("log_path='")[1]!.split("'")[0]!.replace(/\\:/g, ":");
-        if (concatCount === 0) {
+        if (finalEncodeCount === 0) {
           await fsp.writeFile(logPath, probePassed ? makeVmafJson(100, 90.0, 86.0) : makeVmafJson(100, 80.0, 76.0));
         } else {
           postConcatVmafCount++;
@@ -388,13 +385,10 @@ describe("Final-artifact decode integrity across quality retries", () => {
         }
         return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
       }
-      if (args.includes("-f") && args.includes("concat")) {
-        concatCount++;
-        const outPath = args[args.length - 1]!;
-        await fsp.writeFile(outPath, Buffer.alloc(400 * 1024, 0x22));
-        return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
-      }
       const outPath = args[args.length - 1]!;
+      if (path.basename(outPath).startsWith("chunk_")) {
+        finalEncodeCount++;
+      }
       if (outPath.endsWith(".mp4")) {
         await fsp.writeFile(outPath, Buffer.alloc(400 * 1024, 0x33));
       }
@@ -410,8 +404,8 @@ describe("Final-artifact decode integrity across quality retries", () => {
     });
 
     expect(result.status).toBe("COMPLETED");
-    expect(concatCount).toBe(probePassed ? 2 : 1);
-    expect(decodeAtConcat).toBe(concatCount);
+    expect(finalEncodeCount).toBe(probePassed ? 2 : 1);
+    expect(decodeAtFinalEncode).toBe(finalEncodeCount);
     expect(fs.existsSync(rawPath)).toBe(true);
     expect(fs.existsSync(path.join(compDir, "cam1", "rec_903.mp4"))).toBe(true);
     expect(rec.status).toBe("COMPLETED");
@@ -435,7 +429,7 @@ describe("Final-artifact decode integrity across quality retries", () => {
       failure_reason: null,
     });
 
-    let concatCount = 0;
+    let finalEncodeCount = 0;
 
     const executor: ProcessExecutor = async (cmd, args) => {
       if (cmd.includes("ffprobe")) {
@@ -457,17 +451,14 @@ describe("Final-artifact decode integrity across quality retries", () => {
         const logPath = filter.split("log_path='")[1]!.split("'")[0]!.replace(/\\:/g, ":");
         await fsp.writeFile(
           logPath,
-          concatCount === 0 && probePassed ? makeVmafJson(100, 90.0, 86.0) : makeVmafJson(100, 75.0, 70.0)
+          finalEncodeCount === 0 && probePassed ? makeVmafJson(100, 90.0, 86.0) : makeVmafJson(100, 75.0, 70.0)
         );
         return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
       }
-      if (args.includes("-f") && args.includes("concat")) {
-        concatCount++;
-        const outPath = args[args.length - 1]!;
-        await fsp.writeFile(outPath, Buffer.alloc(400 * 1024, 0x22));
-        return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
-      }
       const outPath = args[args.length - 1]!;
+      if (path.basename(outPath).startsWith("chunk_")) {
+        finalEncodeCount++;
+      }
       if (outPath.endsWith(".mp4")) {
         await fsp.writeFile(outPath, Buffer.alloc(400 * 1024, 0x33));
       }
@@ -484,7 +475,7 @@ describe("Final-artifact decode integrity across quality retries", () => {
       })
     ).rejects.toThrow(/FINAL_VMAF_GATE_UNMET/);
 
-    expect(concatCount).toBe(probePassed ? 3 : 1);
+    expect(finalEncodeCount).toBe(probePassed ? 3 : 1);
     expect(rec.status).toBe("FAILED");
     expect(fs.existsSync(rawPath)).toBe(true);
     expect(fs.existsSync(path.join(compDir, "cam1", "rec_904.mp4"))).toBe(false);
@@ -506,7 +497,7 @@ describe("Final-artifact decode integrity across quality retries", () => {
       failure_reason: null,
     });
 
-    let concatCount = 0;
+    let finalEncodeCount = 0;
 
     const executor: ProcessExecutor = async (cmd, args) => {
       if (cmd.includes("ffprobe")) {
@@ -518,7 +509,7 @@ describe("Final-artifact decode integrity across quality retries", () => {
           timedOut: false,
           stdout: JSON.stringify({
             streams: [{ codec_type: "video", width: 1280, height: 720, nb_frames: "100", avg_frame_rate: "25/1", start_time: "0" }],
-            format: { duration: concatCount >= 2 ? "0" : "4.0", size: "500000", start_time: "0" },
+            format: { duration: finalEncodeCount >= 2 ? "0" : "4.0", size: "500000", start_time: "0" },
           }),
           stderr: "",
         };
@@ -528,23 +519,20 @@ describe("Final-artifact decode integrity across quality retries", () => {
         const logPath = filter.split("log_path='")[1]!.split("'")[0]!.replace(/\\:/g, ":");
         await fsp.writeFile(
           logPath,
-          concatCount === 0 ? makeVmafJson(100, 90.0, 86.0) : concatCount === 1 ? makeVmafJson(100, 78.0, 74.0) : makeVmafJson(100, 91.0, 87.0)
+          finalEncodeCount === 0 ? makeVmafJson(100, 90.0, 86.0) : finalEncodeCount === 1 ? makeVmafJson(100, 78.0, 74.0) : makeVmafJson(100, 91.0, 87.0)
         );
         return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
       }
-      if (args.includes("-f") && args.includes("concat")) {
-        concatCount++;
-        const outPath = args[args.length - 1]!;
-        if (concatCount === 1) {
-          await fsp.writeFile(outPath, Buffer.alloc(400 * 1024, 0x22));
+      const outPath = args[args.length - 1]!;
+      if (path.basename(outPath).startsWith("chunk_")) {
+        finalEncodeCount++;
+        if (finalEncodeCount === 1) {
+          await fsp.writeFile(outPath, Buffer.alloc(400 * 1024, 0x33));
         } else {
           // Truncate candidate on retry
           await fsp.writeFile(outPath, Buffer.alloc(0));
         }
-        return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
-      }
-      const outPath = args[args.length - 1]!;
-      if (outPath.endsWith(".mp4")) {
+      } else if (outPath.endsWith(".mp4")) {
         await fsp.writeFile(outPath, Buffer.alloc(400 * 1024, 0x33));
       }
       return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
@@ -617,12 +605,10 @@ describe("Final-artifact decode integrity across quality retries", () => {
         await fsp.writeFile(logPath, makeVmafJson(100, 91.0, 87.0));
         return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
       }
-      if (args.includes("-f") && args.includes("concat")) {
-        finalArtifactPath = args[args.length - 1]!;
-        await fsp.writeFile(finalArtifactPath, Buffer.alloc(400 * 1024, 0x22));
-        return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
-      }
       const outPath = args[args.length - 1]!;
+      if (path.basename(outPath).startsWith("chunk_")) {
+        finalArtifactPath = path.join(compDir, "cam1", "rec_906.mp4.partial");
+      }
       if (outPath.endsWith(".mp4")) {
         await fsp.writeFile(outPath, Buffer.alloc(400 * 1024, 0x33));
       }

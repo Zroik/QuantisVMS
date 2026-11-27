@@ -99,7 +99,7 @@
               </td>
               <td class="proc-stage-cell">
                 <div class="proc-stage-head">
-                  <span class="proc-stage-text">{{ job.stageDetail }}</span>
+                  <span class="proc-stage-text">{{ formatStageDetail(job) }}</span>
                   <span v-if="job.progressPct !== null" class="mono proc-pct">
                     {{ job.progressPct }}%
                   </span>
@@ -108,7 +108,7 @@
                   class="stage-progress"
                   max="100"
                   :value="job.progressPct ?? undefined"
-                  :aria-label="t('proc.progressAria', { file: job.fileName, stage: job.stageDetail })"
+                  :aria-label="t('proc.progressAria', { file: job.fileName, stage: formatStageDetail(job) })"
                 ></progress>
               </td>
               <td class="proc-metrics-cell mono">
@@ -120,7 +120,10 @@
                 </small>
               </td>
               <td class="proc-updated-cell mono">
-                {{ formatTimestamp(job.updatedAt) }}
+                <span>{{ formatTimestamp(job.updatedAt) }}</span>
+                <small v-if="resolveTimingHint(job)" class="proc-meta">
+                  {{ resolveTimingHint(job) }}
+                </small>
               </td>
             </tr>
           </tbody>
@@ -154,6 +157,12 @@ export interface ProcessJobItem {
   vmafP25: number | null;
   attempts: number;
   updatedAt: string | null;
+  queued_at?: string | null;
+  queuedAt?: string | null;
+  processing_started_at?: string | null;
+  processingStartedAt?: string | null;
+  stage_started_at?: string | null;
+  stageStartedAt?: string | null;
 }
 
 interface ProcessSummary {
@@ -252,9 +261,37 @@ const formatDuration = (sec: number | null): string => {
   return m > 0 ? `${m}m ${s}s` : `${s}s`;
 };
 
+const STAGE_DETAIL_LABELS: Record<string, string> = {
+  stage_source_ext4: "Staging source to scratch",
+  probe_metadata: "Probing media metadata",
+  timeline_source: "Scanning source timeline",
+  verify_retry: "Re-encoding chunk for VMAF retry",
+};
+
+const formatStageDetail = (job: ProcessJobItem): string => {
+  const raw = job.stageDetail?.trim() || "";
+  if (raw in STAGE_DETAIL_LABELS) {
+    if (raw === "verify_retry" && job.chunkCurrent != null && job.chunkTotal != null) {
+      return `Re-encoding chunk ${job.chunkCurrent}/${job.chunkTotal} for VMAF retry`;
+    }
+    return STAGE_DETAIL_LABELS[raw]!;
+  }
+  return raw;
+};
+
 const formatTimestamp = (iso: string | null): string => {
   if (!iso) return "—";
   return formatTime(iso);
+};
+
+const resolveTimingHint = (job: ProcessJobItem): string | null => {
+  const stageAt = job.stage_started_at ?? job.stageStartedAt ?? null;
+  if (stageAt) return `Stage ${formatTime(stageAt)}`;
+  const startedAt = job.processing_started_at ?? job.processingStartedAt ?? null;
+  if (startedAt) return `Started ${formatTime(startedAt)}`;
+  const queuedAt = job.queued_at ?? job.queuedAt ?? null;
+  if (queuedAt) return `Queued ${formatTime(queuedAt)}`;
+  return null;
 };
 
 const fetchProcesses = async () => {

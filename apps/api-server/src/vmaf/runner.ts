@@ -2,7 +2,63 @@ import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
+import { UnrecoverableError } from "bullmq";
 import { parseVmafJson, type VmafParsedResult } from "./parser.js";
+
+export type VmafErrorClass = "invalid_input" | "gpu_unavailable" | "timeout" | "transient";
+
+export class VmafUnrecoverableError extends UnrecoverableError {
+  constructor(
+    message: string,
+    public readonly errorClass: VmafErrorClass
+  ) {
+    super(message);
+    this.name = "VmafUnrecoverableError";
+  }
+}
+
+const INVALID_INPUT_PATTERNS = [
+  /no such file or directory/i,
+  /\benoent\b/i,
+  /invalid data found when processing input/i,
+  /moov atom not found/i,
+  /does not contain any stream/i,
+  /permission denied/i,
+  /invalid argument/i,
+  /no such filter/i,
+  /option .+ not found/i,
+  /error opening input/i,
+  /could not find codec parameters/i,
+];
+
+const GPU_UNAVAILABLE_PATTERNS = [
+  /cuinit/i,
+  /cuda_error/i,
+  /cannot load libcuda/i,
+  /no cuda-capable device/i,
+  /nvcuda/i,
+  /failed to initialise cuda/i,
+  /cudaerrormemoryallocation/i,
+  /hwupload_cuda/i,
+];
+
+/**
+ * Classifies a failed FFmpeg VMAF execution so deterministic errors fail fast
+ * instead of repeating useless CUDA, CPU, or BullMQ retries.
+ */
+export function classifyVmafError(
+  result: Pick<ProcessExecutionResult, "exitCode" | "timedOut" | "stderr">
+): VmafErrorClass {
+  if (result.timedOut) return "timeout";
+  const stderr = result.stderr || "";
+  if (INVALID_INPUT_PATTERNS.some((re) => re.test(stderr))) {
+    return "invalid_input";
+  }
+  if (result.exitCode === 187 || GPU_UNAVAILABLE_PATTERNS.some((re) => re.test(stderr))) {
+    return "gpu_unavailable";
+  }
+  return "transient";
+}
 
 const activeChildProcesses = new Set<ChildProcess>();
 
@@ -283,6 +339,8 @@ export async function runVmafWithFallback(
 
   const reasons: string[] = [];
   let invalidPair = false;
+  let failFastClass: VmafErrorClass | null = null;
+  let skipCudaRetry = false;
   const attemptRun = async (
     backend: "cuda" | "cpu",
     attemptNum: number
@@ -301,7 +359,14 @@ export async function runVmafWithFallback(
     );
     const result = await executor(ffmpegBin, args, timeoutMs);
     if (result.timedOut || result.exitCode !== 0) {
+      const errorClass = classifyVmafError(result);
+      if (errorClass === "invalid_input") {
+        failFastClass = "invalid_input";
+      } else if (errorClass === "gpu_unavailable" && backend === "cuda") {
+        skipCudaRetry = true;
+      }
       return reject("reason=" + (result.timedOut ? "timeout" : "process_failed") +
+        " class=" + errorClass +
         " exitCode=" + result.exitCode + " " + result.stderr?.slice(-300));
     }
 
@@ -313,6 +378,7 @@ export async function runVmafWithFallback(
         const tolerance = options.paired || backend === "cuda" ? 0 : 1;
         if (Math.abs(parsed.framesScored - expected) > tolerance) {
           invalidPair = Boolean(options.paired);
+          if (invalidPair) failFastClass = "invalid_input";
           return reject("reason=frame_count_mismatch framesScored=" + parsed.framesScored +
             " expected=" + expected + " tolerance=" + tolerance);
         }
@@ -322,6 +388,7 @@ export async function runVmafWithFallback(
           const scored = frames.filter(frame => Number.isFinite(frame.metrics?.vmaf));
           if (scored.length !== expected || scored.some((frame, index) => frame.frameNum !== index * step)) {
             invalidPair = true;
+            failFastClass = "invalid_input";
             return reject("reason=frame_index_mismatch subsample=" + step);
           }
         }
@@ -343,7 +410,9 @@ export async function runVmafWithFallback(
         };
       }
 
-      res = invalidPair ? null : await attemptRun("cuda", 2);
+      res = invalidPair || failFastClass !== null || skipCudaRetry
+        ? null
+        : await attemptRun("cuda", 2);
       if (res) {
         return {
           ...res,
@@ -353,7 +422,9 @@ export async function runVmafWithFallback(
       }
     }
 
-    const cpuRes = invalidPair ? null : await attemptRun("cpu", 1);
+    const cpuRes = invalidPair || failFastClass !== null
+      ? null
+      : await attemptRun("cpu", 1);
     if (cpuRes) {
       return {
         ...cpuRes,
@@ -362,9 +433,12 @@ export async function runVmafWithFallback(
       };
     }
 
-    throw new Error(
-      "VMAF scoring failed" + (options.context ? " " + options.context : "") + ": " + reasons.join(" | ")
-    );
+    const errMsg =
+      "VMAF scoring failed" + (options.context ? " " + options.context : "") + ": " + reasons.join(" | ");
+    if (failFastClass === "invalid_input") {
+      throw new VmafUnrecoverableError(errMsg, failFastClass);
+    }
+    throw new Error(errMsg);
   } finally {
     await cleanupLog();
   }

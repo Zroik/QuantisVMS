@@ -397,20 +397,34 @@ export async function cleanupOrphanedScratchDirs(
   return removed;
 }
 
+const DEFAULT_PRIORITY_RECOMPUTE_INTERVAL_MS = 90_000;
+let lastPriorityRecomputeAtMs = 0;
+
+export function resetSchedulerStateForTests(): void {
+  lastPriorityRecomputeAtMs = 0;
+}
+
+export interface SchedulerTickOptions {
+  priorityRecomputeIntervalMs?: number;
+  maxConsolidationGroups?: number;
+}
+
 /**
  * Scheduler Tick (Spec §8.7).
- * 1. Checks disk watermarks using DB thresholds.
- * 2. Re-prioritizes waiting & prioritized BullMQ v6 jobs.
- * 3. Consolidates past clock-hour segments if enabled.
- * 4. Executes deferred raw deletion after grace period.
- * 5. Enqueues eligible RAW recordings (honoring compressionDelayHours === 0 immediate mode).
- * 6. Recovers orphaned QUEUED/PROBING/ENCODING/VERIFYING rows and stale scratch dirs.
+ * 1. Checks disk usage & critical watermark threshold.
+ * 2. Executes deferred raw deletion after grace period & cleans orphaned scratch dirs.
+ * 3. Consolidates past clock-hour segments BEFORE pressure/normal enqueue (if enabled).
+ * 4. Evaluates disk watermark (high-watermark pressure enqueue on remaining RAW files).
+ * 5. Re-prioritizes waiting & prioritized BullMQ v6 jobs on a throttled cadence (default 90s).
+ * 6. Enqueues eligible RAW recordings (honoring compressionDelayHours === 0 immediate mode).
+ * 7. Recovers orphaned QUEUED/PROBING/ENCODING/VERIFYING rows.
  */
 export async function runSchedulerTick(
   pool: Pool,
   queue: Queue,
   redis: Redis,
-  dataDir: string
+  dataDir: string,
+  options: SchedulerTickOptions = {}
 ): Promise<{ enqueued: number; reprioritized: number; recovered: number }> {
   await redis
     .set("transcode:heartbeat", String(Date.now()), "EX", 90)
@@ -495,15 +509,14 @@ export async function runSchedulerTick(
   }
   const delaySeconds = Math.round(compressionDelayHours * 3600);
 
-  // 1. Watermark check (Gate G4.9)
+  // 1. Check disk usage and thresholds (Gate G4.9)
   const usage = await getDiskUsage(dataDir);
-  const watermarkResult = await evaluateDiskWatermark(usage.usagePct, pool, queue, redis, {
+  const { highWatermark, criticalWatermark } = resolveWatermarkThresholds({
     highWatermarkPct,
     criticalWatermarkPct,
-    delaySeconds,
   });
 
-  // 2.7 Deferred raw deletion pass (UTC_TIMESTAMP(3)) — always runs first to reclaim verified raw space without scratch I/O.
+  // 2. Deferred raw deletion pass (UTC_TIMESTAMP(3)) — always runs first to reclaim verified raw space without scratch I/O.
   if (deleteAfterVerify) {
     await runDeferredRawDeletion(pool, dataDir, rawDeleteGraceSec);
   }
@@ -514,7 +527,12 @@ export async function runSchedulerTick(
   });
 
   // Gate scratch-producing steps when disk headroom is critical (Q-02).
-  if (watermarkResult.level === "critical") {
+  if (!Number.isFinite(usage.usagePct) || usage.usagePct >= criticalWatermark) {
+    await evaluateDiskWatermark(usage.usagePct, pool, queue, redis, {
+      highWatermarkPct,
+      criticalWatermarkPct,
+      delaySeconds,
+    });
     if (typeof (queue as any)?.pause === "function") {
       await queue.pause().catch(() => {});
     }
@@ -529,13 +547,10 @@ export async function runSchedulerTick(
     await queue.resume().catch(() => {});
   }
 
-  // 2. Recompute priorities for waiting & prioritized jobs (Gate G4.2)
-  const { recomputed } = await recomputeHourlyPriorities(queue, pool, queueWeights);
-
-  // 2.5 Consolidate fragmented past clock-hour segments into 1 clean video (if enabled)
+  // 2.5 Consolidate fragmented past clock-hour segments BEFORE pressure or normal enqueue (Finding #1)
   if (autoConsolidateHourly) {
     let allowConsolidation = true;
-    if (watermarkResult.level === "high") {
+    if (usage.usagePct >= highWatermark) {
       try {
         const [groupSizeRows] = await pool.query<any[]>(
           `SELECT COALESCE(MAX(group_bytes), 0) AS max_group_bytes
@@ -554,10 +569,6 @@ export async function runSchedulerTick(
         if (!Number.isFinite(usage.freeBytes) || usage.freeBytes < 2 * maxHourGroupBytes) {
           allowConsolidation = false;
         } else if (path.resolve(effectiveTmpDir) !== path.resolve(path.join(dataDir, "tmp"))) {
-          const { criticalWatermark } = resolveWatermarkThresholds({
-            highWatermarkPct,
-            criticalWatermarkPct,
-          });
           const scratchUsage = await getDiskUsage(effectiveTmpDir);
           if (
             !Number.isFinite(scratchUsage.usagePct) ||
@@ -574,8 +585,34 @@ export async function runSchedulerTick(
       }
     }
     if (allowConsolidation) {
-      await consolidateHourlyRecordings(pool, dataDir, redis, { scratchDir: effectiveTmpDir });
+      await consolidateHourlyRecordings(pool, dataDir, redis, {
+        scratchDir: effectiveTmpDir,
+        ...(options.maxConsolidationGroups !== undefined
+          ? { maxGroupsPerRun: options.maxConsolidationGroups }
+          : {}),
+      });
+      await redis
+        .set("transcode:heartbeat", String(Date.now()), "EX", 90)
+        .catch(() => {});
     }
+  }
+
+  // 2.6 High-watermark pressure enqueue runs AFTER consolidation so hourly fragments are merged first
+  await evaluateDiskWatermark(usage.usagePct, pool, queue, redis, {
+    highWatermarkPct,
+    criticalWatermarkPct,
+    delaySeconds,
+  });
+
+  // 2.7 Recompute priorities on a throttled cadence (default 90s) to avoid BullMQ churn every tick (Finding #11)
+  const priorityRecomputeIntervalMs =
+    options.priorityRecomputeIntervalMs ?? DEFAULT_PRIORITY_RECOMPUTE_INTERVAL_MS;
+  let recomputed = 0;
+  const nowMs = Date.now();
+  if (lastPriorityRecomputeAtMs === 0 || nowMs - lastPriorityRecomputeAtMs >= priorityRecomputeIntervalMs) {
+    const res = await recomputeHourlyPriorities(queue, pool, queueWeights);
+    recomputed = res.recomputed;
+    lastPriorityRecomputeAtMs = Date.now();
   }
 
   // 3. Enqueue eligible RAW recordings whose age has reached delaySeconds (UTC_TIMESTAMP(3))

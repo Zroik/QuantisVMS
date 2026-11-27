@@ -132,6 +132,30 @@ async function isPlayableFileAsync(targetPath: string | null | undefined): Promi
   return safe && exists;
 }
 
+function resolvePublishedCompressedPath(row: {
+  status?: unknown;
+  compressed_path?: unknown;
+}): string | null {
+  if (row.status !== "COMPLETED") return null;
+  if (typeof row.compressed_path !== "string" || !row.compressed_path) return null;
+  if (row.compressed_path.endsWith(".partial")) return null;
+  return row.compressed_path;
+}
+
+function resolveMediaTargetPath(
+  rec: { status?: unknown; raw_path?: string | null; compressed_path?: string | null },
+  mode: string | undefined
+): string | null {
+  const publishedCompressedPath = resolvePublishedCompressedPath(rec);
+  if (mode === "raw" && rec.raw_path) {
+    return rec.raw_path;
+  }
+  if (mode === "compressed" && publishedCompressedPath) {
+    return publishedCompressedPath;
+  }
+  return publishedCompressedPath || rec.raw_path || null;
+}
+
 const recordingStatusEnum = z.enum([
   "RECORDING",
   "RAW",
@@ -212,9 +236,10 @@ recordingsRouter.get("/", async (req: Request, res: Response): Promise<void> => 
     const batch = rows.slice(i, i + CONCURRENCY);
     const batchResults = await Promise.all(
       batch.map(async (r) => {
+        const publishedCompressedPath = resolvePublishedCompressedPath(r);
         const [rawOk, compOk] = await Promise.all([
           isPlayableFileAsync(r.raw_path),
-          isPlayableFileAsync(r.compressed_path),
+          isPlayableFileAsync(publishedCompressedPath),
         ]);
         const { raw_path, compressed_path, ...rest } = r;
         return {
@@ -365,9 +390,10 @@ recordingsRouter.get("/:id", async (req: Request, res: Response): Promise<void> 
   }
 
   const rawRow = rows[0];
+  const publishedCompressedPath = resolvePublishedCompressedPath(rawRow);
   const [rawOk, compOk] = await Promise.all([
     isPlayableFileAsync(rawRow.raw_path),
-    isPlayableFileAsync(rawRow.compressed_path),
+    isPlayableFileAsync(publishedCompressedPath),
   ]);
   const { raw_path, compressed_path, ...safeRecording } = rawRow;
 
@@ -502,25 +528,21 @@ recordingsRouter.get("/:id/stream", async (req: Request, res: Response): Promise
   }
   const mode = req.query.mode as string | undefined;
 
-  let targetPath = rec.compressed_path || rec.raw_path;
-  if (mode === "raw" && rec.raw_path) {
-    targetPath = rec.raw_path;
-  } else if (mode === "compressed" && rec.compressed_path) {
-    targetPath = rec.compressed_path;
-  }
+  let candidatePath = resolveMediaTargetPath(rec, mode);
 
-  if (!targetPath) {
+  if (!candidatePath) {
     res.status(404).json({ error: "No video file associated with recording" });
     return;
   }
 
   try {
-    await fsp.access(targetPath);
+    await fsp.access(candidatePath);
   } catch {
-    if (rec.raw_path && targetPath !== rec.raw_path) {
-      targetPath = rec.raw_path;
+    if (rec.raw_path && candidatePath !== rec.raw_path) {
+      candidatePath = String(rec.raw_path);
     }
   }
+  const targetPath: string = candidatePath;
 
   if (!(await isPathSafeAsync(targetPath))) {
     res.status(403).json({ error: "Access denied: file outside permitted storage path" });
@@ -645,25 +667,21 @@ recordingsRouter.get("/:id/download", async (req: Request, res: Response): Promi
 
   const mode = req.query.mode as string | undefined;
 
-  let targetPath = rec.compressed_path || rec.raw_path;
-  if (mode === "raw" && rec.raw_path) {
-    targetPath = rec.raw_path;
-  } else if (mode === "compressed" && rec.compressed_path) {
-    targetPath = rec.compressed_path;
-  }
+  let candidatePath = resolveMediaTargetPath(rec, mode);
 
-  if (!targetPath) {
+  if (!candidatePath) {
     res.status(404).json({ error: "No video file associated with recording" });
     return;
   }
 
   try {
-    await fsp.access(targetPath);
+    await fsp.access(candidatePath);
   } catch {
-    if (rec.raw_path && targetPath !== rec.raw_path) {
-      targetPath = rec.raw_path;
+    if (rec.raw_path && candidatePath !== rec.raw_path) {
+      candidatePath = String(rec.raw_path);
     }
   }
+  const targetPath: string = candidatePath;
 
   if (!(await isPathSafeAsync(targetPath))) {
     res.status(403).json({ error: "Access denied: file outside permitted storage path" });
