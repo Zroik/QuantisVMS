@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import { RecorderService } from "./recorder.js";
-import { handleRecordingControlEvent } from "./main.js";
+import { handleRecordingControlEvent, handleSystemConfigChangedEvent } from "./main.js";
 
 const fakePool = { query: vi.fn().mockResolvedValue([[]]) } as any;
 
@@ -86,5 +86,23 @@ describe("RecorderService recording control", () => {
     expect(events.slice(0, 2).sort()).toEqual(["stop-start-7", "stop-start-8"]);
     expect(events.slice(2, 4).sort()).toEqual(["stop-end-7", "stop-end-8"]);
     expect(events.slice(4)).toEqual(["resume-7", "resume-8"]);
+  });
+
+  it("restarts active supervisors when FFmpeg-CLI config changes and skips when unchanged", async () => {
+    const recorder = new RecorderService({ pool: fakePool, segmentSec: 3600, clockAligned: true });
+    (recorder as any).supervisors.set(7, { config: { rtspUrl: "rtsp://example/cam7" }, stop: vi.fn() });
+    const restartSpy = vi.spyOn(recorder, "restartActiveSupervisors").mockResolvedValue(undefined);
+
+    await handleSystemConfigChangedEvent(
+      JSON.stringify({ config: { recording: { segmentDurationMin: 60, clockAligned: true } } }),
+      recorder
+    );
+    expect(restartSpy).not.toHaveBeenCalled();
+
+    await handleSystemConfigChangedEvent(
+      JSON.stringify({ config: { recording: { segmentDurationMin: 15, clockAligned: false } } }),
+      recorder
+    );
+    expect(restartSpy).toHaveBeenCalledTimes(1);
   });
 });

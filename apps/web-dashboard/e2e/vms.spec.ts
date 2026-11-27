@@ -23,7 +23,7 @@ function buildMockSystemConfig() {
       hlsPort: 8888,
     },
     ai_engine: {
-      model: "yolov8n",
+      model: "yolo26n",
       engineVersion: "CUDA FP16",
       inferenceFps: 10,
       confidenceThreshold: 0.35,
@@ -561,6 +561,92 @@ test.describe("Quantis Frontend & Security E2E Gates (G5.3 - G5.8 & P5.1/P5.3)",
     await page.goto("/vmaf");
     await expect(page).toHaveURL(/\/live$/);
     await expect(page.getByText("Entrance CCTV")).toBeVisible();
+  });
+
+  test("Playback workspace and shared navigation collapse on desktop and mobile", async ({ page, isMobile }) => {
+    await setupApiMocks(page, { isLoggedIn: true, role: "admin", username: "admin" });
+    await page.goto("/playback");
+
+    const cameraSelect = page.locator("#playback-camera");
+    await expect(cameraSelect).toBeEnabled();
+    if (await page.evaluate(() => CSS.supports("appearance: base-select") && CSS.supports("selector(::picker(select))"))) {
+      await expect(cameraSelect).toHaveCSS("appearance", "base-select");
+      await expect(cameraSelect).toHaveCSS("background-image", "none");
+    }
+
+    const rail = page.locator("#playback-rail");
+    const railToggle = page.locator('button[aria-controls="playback-rail"]');
+    await expect(rail.locator("section")).toHaveCount(2);
+    await expect(rail).toBeVisible();
+    const playerBox = await page.locator(".timeline-view .viewport").boundingBox();
+    const railBox = await rail.boundingBox();
+    expect(playerBox).not.toBeNull();
+    expect(railBox).not.toBeNull();
+    if (playerBox && railBox) {
+      expect(isMobile ? railBox.y > playerBox.y + playerBox.height : railBox.x > playerBox.x + playerBox.width).toBe(true);
+    }
+    await railToggle.click();
+    await expect(rail).toBeHidden();
+    await expect(railToggle).toHaveAttribute("aria-expanded", "false");
+    await railToggle.click();
+    await expect(rail).toBeVisible();
+
+    const details = page.locator("#playback-details");
+    const detailsTrigger = page.locator('button[aria-controls="playback-details"]');
+    await detailsTrigger.click();
+    await expect(details).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(details).toBeHidden();
+    await expect(detailsTrigger).toBeFocused();
+
+    const navToggle = page.locator('button[aria-controls="quantis-navigation"]:visible');
+    const monitorLink = page.locator('#quantis-navigation a[href="/monitor"]');
+    const fixedControls = isMobile
+      ? navToggle
+      : page.locator(".dock .mark, .dock .nav a > svg, .dock .tools .tool-icon, .dock .tools .out > svg");
+    const centers = () => fixedControls.evaluateAll((nodes) => nodes.map((node) => {
+      const rect = node.getBoundingClientRect();
+      return [rect.x + rect.width / 2, rect.y + rect.height / 2];
+    }));
+    const expandedCenters = await centers();
+    await navToggle.click();
+    await expect(navToggle).toHaveAttribute("aria-expanded", "false");
+    const animatedElement = page.locator(isMobile ? ".dock-content" : ".shell");
+    const motion = await animatedElement.evaluate(async (element) => {
+      const animation = element.getAnimations().find((item) =>
+        item instanceof CSSTransition && item.transitionProperty === (element.classList.contains("shell")
+          ? "grid-template-columns" : "grid-template-rows"),
+      );
+      if (!animation) return false;
+      animation.pause();
+      await animation.ready;
+      animation.currentTime = 150;
+      return true;
+    });
+    expect(motion).toBe(true);
+    for (const [index, center] of (await centers()).entries()) {
+      expect(center[0]).toBeCloseTo(expandedCenters[index]![0]!, 0);
+      expect(center[1]).toBeCloseTo(expandedCenters[index]![1]!, 0);
+    }
+    await animatedElement.evaluate((element) => {
+      for (const animation of element.getAnimations()) animation.play();
+    });
+    if (isMobile) {
+      await expect(monitorLink).toBeHidden();
+      await navToggle.click();
+    } else {
+      await expect(monitorLink).toBeVisible();
+    }
+    await monitorLink.click();
+    await expect(page).toHaveURL(/\/monitor$/);
+    await expect(navToggle).toHaveAttribute("aria-expanded", isMobile ? "true" : "false");
+    await page.reload();
+    await expect(navToggle).toHaveAttribute("aria-expanded", isMobile ? "true" : "false");
+
+    const themeToggle = page.locator("#theme");
+    const before = await page.locator("html").getAttribute("data-theme");
+    await themeToggle.click();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", before === "dark" ? "light" : "dark");
   });
 
   test("Q-03: Camera and modal mutations surface backend projection warnings without silent failure", async ({

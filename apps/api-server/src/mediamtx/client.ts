@@ -88,6 +88,15 @@ export async function syncCameraToMediaMTX(
     });
 
     if (checkRes.ok) {
+      const existing = (await checkRes.json().catch(() => null)) as Record<string, unknown> | null;
+      if (
+        existing &&
+        existing.source === source &&
+        existing.sourceOnDemand === false &&
+        existing.rtspTransport === resolvedTransport
+      ) {
+        return true;
+      }
       const patchRes = await fetch(`${baseUrl}/v3/config/paths/patch/cam${camId}`, {
         method: "PATCH",
         headers,

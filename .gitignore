@@ -25,6 +25,8 @@ test-results/
 playwright-report/
 
 # Runtime data (recordings, models, tmp scratch)
+/.quantis-reset-in-progress/
+/quantis-video-archive-*/
 /data/*
 !/data/raw/
 !/data/compressed/

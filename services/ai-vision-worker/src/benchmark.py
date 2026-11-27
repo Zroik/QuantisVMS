@@ -21,7 +21,7 @@ def run_synthetic_benchmark(
     warmup: int = 10,
     frame_width: int = 1920,
     frame_height: int = 1080,
-    model_path: str = "yolov8n.pt",
+    model_path: str = "yolo26n.pt",
 ) -> dict[str, Any]:
     """Execute synthetic benchmark and return p50, p95 latency and GPU VRAM statistics."""
     print(f"=== Starting YOLO Benchmark on {frame_width}x{frame_height} frames ({iterations} runs) ===")
@@ -87,7 +87,7 @@ def run_synthetic_benchmark(
 def run_video_benchmark(
     video_path: str,
     target_fps: float = 10.0,
-    model_path: str = "yolov8n.pt",
+    model_path: str = "yolo26n.pt",
     max_frames: int | None = None,
     duration_limit_sec: float | None = None,
 ) -> dict[str, Any]:

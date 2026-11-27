@@ -1,28 +1,16 @@
 <template>
   <div class="matrix-view app">
-    <p class="crumb">
-      Quantis
-      <svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6" /></svg>
-      <b>{{ t('nav.liveView') }}</b>
-    </p>
 
-    <div class="hd">
-      <h1>{{ t('nav.liveView') }}</h1>
-      <div class="chip" aria-live="off">
-        <i class="dot" :class="{ pulse: streamingTileCount > 0 }"></i>
-        <b class="mono">{{ camerasStore.cameras.length }} {{ t('matrix.cameraUnit') }}</b>
-        <hr />
-        <div>
-          <b>WebRTC WHEP</b>
-          <small>{{ t('matrix.lowLatency') }}</small>
-        </div>
-      </div>
-    </div>
-
-    <div class="card rv" style="--i:0; margin-bottom: 16px; padding: 12px 18px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;">
-      <div style="display: flex; align-items: center; gap: 12px;">
-        <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .08em; color: var(--mu);">{{ t('matrix.gridCols') }}</span>
-        <div class="seg" role="group" :aria-label="t('matrix.gridCols')">
+    <header class="hd matrix-header">
+      <div class="matrix-header-left">
+        <h1>{{ t('nav.liveView') }}</h1>
+        <span class="header-sep" aria-hidden="true"></span>
+        <div
+          class="seg grid-seg"
+          role="group"
+          :aria-label="t('matrix.gridCols')"
+          :title="t('matrix.gridCols')"
+        >
           <button
             type="button"
             v-for="cols in [1, 2, 3, 4]"
@@ -36,44 +24,99 @@
         </div>
       </div>
 
-      <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-        <button
-          v-if="authStore.isAdmin"
-          type="button"
-          class="btn o rec-btn"
-          :class="{ on: recordingEnabled === true }"
-          :aria-pressed="recordingEnabled === true"
-          :disabled="recordingBusy"
-          :title="recordingEnabled ? t('matrix.stopRecordingTooltip') : t('matrix.startRecordingTooltip')"
-          @click="requestRecordingToggle"
-        >
-          <svg
-            viewBox="0 0 24 24"
-            aria-hidden="true"
-            style="width: 18px; height: 18px"
-            :fill="recordingEnabled === true ? 'currentColor' : 'none'"
-            stroke="currentColor"
-            stroke-width="2"
+      <div class="matrix-header-right">
+        <div class="matrix-actions">
+          <button
+            v-if="authStore.isAdmin"
+            type="button"
+            class="btn o rec-btn"
+            :class="{ on: recordingEnabled === true }"
+            :aria-pressed="recordingEnabled === true"
+            :disabled="recordingBusy"
+            :title="recordingEnabled ? t('matrix.stopRecordingTooltip') : t('matrix.startRecordingTooltip')"
+            @click="requestRecordingToggle"
           >
-            <circle cx="12" cy="12" r="7" />
-          </svg>
-          <span>{{ recordingEnabled === true ? t('matrix.recordingOn') : t('matrix.recordingOff') }}</span>
-        </button>
-        <span v-if="recordingError" class="rec-error" role="alert">{{ recordingError }}</span>
-        <button
-          type="button"
-          @click="showTogglePanel = !showTogglePanel"
-          class="btn o"
-          :class="{ active: showTogglePanel }"
-          :title="t('matrix.aiFilterTooltip')"
+            <svg
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+              width="16"
+              height="16"
+              :fill="recordingEnabled === true ? 'currentColor' : 'none'"
+              stroke="currentColor"
+              stroke-width="2"
+            >
+              <circle cx="12" cy="12" r="7" />
+            </svg>
+            <span>{{ recordingEnabled === true ? t('matrix.recordingOn') : t('matrix.recordingOff') }}</span>
+          </button>
+
+          <button
+            type="button"
+            @click="showTogglePanel = !showTogglePanel"
+            class="btn o filter-btn"
+            :class="{ active: showTogglePanel }"
+            :aria-pressed="showTogglePanel"
+            :title="t('matrix.aiFilterTooltip')"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              width="15"
+              height="15"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M3 4a1 1 0 011-1h16a1 1 0 011 1v2.586a1 1 0 01-.293.707l-6.414 6.414a1 1 0 00-.293.707V17l-4 4v-6.586a1 1 0 00-.293-.707L3.293 7.293A1 1 0 013 6.586V4z" />
+            </svg>
+            <span>{{ t('matrix.aiFilter') }}</span>
+          </button>
+        </div>
+
+        <ul
+          class="chip cam-summary"
+          role="list"
+          :aria-label="t('matrix.cameraSummaryAria')"
+          aria-live="off"
         >
-          <svg viewBox="0 0 24 24">
-            <path d="M3 4a1 1 0 011-1h16a1 1 0 011 1v2.586a1 1 0 01-.293.707l-6.414 6.414a1 1 0 00-.293.707V17l-4 4v-6.586a1 1 0 00-.293-.707L3.293 7.293A1 1 0 013 6.586V4z" />
-          </svg>
-          <span>{{ t('matrix.aiFilter') }}</span>
-        </button>
+          <li class="cam-stat" data-testid="summary-total">
+            <div class="cam-stat-val">
+              <CameraIcon class="cam-stat-icon" aria-hidden="true" />
+              <b class="mono">{{ totalCameraCount }}</b>
+            </div>
+            <small>{{ t('matrix.totalCameras') }}</small>
+          </li>
+          <li class="cam-stat-sep" aria-hidden="true"></li>
+          <li class="cam-stat" data-testid="summary-online">
+            <div class="cam-stat-val">
+              <i
+                class="dot"
+                :class="{ idle: onlineCameraCount === 0 }"
+                aria-hidden="true"
+              ></i>
+              <b class="mono" :class="{ 'is-online': onlineCameraCount > 0 }">{{ onlineCameraCount }}</b>
+            </div>
+            <small>{{ t('common.online') }}</small>
+          </li>
+          <li class="cam-stat-sep" aria-hidden="true"></li>
+          <li class="cam-stat" data-testid="summary-offline">
+            <div class="cam-stat-val">
+              <i
+                class="dot-offline"
+                :class="{ active: offlineCameraCount > 0 }"
+                aria-hidden="true"
+              ></i>
+              <b class="mono" :class="{ 'is-offline': offlineCameraCount > 0 }">{{ offlineCameraCount }}</b>
+            </div>
+            <small>{{ t('common.offline') }}</small>
+          </li>
+        </ul>
       </div>
-    </div>
+    </header>
+
+    <p v-if="recordingError" class="rec-error" role="alert">{{ recordingError }}</p>
 
     <div class="matrix-layout" :class="{ 'with-panel': showTogglePanel && activeCamera }">
       <div class="stream-area">
@@ -132,7 +175,7 @@
                   <span class="mono" style="font-size:10px">ONVIF</span>
                 </button>
                 <span
-                  v-if="recordingEnabled === true && isCameraEnabled(camera)"
+                  v-if="isCameraRecordingBadgeVisible(camera)"
                   class="rec-pill mono"
                   aria-label="REC"
                 >
@@ -274,11 +317,29 @@ const tileStates = ref<Record<number, "connecting" | "streaming" | "offline">>({
 const isCameraEnabled = (cam: Camera) => Boolean(cam.enabled) && Number(cam.enabled) !== 0;
 
 const setTileState = (camId: number, state: "connecting" | "streaming" | "offline") => {
+  const prev = tileStates.value[camId];
   tileStates.value[camId] = state;
+  if (
+    state === "streaming" &&
+    prev !== "streaming" &&
+    recordingEnabled.value === true &&
+    !recordingBusy.value
+  ) {
+    void fetchRecordingState({ silent: true });
+  }
 };
 
-const streamingTileCount = computed(
-  () => Object.values(tileStates.value).filter((st) => st === "streaming").length
+const totalCameraCount = computed(() => camerasStore.cameras.length);
+
+const onlineCameraCount = computed(
+  () =>
+    camerasStore.cameras.filter(
+      (cam) => isCameraEnabled(cam) && tileStates.value[cam.id] === "streaming"
+    ).length
+);
+
+const offlineCameraCount = computed(
+  () => Math.max(0, totalCameraCount.value - onlineCameraCount.value)
 );
 
 const recordingEnabled = ref<boolean | null>(null);
@@ -286,27 +347,46 @@ const recordingBusy = ref<boolean>(false);
 const showStopRecordingDialog = ref<boolean>(false);
 const recordingError = ref<string | null>(null);
 let recordingReqSeq = 0;
+let recordingSyncTimer: ReturnType<typeof setInterval> | null = null;
+let postToggleRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 
-const fetchRecordingState = async () => {
+const isCameraRecordingBadgeVisible = (cam: Camera) => {
+  if (recordingEnabled.value !== true || !isCameraEnabled(cam)) return false;
+  if (tileStates.value[cam.id] !== "streaming") return false;
+  if (socketStore.hasRecordingSnapshot) {
+    const effectiveCamId = cam.parent_camera_id ?? cam.id;
+    return Boolean(socketStore.activeRecordingCameras?.[effectiveCamId]);
+  }
+  return true;
+};
+
+const fetchRecordingState = async (options: { silent?: boolean } = {}) => {
   const seq = ++recordingReqSeq;
-  recordingBusy.value = true;
+  if (!options.silent) {
+    recordingBusy.value = true;
+  }
   try {
     const res = await apiClient.rawFetch("/api/recordings/recording-state");
     if (seq !== recordingReqSeq) return;
     if (!res.ok) {
-      recordingError.value = t("matrix.recordingUpdateFailed");
+      if (!options.silent) {
+        recordingError.value = t("matrix.recordingUpdateFailed");
+      }
       return;
     }
     const data = await res.json();
     if (seq !== recordingReqSeq) return;
     recordingEnabled.value = Boolean(data.enabled);
-    recordingError.value = null;
+    socketStore.applyRecordingStateSnapshot?.(data);
+    if (!options.silent) {
+      recordingError.value = null;
+    }
   } catch {
-    if (seq === recordingReqSeq) {
+    if (seq === recordingReqSeq && !options.silent) {
       recordingError.value = t("matrix.recordingUpdateFailed");
     }
   } finally {
-    if (seq === recordingReqSeq) {
+    if (seq === recordingReqSeq && !options.silent) {
       recordingBusy.value = false;
     }
   }
@@ -317,6 +397,10 @@ const applyRecordingToggle = async (enabled: boolean) => {
   showStopRecordingDialog.value = false;
   recordingBusy.value = true;
   recordingError.value = null;
+  if (postToggleRefreshTimer) {
+    clearTimeout(postToggleRefreshTimer);
+    postToggleRefreshTimer = null;
+  }
   try {
     const res = await apiClient.rawFetch("/api/recordings/recording-state", {
       method: "PUT",
@@ -331,8 +415,15 @@ const applyRecordingToggle = async (enabled: boolean) => {
     const data = await res.json();
     if (seq !== recordingReqSeq) return;
     recordingEnabled.value = Boolean(data.enabled);
+    socketStore.applyRecordingStateSnapshot?.(data);
     if (data.recorder_acknowledged === false) {
       recordingError.value = t("matrix.recordingUpdateFailed");
+    } else if (data.enabled) {
+      // Recorder FFmpeg takes a moment to open new segments after resume.
+      postToggleRefreshTimer = setTimeout(() => {
+        postToggleRefreshTimer = null;
+        void fetchRecordingState({ silent: true });
+      }, 2000);
     }
   } catch {
     if (seq === recordingReqSeq) {
@@ -380,8 +471,8 @@ watch(
 watch(
   () => socketStore.isConnected,
   (connected) => {
-    if (connected && authStore.isAdmin && !recordingBusy.value) {
-      void fetchRecordingState();
+    if (connected && !recordingBusy.value) {
+      void fetchRecordingState({ silent: recordingEnabled.value !== null });
     }
   }
 );
@@ -461,7 +552,12 @@ watch(
 );
 
 onMounted(async () => {
-  if (authStore.isAdmin) void fetchRecordingState();
+  void fetchRecordingState();
+  recordingSyncTimer = setInterval(() => {
+    if (recordingEnabled.value === true && !recordingBusy.value) {
+      void fetchRecordingState({ silent: true });
+    }
+  }, 15_000);
   await camerasStore.fetchCameras();
   if (camerasStore.cameras.length === 3) {
     gridCols.value = 3;
@@ -469,6 +565,14 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  if (recordingSyncTimer) {
+    clearInterval(recordingSyncTimer);
+    recordingSyncTimer = null;
+  }
+  if (postToggleRefreshTimer) {
+    clearTimeout(postToggleRefreshTimer);
+    postToggleRefreshTimer = null;
+  }
   for (const id of joinedRooms) {
     socketStore.leaveCameraRoom(id);
   }
@@ -480,7 +584,194 @@ onUnmounted(() => {
 .matrix-view {
   min-width: 0;
   width: 100%;
-  padding: 24px clamp(16px, 2vw, 32px) 48px;
+  padding: 16px 12px 48px;
+}
+
+.matrix-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+
+.matrix-header-left {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.matrix-header-left h1 {
+  white-space: nowrap;
+  line-height: 1.1;
+}
+
+.header-sep {
+  width: 1px;
+  height: 22px;
+  background: var(--line);
+  flex-shrink: 0;
+}
+
+.grid-seg {
+  padding: 3px;
+}
+
+.grid-seg button {
+  height: 32px;
+  padding: 0 12px;
+  font-size: 12px;
+}
+
+.matrix-header-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.matrix-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.matrix-actions .btn {
+  height: 38px;
+  padding: 0 14px;
+  font-size: 13px;
+}
+
+.filter-btn.active {
+  background: var(--ac);
+  color: var(--oa);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--iris) 35%, transparent);
+}
+
+.cam-summary {
+  list-style: none;
+  margin: 0;
+  gap: 14px;
+  padding: 7px 16px;
+}
+
+.cam-stat {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  min-width: 44px;
+}
+
+.cam-stat-val {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.cam-stat-val b {
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--tx);
+  text-box: trim-both cap alphabetic;
+}
+
+.cam-stat-val b.is-online {
+  color: var(--good);
+}
+
+.cam-stat-val b.is-offline {
+  color: var(--crit);
+}
+
+.cam-stat small {
+  display: block;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--mu);
+  line-height: 1.1;
+  text-box: trim-both cap alphabetic;
+}
+
+.cam-stat-icon {
+  width: 14px;
+  height: 14px;
+  color: var(--mu);
+  flex-shrink: 0;
+}
+
+.cam-summary .dot {
+  width: 8px;
+  height: 8px;
+}
+
+.cam-summary .dot.idle {
+  background: var(--fa);
+  box-shadow: none;
+}
+
+.dot-offline {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 2px solid var(--fa);
+  background: transparent;
+  flex-shrink: 0;
+}
+
+.dot-offline.active {
+  border-color: var(--crit);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--crit) 20%, transparent);
+}
+
+.cam-stat-sep {
+  width: 1px;
+  height: 22px;
+  background: var(--line);
+  flex-shrink: 0;
+}
+
+@media (max-width: 900px) {
+  .header-sep {
+    display: none;
+  }
+
+  .matrix-header-left,
+  .matrix-header-right {
+    gap: 10px;
+  }
+}
+
+@media (max-width: 480px) {
+  .cam-summary {
+    gap: 10px;
+    padding: 6px 12px;
+  }
+}
+
+@media (forced-colors: active) {
+  .cam-summary {
+    border: 1px solid CanvasText;
+  }
+
+  .cam-stat-sep {
+    background: CanvasText;
+  }
+
+  .cam-summary .dot {
+    background: CanvasText;
+    border: 1px solid CanvasText;
+  }
+
+  .dot-offline {
+    border-color: CanvasText;
+  }
 }
 
 .matrix-layout {
@@ -700,12 +991,15 @@ onUnmounted(() => {
 }
 
 @media (pointer: coarse) {
-  .rec-btn {
+  .rec-btn,
+  .filter-btn,
+  .grid-seg button {
     min-height: 44px;
   }
 }
 
 .rec-error {
+  margin: -8px 0 12px;
   font-size: 12px;
   color: var(--warn);
 }

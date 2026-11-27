@@ -309,7 +309,7 @@ async function submitForm(): Promise<void> {
 .q-two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
 .q-field { display: grid; gap: 5px; }
 .q-field label { font-size: var(--fs-xs); font-weight: 600; color: var(--mu); }
-.q-input, .q-select { width: 100%; min-height: 44px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--glass); color: var(--tx); font: inherit; }
+.q-input { width: 100%; min-height: 44px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--glass); color: var(--tx); font: inherit; }
 .q-row-inline { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--glass); }
 .q-inline-title { display: block; font-weight: 600; font-size: var(--fs-md); }
 .q-inline-sub { display: block; font-size: var(--fs-xs); color: var(--mu); }

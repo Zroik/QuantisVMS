@@ -1,10 +1,5 @@
 <template>
   <div class="hw-view app">
-    <p class="crumb">
-      <span>Quantis</span>
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
-      <b>{{ t('hw.crumb') }}</b>
-    </p>
     <div class="hd">
       <h1>{{ t('hw.headerTitle') }}</h1>
       <div class="chip" aria-live="polite">
@@ -1016,7 +1011,7 @@ watch(
 .hw-view {
   min-width: 0;
   width: 100%;
-  padding: 24px clamp(16px, 2vw, 32px) 48px;
+  padding: 16px 12px 48px;
 }
 
 .dot.ok {

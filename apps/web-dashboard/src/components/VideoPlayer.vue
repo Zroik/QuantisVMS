@@ -21,22 +21,6 @@
       :slice-index="sliceIndex"
     />
 
-    <div class="absolute top-2 left-2 flex items-center gap-2 pointer-events-none">
-      <Badge :variant="isPlaying ? 'success' : 'secondary'">
-        {{ isPlaying ? $t('matrix.liveBadge') : $t('common.status') }}
-      </Badge>
-      <Badge :variant="isHlsMode ? 'warning' : 'default'">
-        {{ isHlsMode ? $t('matrix.hlsFallback') : $t('matrix.webrtc') }}
-      </Badge>
-      <Badge
-        v-if="splitCount && splitCount > 1"
-        variant="secondary"
-        class="font-mono text-[10px]"
-      >
-        {{ `${$t('matrix.sensorSlice', { index: sliceIndex + 1, total: splitCount })}` }}
-      </Badge>
-    </div>
-
     <div
       v-if="isLoading || errorMessage"
       class="absolute inset-0 bg-black/65 flex flex-col items-center justify-center p-4 text-center z-10"
@@ -75,7 +59,6 @@
 import { ref, computed, onMounted, onUnmounted, watch } from "vue";
 import type HlsType from "hls.js";
 import { Maximize2 } from "lucide-vue-next";
-import Badge from "./ui/Badge.vue";
 import Button from "./ui/Button.vue";
 import BboxOverlay from "./BboxOverlay.vue";
 import type { DetectionBox } from "../stores/socket.js";

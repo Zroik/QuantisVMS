@@ -316,8 +316,8 @@ export const DEFAULT_CONFIG: FullSystemConfig = {
     hlsPort: 8888,
   },
   ai_engine: {
-    model: "yolov8n",
-    engineVersion: "YOLOv8n (PyTorch FP32)",
+    model: "yolo26n",
+    engineVersion: "YOLO26n (PyTorch CUDA)",
     inferenceFps: 10,
     confidenceThreshold: 0.35,
     weights: {

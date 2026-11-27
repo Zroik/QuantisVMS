@@ -627,7 +627,7 @@ class VisionWorkerManager:
 
     def __init__(
         self,
-        model_path: str = "yolov8n.pt",
+        model_path: str = "yolo26n.pt",
         redis_client: Any = None,
         db_connection: Any = None,
         gpu_index: int = 0,

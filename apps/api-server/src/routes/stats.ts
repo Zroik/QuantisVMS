@@ -512,3 +512,324 @@ statsRouter.get("/hardware", async (_req: Request, res: Response): Promise<void>
     uptime_sec: Math.floor(os.uptime()),
   });
 });
+
+interface ActiveStageCache {
+  phase?: string;
+  percent?: number | null;
+  chunk_index?: number | null;
+  total_chunks?: number | null;
+  cq?: number | null;
+  iteration?: number | null;
+  detail?: string | null;
+  updated_at?: number;
+}
+
+const PROCESS_STATUS_RANK: Record<string, number> = {
+  PROBING: 1,
+  ENCODING: 1,
+  VERIFYING: 1,
+  RECORDING: 2,
+  QUEUED: 3,
+  RAW: 4,
+  COMPLETED: 5,
+  FAILED: 6,
+  SKIPPED: 7,
+};
+
+function parseActiveStage(raw: string | undefined, expectedPhase: string): ActiveStageCache | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as ActiveStageCache;
+    if (!parsed || typeof parsed !== "object") return null;
+    if (typeof parsed.updated_at === "number" && Date.now() - parsed.updated_at > 120_000) {
+      return null;
+    }
+    if (parsed.phase && parsed.phase !== expectedPhase) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+// GET /api/stats/processes — 1 row per video file showing active & recent pipeline state
+statsRouter.get("/processes", async (_req: Request, res: Response): Promise<void> => {
+  try {
+    const pool = getDbPool();
+    const redis = getRedisClient();
+
+    const [activeRows] = await pool.query<any[]>(
+      `SELECT r.id, r.camera_id, c.name AS camera_name, r.status, r.raw_path, r.compressed_path,
+              r.duration_sec, r.raw_size_bytes, r.compressed_size_bytes, r.optimal_cq,
+              r.vmaf_mean, r.vmaf_p25, r.attempts, r.failure_reason, r.started_at, r.ended_at, r.updated_at
+       FROM recordings r
+       LEFT JOIN cameras c ON c.id = r.camera_id
+       WHERE r.status IN ('RECORDING', 'QUEUED', 'PROBING', 'ENCODING', 'VERIFYING')
+       ORDER BY r.updated_at DESC, r.id DESC
+       LIMIT 20`
+    );
+
+    const [recentRows] = await pool.query<any[]>(
+      `SELECT r.id, r.camera_id, c.name AS camera_name, r.status, r.raw_path, r.compressed_path,
+              r.duration_sec, r.raw_size_bytes, r.compressed_size_bytes, r.optimal_cq,
+              r.vmaf_mean, r.vmaf_p25, r.attempts, r.failure_reason, r.started_at, r.ended_at, r.updated_at
+       FROM recordings r
+       LEFT JOIN cameras c ON c.id = r.camera_id
+       ORDER BY r.updated_at DESC, r.id DESC
+       LIMIT 30`
+    );
+
+    // Deduplicate strictly by recording.id (1 row per video file)
+    const rowById = new Map<number, any>();
+    for (const row of [...(activeRows || []), ...(recentRows || [])]) {
+      const id = Number(row.id);
+      if (Number.isFinite(id) && id > 0 && !rowById.has(id)) {
+        rowById.set(id, row);
+      }
+    }
+
+    const combinedRows = Array.from(rowById.values())
+      .sort((a, b) => {
+        const ra = PROCESS_STATUS_RANK[String(a.status)] ?? 99;
+        const rb = PROCESS_STATUS_RANK[String(b.status)] ?? 99;
+        if (ra !== rb) return ra - rb;
+        const ta = new Date(a.updated_at || a.started_at || 0).getTime();
+        const tb = new Date(b.updated_at || b.started_at || 0).getTime();
+        if (ta !== tb) return tb - ta;
+        return Number(b.id) - Number(a.id);
+      })
+      .slice(0, 30);
+
+    const recordingIds = combinedRows.map((r) => Number(r.id));
+    const chunkStatsMap = new Map<
+      number,
+      { totalChunks: number; encodedChunks: number; avgCq: number | null }
+    >();
+    const probeMap = new Map<
+      number,
+      { iterationNum: number; testedCq: number | null; backend: string | null; framesScored: number | null }
+    >();
+
+    if (recordingIds.length > 0) {
+      const [chunkRows] = await pool.query<any[]>(
+        `SELECT recording_id,
+                COUNT(*) AS total_chunks,
+                SUM(CASE WHEN status = 'ENCODED' THEN 1 ELSE 0 END) AS encoded_chunks,
+                AVG(optimal_cq) AS avg_cq
+         FROM recording_chunks
+         WHERE recording_id IN (?)
+         GROUP BY recording_id`,
+        [recordingIds]
+      );
+      for (const ch of chunkRows || []) {
+        chunkStatsMap.set(Number(ch.recording_id), {
+          totalChunks: Number(ch.total_chunks || 0),
+          encodedChunks: Number(ch.encoded_chunks || 0),
+          avgCq: ch.avg_cq != null ? Number(ch.avg_cq) : null,
+        });
+      }
+
+      const probingIds = combinedRows
+        .filter((r) => r.status === "PROBING" || r.status === "VERIFYING")
+        .map((r) => Number(r.id));
+
+      if (probingIds.length > 0) {
+        const [probeRows] = await pool.query<any[]>(
+          `SELECT v.recording_id, v.iteration_num, v.tested_cq, v.backend, v.frames_scored
+           FROM vmaf_probe_logs v
+           INNER JOIN (
+             SELECT recording_id, MAX(id) AS max_id
+             FROM vmaf_probe_logs
+             WHERE recording_id IN (?)
+             GROUP BY recording_id
+           ) latest ON v.id = latest.max_id`,
+          [probingIds]
+        );
+        for (const pr of probeRows || []) {
+          probeMap.set(Number(pr.recording_id), {
+            iterationNum: Number(pr.iteration_num || 0),
+            testedCq: pr.tested_cq != null ? Number(pr.tested_cq) : null,
+            backend: pr.backend ? String(pr.backend) : null,
+            framesScored: pr.frames_scored != null ? Number(pr.frames_scored) : null,
+          });
+        }
+      }
+    }
+
+    let stageHash: Record<string, string> = {};
+    let workerHeartbeatRaw: string | null = null;
+    try {
+      const rAny = redis as any;
+      if (typeof rAny.hgetall === "function") {
+        stageHash = (await rAny.hgetall("transcode:active_stage")) || {};
+      }
+      if (typeof rAny.get === "function") {
+        workerHeartbeatRaw = await rAny.get("transcode:heartbeat");
+      }
+    } catch {
+      // Redis optional fallback
+    }
+
+    let workerOnline = false;
+    if (workerHeartbeatRaw) {
+      const parsedTs = Number(workerHeartbeatRaw);
+      if (Number.isFinite(parsedTs)) {
+        workerOnline = Date.now() - parsedTs < 90_000;
+      } else {
+        try {
+          const hb = JSON.parse(workerHeartbeatRaw);
+          const ts = Number(hb?.ts_ms ?? hb?.timestamp ?? 0);
+          workerOnline = Number.isFinite(ts) && ts > 0 ? Date.now() - ts < 90_000 : true;
+        } catch {
+          workerOnline = true;
+        }
+      }
+    }
+
+    const cfg = await systemConfigStore.getFullConfig().catch(() => null);
+    const compressionDelayHours = Number(cfg?.compression?.compressionDelayHours ?? 24);
+
+    let activeCount = 0;
+    let queuedCount = 0;
+    let waitingRawCount = 0;
+
+    const items = combinedRows.map((row) => {
+      const id = Number(row.id);
+      const status = String(row.status || "RAW");
+      const rawPath = typeof row.raw_path === "string" ? row.raw_path : "";
+      const compPath = typeof row.compressed_path === "string" ? row.compressed_path : "";
+      const fileName = path.basename(rawPath || compPath || `recording_${id}`);
+      const chunkStats = chunkStatsMap.get(id);
+      const totalChunks = chunkStats?.totalChunks ?? 0;
+      const encodedChunks = chunkStats?.encodedChunks ?? 0;
+      const latestProbe = probeMap.get(id);
+      const liveStage = parseActiveStage(stageHash[String(id)], status);
+
+      let progressPct: number | null = null;
+      let stageDetail = status;
+      let chunkCurrent: number | null = null;
+      const chunkTotal: number | null =
+        liveStage?.total_chunks != null
+          ? Number(liveStage.total_chunks)
+          : totalChunks > 0
+            ? totalChunks
+            : null;
+
+      if (status === "PROBING" || status === "ENCODING" || status === "VERIFYING" || status === "RECORDING") {
+        activeCount++;
+      } else if (status === "QUEUED") {
+        queuedCount++;
+      } else if (status === "RAW") {
+        waitingRawCount++;
+      }
+
+      if (status === "RECORDING") {
+        progressPct = null;
+        stageDetail = "Recording live stream";
+      } else if (status === "QUEUED") {
+        progressPct = null;
+        stageDetail = "Queued for transcode worker";
+      } else if (status === "PROBING") {
+        if (liveStage?.percent != null) {
+          progressPct = Number(liveStage.percent);
+        } else if (latestProbe) {
+          progressPct = 20;
+        }
+        if (liveStage?.cq != null && liveStage?.iteration != null) {
+          stageDetail = `Probing CQ ${liveStage.cq} (iter ${liveStage.iteration})`;
+        } else if (latestProbe?.testedCq != null) {
+          stageDetail = `Probing CQ ${latestProbe.testedCq} (iter ${latestProbe.iterationNum}, ${latestProbe.backend || "cuda"})`;
+        } else {
+          stageDetail = "Probing quality & scene activity";
+        }
+        if (liveStage?.chunk_index != null) {
+          chunkCurrent = Number(liveStage.chunk_index) + 1;
+        }
+      } else if (status === "ENCODING") {
+        if (liveStage?.detail === "concat") {
+          progressPct = liveStage.percent ?? 79;
+          stageDetail = "Concatenating encoded chunks";
+          chunkCurrent = chunkTotal;
+        } else if (totalChunks > 0) {
+          chunkCurrent =
+            encodedChunks < totalChunks ? Math.min(totalChunks, encodedChunks + 1) : totalChunks;
+          progressPct =
+            liveStage?.percent ?? 45 + Math.round((encodedChunks / totalChunks) * 35);
+          const cqLabel =
+            liveStage?.cq != null
+              ? ` · CQ ${Math.round(Number(liveStage.cq))}`
+              : chunkStats?.avgCq != null
+                ? ` · CQ ${Math.round(chunkStats.avgCq)}`
+                : "";
+          stageDetail =
+            encodedChunks >= totalChunks
+              ? "Concatenating encoded chunks"
+              : `Encoding chunk ${chunkCurrent}/${totalChunks}${cqLabel}`;
+        } else {
+          progressPct = liveStage?.percent ?? 45;
+          stageDetail = "Encoding video chunks";
+        }
+      } else if (status === "VERIFYING") {
+        if (liveStage?.detail === "decode_verify") {
+          progressPct = liveStage.percent ?? 99;
+          stageDetail = "Running final decode integrity check";
+        } else if (liveStage?.detail === "verify_retry") {
+          progressPct = liveStage.percent ?? 90;
+          stageDetail = `Re-encoding chunk ${Number(liveStage.chunk_index ?? 0) + 1}/${Number(liveStage.total_chunks ?? 1)} for VMAF retry (CQ ${liveStage.cq ?? "?"})`;
+        } else {
+          progressPct = liveStage?.percent ?? 85;
+          stageDetail = "Verifying VMAF & decode integrity";
+        }
+      } else if (status === "RAW") {
+        progressPct = 0;
+        stageDetail = `Waiting (${compressionDelayHours}h delay)`;
+      } else if (status === "COMPLETED") {
+        progressPct = 100;
+        stageDetail = "Verified & published";
+      } else if (status === "SKIPPED") {
+        progressPct = 100;
+        stageDetail = row.failure_reason ? String(row.failure_reason) : "Skipped";
+      } else if (status === "FAILED") {
+        progressPct = 100;
+        stageDetail = row.failure_reason ? String(row.failure_reason) : "Failed";
+      }
+
+      return {
+        recordingId: id,
+        cameraId: Number(row.camera_id),
+        cameraName: row.camera_name ? String(row.camera_name) : `Camera #${row.camera_id}`,
+        fileName,
+        status,
+        stageDetail,
+        progressPct,
+        chunkCurrent,
+        chunkTotal,
+        durationSec: row.duration_sec != null ? Number(row.duration_sec) : null,
+        rawSizeBytes: row.raw_size_bytes != null ? Number(row.raw_size_bytes) : null,
+        compressedSizeBytes:
+          row.compressed_size_bytes != null ? Number(row.compressed_size_bytes) : null,
+        optimalCq: row.optimal_cq != null ? Number(row.optimal_cq) : null,
+        vmafMean: row.vmaf_mean != null ? Number(row.vmaf_mean) : null,
+        vmafP25: row.vmaf_p25 != null ? Number(row.vmaf_p25) : null,
+        attempts: Number(row.attempts || 0),
+        updatedAt: row.updated_at || row.ended_at || row.started_at || null,
+      };
+    });
+
+    res.json({
+      timestamp: new Date().toISOString(),
+      summary: {
+        activeCount,
+        queuedCount,
+        waitingRawCount,
+        workerOnline,
+        compressionDelayHours,
+      },
+      items,
+    });
+  } catch (err) {
+    console.error("[Stats] Failed to fetch active processes:", err);
+    res.status(500).json({ error: "Failed to load processing status" });
+  }
+});

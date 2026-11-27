@@ -231,7 +231,6 @@ async function recoverVerifyingRecording(
   const [chunkRows] = await pool.query<any[]>(
     `SELECT COUNT(*) AS total_chunks,
             SUM(CASE WHEN status = 'VERIFIED' THEN 1 ELSE 0 END) AS verified_chunks,
-            SUM(CASE WHEN gate_met = 0 THEN 1 ELSE 0 END) AS unmet_chunks,
             MIN(optimal_cq) AS min_optimal_cq
      FROM recording_chunks
      WHERE recording_id = ?`,
@@ -252,7 +251,7 @@ async function recoverVerifyingRecording(
   const summaryProbe = probeLogRows[0];
 
   const verifiedSize =
-    allChunksVerified && summaryProbe && finalFinalPath
+    allChunksVerified && summaryProbe && Number(row.quality_gate_met) === 1 && finalFinalPath
       ? await verifyFinalCompressedArtifact(finalFinalPath, row, executor)
       : null;
 
@@ -279,18 +278,13 @@ async function recoverVerifyingRecording(
         : summaryProbe.sample_vmaf_p25 != null
           ? Number(summaryProbe.sample_vmaf_p25)
           : undefined;
-    const qualityGateMet =
-      row.quality_gate_met != null
-        ? Number(row.quality_gate_met) !== 0
-        : Number(chunkRows[0]?.unmet_chunks ?? 0) === 0;
-
     await transitionRecordingStatus(pool, row.id, "COMPLETED", {
       compressed_path: finalFinalPath,
       compressed_size_bytes: verifiedSize,
       ...(optimalCq !== undefined ? { optimal_cq: optimalCq } : {}),
       ...(vmafMean !== undefined ? { vmaf_mean: vmafMean } : {}),
       ...(vmafP25 !== undefined ? { vmaf_p25: vmafP25 } : {}),
-      quality_gate_met: qualityGateMet ? 1 : 0,
+      quality_gate_met: 1,
       verified_at: new Date(),
     });
 

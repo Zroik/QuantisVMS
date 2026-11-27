@@ -90,7 +90,7 @@ const TECHNICAL_WORDS = new Set([
   "NVDEC",
   "VMAF",
   "YOLO",
-  "YOLOv8n",
+  "YOLO26n",
   "COCO",
   "CUDA",
   "CPU",

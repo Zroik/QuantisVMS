@@ -1,3 +1,4 @@
+import path from "node:path";
 import fsp from "node:fs/promises";
 import {
   defaultProcessExecutor,
@@ -25,6 +26,7 @@ export {
 
 export interface ProbeMediaResult {
   duration: number;
+  videoDuration?: number;
   frames: number;
   width: number;
   height: number;
@@ -48,6 +50,7 @@ export interface BuildEncoderArgsOptions {
   mode?: "probe_8bit" | "final";
   pixelFormat?: "nv12" | "p010le";
   audioMode?: EncoderAudioMode;
+  stagedInput?: boolean;
 }
 
 export interface ExtractSampleOptions {
@@ -102,6 +105,7 @@ export interface EncodeProbeSampleOptions {
   startOffsetSec?: number;
   durationSec?: number;
   timeoutMs?: number;
+  stagedInput?: boolean;
 }
 
 export interface EncodeFinalChunkOptions {
@@ -115,6 +119,7 @@ export interface EncodeFinalChunkOptions {
   pixelFormat: "nv12" | "p010le";
   audioMode?: EncoderAudioMode;
   timeoutMs?: number;
+  window?: VideoWindow;
 }
 
 export interface ConcatChunksOptions {
@@ -135,6 +140,80 @@ export interface ScoreVmafOptions {
   referenceSeek?: VmafInputSeek;
   tempDir?: string;
   watchdogTimeoutMs?: number;
+  paired?: boolean;
+  context?: string;
+}
+
+export interface VideoTimeline {
+  tick: number;
+  origin: number;
+  pts: number[];
+  keyframes: number[];
+}
+
+export interface ProbeVideoTimelineOptions {
+  decodeTimeoutMs?: number;
+  threads?: number;
+}
+
+export const MAX_LEADING_NON_DISPLAYABLE_PACKETS = 16;
+
+export interface VideoWindow {
+  timeline: VideoTimeline;
+  start: number;
+  end: number;
+  first: number;
+  last: number;
+}
+
+function lowerBound(values: number[], target: number): number {
+  let low = 0;
+  let high = values.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (values[middle]! < target) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
+export function videoWindow(timeline: VideoTimeline, offset: number, duration: number): VideoWindow {
+  // Job bounds and MP4 format start times are represented in microseconds.
+  const boundary = (seconds: number) =>
+    Math.ceil(Math.round((timeline.origin + seconds) * 1e6) / (1e6 * timeline.tick) - 1e-7);
+  const start = boundary(offset);
+  const end = boundary(offset + duration);
+  return { timeline, start, end, first: lowerBound(timeline.pts, start), last: lowerBound(timeline.pts, end) };
+}
+
+export function sliceVideoWindow(timeline: VideoTimeline, first: number, last: number): VideoWindow {
+  return { timeline, first, last, start: timeline.pts[first]!, end: timeline.pts[last] ?? timeline.pts[last - 1]! + 1 };
+}
+
+export function assertVideoCadence(reference: VideoWindow, candidate: VideoWindow, context: string): void {
+  const frames = reference.last - reference.first;
+  const actual = candidate.last - candidate.first;
+  if (frames <= 0 || actual !== frames) {
+    throw new Error(context + ': expected ' + frames + ' video frames, found ' + actual);
+  }
+  const expectedPts = reference.timeline.pts;
+  const actualPts = candidate.timeline.pts;
+  const tolerance = reference.timeline.tick + candidate.timeline.tick + 1e-7;
+  for (let i = 1; i < frames; i++) {
+    const expected = (expectedPts[reference.first + i]! - expectedPts[reference.first]!) * reference.timeline.tick;
+    const observed = (actualPts[candidate.first + i]! - actualPts[candidate.first]!) * candidate.timeline.tick;
+    if (Math.abs(expected - observed) > tolerance) {
+      throw new Error(context + ': video PTS mismatch at frame ' + i + ' (' + expected + 's vs ' + observed + 's)');
+    }
+  }
+}
+
+function videoSeek(window: VideoWindow, preroll = 2): string[] {
+  const { keyframes, tick } = window.timeline;
+  // Seek before the covering GOP. Some fragmented MP4s land after a requested in-GOP timestamp.
+  const index = lowerBound(keyframes, window.start - Math.ceil(preroll / tick)) - 1;
+  if (index <= 0) return [];
+  return ["-seek_timestamp", "1", "-ss", (keyframes[index]! * tick).toFixed(6)];
 }
 
 export function resolveEncoderPreset(encoder: string, userPreset?: string): string {
@@ -270,6 +349,13 @@ export function buildEncoderArgs(options: BuildEncoderArgsOptions): string[] {
     args.push(outputPath);
   }
 
+  if (options.stagedInput) {
+    if (args.includes("-hwaccel")) {
+      args.splice(args.indexOf("-hwaccel"), 4);
+      args[args.indexOf("-vf") + 1] = 'format=' + nvencFmt + ',hwupload_cuda';
+    }
+    args.splice(-1, 0, "-map", "0:v:0", "-enc_time_base:v", "demux");
+  }
   return args;
 }
 
@@ -330,6 +416,27 @@ function buildProbeSampleFallbackStarts(options: {
   return fallbackStarts;
 }
 
+export function parseDecodedVideoFrames(stdout: string): number | null {
+  let hasProgressEnd = false;
+  let lastFrameCount: number | null = null;
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line === "progress=end") {
+      hasProgressEnd = true;
+      continue;
+    }
+    const match = /^frame=\s*(\d+)$/.exec(line);
+    if (match) {
+      lastFrameCount = Number(match[1]);
+    }
+  }
+  if (!hasProgressEnd || lastFrameCount === null || !Number.isSafeInteger(lastFrameCount)) {
+    return null;
+  }
+  return lastFrameCount;
+}
+
 /**
  * Deepened media subprocess runner encapsulating ffprobe packet-level inspection,
  * 8-bit probe vs final chunk encoding, concat muxing, decode verification, VMAF
@@ -374,8 +481,22 @@ export class TranscodeMediaRunner {
       filePath,
     ];
 
-    const stdout = await this.runCommand(this.ffprobeBin, args, timeoutMs);
-    const data = JSON.parse(stdout);
+    const result = await this.executor(this.ffprobeBin, args, timeoutMs);
+    if (result.timedOut) {
+      throw new Error(`Command timed out after ${timeoutMs}ms: ${this.ffprobeBin} ${args.join(" ")}`);
+    }
+    if (result.exitCode !== 0) {
+      throw new Error(
+        `Command failed with exit code ${result.exitCode}: ${result.stderr || result.stdout}`
+      );
+    }
+    const stderrTrimmed = result.stderr.trim();
+    if (stderrTrimmed.length > 0) {
+      throw new Error(
+        `ffprobe reported errors on stderr for ${path.basename(filePath)}: ${stderrTrimmed.slice(-400)}`
+      );
+    }
+    const data = JSON.parse(result.stdout);
     const streams: any[] = Array.isArray(data.streams) ? data.streams : [];
     const stream =
       streams.find((s) => s?.codec_type === "video") ??
@@ -386,6 +507,9 @@ export class TranscodeMediaRunner {
     const format = data.format;
 
     const duration = parseFloat(format?.duration || stream?.duration || "0");
+    const parsedStreamDuration = parseFiniteNumber(stream?.duration);
+    const videoDuration =
+      parsedStreamDuration !== null && parsedStreamDuration > 0 ? parsedStreamDuration : undefined;
     const rawFrames =
       stream?.nb_frames && stream.nb_frames !== "N/A"
         ? parseInt(stream.nb_frames, 10)
@@ -409,7 +533,121 @@ export class TranscodeMediaRunner {
       else fps = Number(rate) || 0;
     }
 
-    return { duration, frames, width, height, size, fps, hasAudio, startTime, formatStartTime };
+    return { duration, videoDuration, frames, width, height, size, fps, hasAudio, startTime, formatStartTime };
+  }
+
+  async probeVideoTimeline(
+    filePath: string,
+    decodeTimeoutOrOptions?: number | ProbeVideoTimelineOptions
+  ): Promise<VideoTimeline> {
+    // H.264 recordings can contain leading packets that do not produce a displayable frame.
+    const decodeTimeoutMs =
+      typeof decodeTimeoutOrOptions === "number"
+        ? decodeTimeoutOrOptions
+        : decodeTimeoutOrOptions?.decodeTimeoutMs;
+    const requestedThreads =
+      typeof decodeTimeoutOrOptions === "object" ? decodeTimeoutOrOptions?.threads : undefined;
+    const threads =
+      requestedThreads !== undefined && Number.isInteger(requestedThreads) && requestedThreads > 0
+        ? requestedThreads
+        : 2;
+    const decodeSource = decodeTimeoutMs !== undefined;
+    const result = await this.executor(this.ffprobeBin, [
+      "-v", "error", "-select_streams", "v:0",
+      ...(decodeSource
+        ? ["-threads", String(threads), "-count_packets", "-show_frames"]
+        : ["-show_packets"]),
+      "-show_entries", (decodeSource ? "frame=best_effort_timestamp,key_frame" : "packet=pts,flags") +
+        ":stream=time_base,nb_frames,nb_read_packets:format=start_time,duration",
+      "-of", "json", filePath,
+    ], decodeTimeoutMs ?? 120_000);
+    if (result.exitCode !== 0 || result.timedOut || result.stderr.trim()) {
+      throw new Error("Could not read complete video timeline for " + path.basename(filePath) +
+        ": " + (result.timedOut ? "ffprobe timed out" : result.stderr.trim().slice(-400)));
+    }
+    const data = JSON.parse(result.stdout);
+    const stream = data.streams?.[0];
+    const [num, den] = String(stream?.time_base).split("/").map(Number);
+    const tick = num! / den!;
+    const origin = parseFiniteNumber(data.format?.start_time);
+    const frames = decodeSource ? data.frames : data.packets;
+    if (!(tick > 0) || !Number.isFinite(tick) || origin === null || !Array.isArray(frames)) {
+      throw new Error("Video timeline has no usable time base, origin, or frames: " + path.basename(filePath));
+    }
+    const pts: number[] = [];
+    const keyframes: number[] = [];
+    for (const frame of frames) {
+      if (frame.flags?.includes("D")) continue;
+      const value = parseFiniteNumber(decodeSource ? frame.best_effort_timestamp : frame.pts);
+      if (value === null || !Number.isSafeInteger(value)) {
+        throw new Error("Video frame has no usable presentation timestamp: " + path.basename(filePath));
+      }
+      pts.push(value);
+      if (frame.key_frame === 1 || frame.flags?.includes("K")) keyframes.push(value);
+    }
+    if (pts.length === 0) {
+      throw new Error("Video timeline has no usable frames: " + path.basename(filePath));
+    }
+    pts.sort((a, b) => a - b);
+    keyframes.sort((a, b) => a - b);
+    if (pts.some((value, index) => index > 0 && value === pts[index - 1])) {
+      throw new Error("Video timeline has duplicate presentation timestamps: " + path.basename(filePath));
+    }
+    if (decodeSource) {
+      const nbFrames = parseFiniteNumber(stream?.nb_frames);
+      const nbReadPackets = parseFiniteNumber(stream?.nb_read_packets);
+      const reportedTotal =
+        nbReadPackets !== null && nbReadPackets > 0
+          ? nbReadPackets
+          : nbFrames !== null && nbFrames > 0
+            ? nbFrames
+            : null;
+      if (reportedTotal !== null) {
+        if (pts.length > reportedTotal + 2) {
+          throw new Error(
+            `Incomplete or inconsistent video timeline for ${path.basename(filePath)}: decoded ${pts.length} frames exceeds reported ${reportedTotal} packets`
+          );
+        }
+        if (reportedTotal - pts.length > MAX_LEADING_NON_DISPLAYABLE_PACKETS) {
+          throw new Error(
+            `Incomplete video timeline for ${path.basename(filePath)}: decoded ${pts.length} frames from ${reportedTotal} packets`
+          );
+        }
+      }
+    }
+    return { tick, origin, pts, keyframes };
+  }
+
+  async stageVideoWindow(filePath: string, outputPath: string, window: VideoWindow, context: string): Promise<VideoWindow> {
+    const seek = videoSeek(window);
+    const filter = 'trim=start_pts=' + window.start + ':end_pts=' + window.end + ',setpts=PTS-(' + window.start + ')';
+    const stage = async (seekArgs: string[]) => {
+      await this.runCommand(this.ffmpegBin, [
+        "-v", "error", "-xerror", "-y", "-copyts", ...seekArgs,
+        "-i", filePath, "-map", "0:v:0", "-an", "-vf", filter,
+        "-fps_mode", "passthrough", "-enc_time_base:v", "demux",
+        "-c:v", "ffv1", "-threads:v", "4", "-f", "nut", outputPath,
+      ], 120_000);
+      const timeline = await this.probeVideoTimeline(outputPath);
+      const actual = sliceVideoWindow(timeline, 0, timeline.pts.length);
+      assertVideoCadence(window, actual, context);
+      const expectedFirst = (window.timeline.pts[window.first]! - window.start) * window.timeline.tick;
+      if (Math.abs(actual.start * timeline.tick - expectedFirst) > window.timeline.tick + timeline.tick) {
+        throw new Error(context + ": staged video begins on the wrong PTS");
+      }
+      return actual;
+    };
+    if (seek.length > 0) {
+      try {
+        return await stage(seek);
+      } catch (err) {
+        // A later seek can skip frames on fragmented inputs. Retry with more preroll.
+        const earlier = videoSeek(window, 10);
+        if (earlier.length > 0 && earlier.at(-1) !== seek.at(-1)) return stage(earlier);
+        if (window.start * window.timeline.tick - window.timeline.origin > 60) throw err;
+      }
+    }
+    return stage([]);
   }
 
   async extractSample(options: ExtractSampleOptions): Promise<void> {
@@ -658,6 +896,7 @@ export class TranscodeMediaRunner {
       startOffsetSec,
       durationSec,
       mode: "probe_8bit",
+      stagedInput: options.stagedInput,
     });
     await this.runCommand(this.ffmpegBin, args, timeoutMs);
   }
@@ -681,12 +920,29 @@ export class TranscodeMediaRunner {
       cqOrCrf,
       inputPath,
       outputPath,
-      startOffsetSec,
-      durationSec,
+      startOffsetSec: options.window ? undefined : startOffsetSec,
+      durationSec: options.window ? undefined : durationSec,
       mode: "final",
       pixelFormat,
       audioMode,
     });
+    if (options.window) {
+      const { window } = options;
+      const shift = window.start * window.timeline.tick;
+      const end = window.end * window.timeline.tick;
+      args.splice(args.indexOf("-i"), 0, "-copyts", ...videoSeek(window));
+      const trim = 'trim=start_pts=' + window.start + ':end_pts=' + window.end + ',setpts=PTS-(' + window.start + ')';
+      const filterIdx = args.indexOf("-vf");
+      if (filterIdx >= 0) args[filterIdx + 1] = trim + ',' + args[filterIdx + 1];
+      else args.splice(-1, 0, "-vf", trim);
+      args.splice(-1, 0, "-map", "0:v:0", "-enc_time_base:v", "demux");
+      if (audioMode !== "none") {
+        args.splice(-1, 0, "-map", "0:a:0?");
+        if (audioMode === "aac") {
+          args.splice(-1, 0, "-af", 'atrim=start=' + shift.toFixed(6) + ':end=' + end.toFixed(6) + ',asetpts=PTS-(' + shift.toFixed(6) + ')/TB');
+        }
+      }
+    }
     await this.runCommand(this.ffmpegBin, args, timeoutMs);
   }
 
@@ -729,12 +985,62 @@ export class TranscodeMediaRunner {
     await this.runCommand(this.ffmpegBin, concatArgs, timeoutMs);
   }
 
-  async verifyDecodeIntegrity(filePath: string, totalDurationSec: number): Promise<void> {
-    await this.runCommand(
-      this.ffmpegBin,
-      ["-v", "error", "-xerror", "-i", filePath, "-f", "null", "-"],
-      Math.max(60_000, Math.round(totalDurationSec * 1000))
-    );
+  async verifyDecodeIntegrity(
+    filePath: string,
+    totalDurationSec: number,
+    expectedVideoFrames: number
+  ): Promise<void> {
+    if (!Number.isInteger(expectedVideoFrames) || expectedVideoFrames <= 0) {
+      throw new Error(
+        `Decode verification requires expectedVideoFrames > 0, got ${expectedVideoFrames}`
+      );
+    }
+    const timeoutMs = Math.max(60_000, Math.round(totalDurationSec * 1000));
+    const args = [
+      "-v",
+      "error",
+      "-xerror",
+      "-nostats",
+      "-progress",
+      "pipe:1",
+      "-threads",
+      "2",
+      "-i",
+      filePath,
+      "-fps_mode",
+      "passthrough",
+      "-enc_time_base:v",
+      "demux",
+      "-f",
+      "null",
+      "-",
+    ];
+    const result = await this.executor(this.ffmpegBin, args, timeoutMs);
+    if (result.timedOut) {
+      throw new Error(`Command timed out after ${timeoutMs}ms: ${this.ffmpegBin} ${args.join(" ")}`);
+    }
+    if (result.exitCode !== 0) {
+      throw new Error(
+        `Command failed with exit code ${result.exitCode}: ${result.stderr || result.stdout}`
+      );
+    }
+    const stderrTrimmed = result.stderr.trim();
+    if (stderrTrimmed.length > 0) {
+      throw new Error(
+        `Decode verification reported errors on stderr for ${path.basename(filePath)}: ${stderrTrimmed.slice(-400)}`
+      );
+    }
+    const decodedFrames = parseDecodedVideoFrames(result.stdout);
+    if (decodedFrames === null) {
+      throw new Error(
+        `Decode verification did not report decoded video frame count for ${path.basename(filePath)}`
+      );
+    }
+    if (decodedFrames !== expectedVideoFrames) {
+      throw new Error(
+        `Decode verification frame-count mismatch for ${path.basename(filePath)}: decoded ${decodedFrames}, expected ${expectedVideoFrames}`
+      );
+    }
   }
 
   async scoreVmaf(
@@ -753,6 +1059,8 @@ export class TranscodeMediaRunner {
       referenceSeek: options.referenceSeek,
       tempDir: options.tempDir,
       executor: this.executor,
+      paired: options.paired,
+      context: options.context,
     });
   }
 

@@ -17,7 +17,7 @@ def test_camera_worker_pipeline_frame_processing():
     mock_redis = MagicMock()
     mock_db = MagicMock()
 
-    detector = YOLODetector(model_path="yolov8n.pt")
+    detector = YOLODetector(model_path="yolo26n.pt")
     toggle_sync = ToggleSynchronizer()
     event_dedup = EventDeduplicator(cooldown_sec=5.0)
 
@@ -56,7 +56,7 @@ def test_camera_worker_pipeline_frame_processing():
 def test_dynamic_toggle_in_pipeline():
     """Verify toggling active classes affects pipeline output immediately without reload."""
     mock_redis = MagicMock()
-    detector = YOLODetector(model_path="yolov8n.pt")
+    detector = YOLODetector(model_path="yolo26n.pt")
     toggle_sync = ToggleSynchronizer()
     event_dedup = EventDeduplicator(cooldown_sec=5.0)
 
@@ -116,7 +116,7 @@ def test_recording_time_containment_in_flush_activity_window():
     mock_cursor = MagicMock()
     mock_db.cursor.return_value.__enter__.return_value = mock_cursor
 
-    detector = YOLODetector(model_path="yolov8n.pt")
+    detector = YOLODetector(model_path="yolo26n.pt")
     toggle_sync = ToggleSynchronizer()
     event_dedup = EventDeduplicator(cooldown_sec=5.0)
 
@@ -177,7 +177,7 @@ def test_recording_time_containment_in_flush_activity_window():
 def test_consumer_loop_resilience_and_watchdog():
     """[AI-04] _consumer_loop survives unexpected KeyError/AttributeError and increments consumer_errors."""
     mock_redis = MagicMock()
-    detector = YOLODetector(model_path="yolov8n.pt")
+    detector = YOLODetector(model_path="yolo26n.pt")
     toggle_sync = ToggleSynchronizer()
     event_dedup = EventDeduplicator(cooldown_sec=5.0)
 
@@ -243,7 +243,7 @@ def test_apply_ai_config_nested_weights_persists_for_new_and_existing_cameras(mo
     monkeypatch.setattr(CameraWorkerPipeline, "start", lambda self: None)
     monkeypatch.setattr(CameraWorkerPipeline, "stop", lambda self: None)
 
-    manager = VisionWorkerManager(model_path="yolov8n.pt")
+    manager = VisionWorkerManager(model_path="yolo26n.pt")
     manager.apply_ai_config({
         "inferenceFps": 12,
         "confidenceThreshold": 0.42,
@@ -268,7 +268,7 @@ def test_pipeline_is_active_fn_respects_parent_and_child_slices():
     pipeline = CameraWorkerPipeline(
         camera_id=10,
         rtsp_url="rtsp://localhost:8554/cam10",
-        detector=YOLODetector(model_path="yolov8n.pt"),
+        detector=YOLODetector(model_path="yolo26n.pt"),
         toggle_sync=toggle_sync,
         event_dedup=EventDeduplicator(cooldown_sec=5.0),
         redis_client=MagicMock(),
@@ -310,7 +310,7 @@ def test_pipeline_is_active_fn_respects_parent_and_child_slices():
 def test_pipeline_publishes_single_clear_on_active_to_inactive_edge(monkeypatch):
     """Active->inactive transition emits a single empty boxes payload without spamming Redis."""
     mock_redis = MagicMock()
-    detector = YOLODetector(model_path="yolov8n.pt")
+    detector = YOLODetector(model_path="yolo26n.pt")
     detector.detect_frame = MagicMock(  # type: ignore[method-assign]
         return_value={
             "camera_id": 1,
@@ -367,7 +367,7 @@ def test_db_skips_hot_path_ping_when_open_and_fresh():
     pipeline = CameraWorkerPipeline(
         camera_id=1,
         rtsp_url="rtsp://localhost:8554/cam1",
-        detector=YOLODetector(model_path="yolov8n.pt"),
+        detector=YOLODetector(model_path="yolo26n.pt"),
         toggle_sync=ToggleSynchronizer(),
         event_dedup=EventDeduplicator(cooldown_sec=5.0),
         redis_client=MagicMock(),
@@ -406,7 +406,7 @@ def test_db_pings_when_closed_or_stale_and_retries_once_on_operational_error(mon
     pipeline = CameraWorkerPipeline(
         camera_id=1,
         rtsp_url="rtsp://localhost:8554/cam1",
-        detector=YOLODetector(model_path="yolov8n.pt"),
+        detector=YOLODetector(model_path="yolo26n.pt"),
         toggle_sync=ToggleSynchronizer(),
         event_dedup=EventDeduplicator(cooldown_sec=5.0),
         redis_client=MagicMock(),

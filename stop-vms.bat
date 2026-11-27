@@ -18,6 +18,17 @@ if exist ".vms-host-publisher.pid" (
     del /f /q ".vms-host-publisher.pid" >nul 2>nul
 )
 
+if exist ".vms-hotspot-relay.pid" (
+    set /p RELAY_PID=<".vms-hotspot-relay.pid"
+    if defined RELAY_PID (
+        tasklist /FI "PID eq %RELAY_PID%" /FI "IMAGENAME eq node.exe" 2>nul | find /I "node.exe" >nul
+        if not errorlevel 1 (
+            taskkill /PID %RELAY_PID% /F >nul 2>nul
+        )
+    )
+    del /f /q ".vms-hotspot-relay.pid" >nul 2>nul
+)
+
 echo [2/3] Stopping Quantis Docker Compose services gracefully...
 where docker >nul 2>nul
 if %ERRORLEVEL% EQU 0 (

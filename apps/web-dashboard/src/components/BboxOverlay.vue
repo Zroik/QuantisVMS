@@ -1,13 +1,8 @@
 <template>
   <div class="absolute inset-0 pointer-events-none overflow-hidden" ref="containerRef">
-    <!-- HLS Disabled Notification Badge -->
-    <div v-if="isHls" class="absolute bottom-2 left-2 pointer-events-auto">
-      <Badge variant="warning">{{ $t('matrix.hlsOverlayDisabled') }}</Badge>
-    </div>
-
     <!-- SVG Layer for Bounding Boxes -->
     <svg
-      v-else-if="videoRect.width > 0 && videoRect.height > 0"
+      v-if="!isHls && videoRect.width > 0 && videoRect.height > 0"
       class="absolute inset-0 w-full h-full"
       :viewBox="`0 0 ${containerWidth} ${containerHeight}`"
     >
@@ -51,7 +46,6 @@
 
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch } from "vue";
-import Badge from "./ui/Badge.vue";
 import type { DetectionBox } from "../stores/socket.js";
 
 const props = withDefaults(

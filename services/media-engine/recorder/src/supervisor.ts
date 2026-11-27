@@ -345,7 +345,8 @@ export class FFmpegSupervisor extends EventEmitter {
       String(segmentSec),
     ];
     if (clockAligned) {
-      args.push("-segment_atclocktime", "1");
+      const wrapGuardSec = Math.min(30, Math.floor(segmentSec / 2));
+      args.push("-segment_atclocktime", "1", "-segment_clocktime_wrap_duration", String(wrapGuardSec));
     }
     args.push(
       "-reset_timestamps",
@@ -396,7 +397,7 @@ export class FFmpegSupervisor extends EventEmitter {
       if (this.isStopping || !this.isRunning || this.restartScheduled) return;
       this.restartScheduled = true;
       const currentDelay = this.backoffSec;
-      this.backoffSec = Math.min(30, this.backoffSec * 2);
+      this.backoffSec = Math.min(300, this.backoffSec * 2);
       this.restartTimeout = setTimeout(() => {
         if (this.isRunning && !this.isStopping) this.spawnFfmpeg();
       }, currentDelay * 1000);

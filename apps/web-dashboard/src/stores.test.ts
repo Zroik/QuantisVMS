@@ -56,7 +56,7 @@ describe("Pinia Dashboard Stores", () => {
       expect(localStorage.getItem("vms_theme_mode")).toBe("system");
     });
 
-    it("uses exact center of the theme button as animation coordinate, not the mouse cursor position", async () => {
+    it("centers the reveal on the icon even when the theme button has a label", async () => {
       const themeStore = useThemeStore();
       const mockButton = document.createElement("button");
       mockButton.id = "theme";
@@ -72,6 +72,10 @@ describe("Pinia Dashboard Stores", () => {
         toJSON: () => {},
       });
       document.body.appendChild(mockButton);
+      const icon = document.createElement("span");
+      icon.setAttribute("data-theme-icon", "");
+      icon.getBoundingClientRect = () => new DOMRect(28, 113, 18, 18);
+      mockButton.appendChild(icon);
 
       let capturedKeyframes: any = null;
       (document as any).documentElement.animate = (keyframes: any) => {
@@ -97,12 +101,10 @@ describe("Pinia Dashboard Stores", () => {
       themeStore.applyTheme("light");
       themeStore.toggleTheme(clickEvent);
 
-      // Button center: left (20) + width/2 (22) = 42, top (100) + height/2 (22) = 122
-      // Must use center 42px and 122px, NOT the cursor position 25px and 105px
       await Promise.resolve();
       expect(capturedKeyframes).toBeTruthy();
-      expect(capturedKeyframes.clipPath[0]).toContain("42px 122px");
-      expect(capturedKeyframes.clipPath[1]).toContain("42px 122px");
+      expect(capturedKeyframes.clipPath[0]).toContain("37px 122px");
+      expect(capturedKeyframes.clipPath[1]).toContain("37px 122px");
 
       document.body.removeChild(mockButton);
       delete (document as any).startViewTransition;
@@ -382,6 +384,102 @@ describe("Pinia Dashboard Stores", () => {
 
       expect(telemetryStore.isStale).toBe(true);
       expect(socketStore.cameraDetections).toEqual({});
+    });
+
+    it("refreshes token and reconnects automatically after io server disconnect, and syncs rotated tokens via auth:refresh", async () => {
+      vi.useFakeTimers();
+      const { useSocketStore } = await import("./stores/socket.js");
+      const authStore = useAuthStore();
+      const socketStore = useSocketStore();
+      const refreshSpy = vi
+        .spyOn(authStore, "refreshAccessToken")
+        .mockImplementation(async () => {
+          authStore.setTokens("refreshed-jwt");
+          return true;
+        });
+
+      try {
+        authStore.setTokens("initial-jwt");
+        socketStore.connect();
+        socketHandlers.get("connect")?.();
+        expect(socketStore.isConnected).toBe(true);
+
+        // Rotating token while connected notifies open socket via auth:refresh
+        authStore.setTokens("rotated-jwt-1");
+        await Promise.resolve();
+        expect(mockSocket.emit).toHaveBeenCalledWith(
+          "auth:refresh",
+          { token: "rotated-jwt-1" },
+          expect.any(Function)
+        );
+
+        // Simulate forced server disconnect (e.g. stale tokenExp kicked on packet)
+        socketHandlers.get("disconnect")?.("io server disconnect");
+        expect(socketStore.isConnected).toBe(false);
+        expect(mockSocket.connect).not.toHaveBeenCalled();
+
+        await vi.advanceTimersByTimeAsync(1100);
+        expect(refreshSpy).toHaveBeenCalledTimes(1);
+        expect(mockSocket.connect).toHaveBeenCalledTimes(1);
+
+        // Explicit client disconnect must NOT auto-reconnect
+        mockSocket.connect.mockClear();
+        refreshSpy.mockClear();
+        socketHandlers.get("disconnect")?.("io client disconnect");
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(refreshSpy).not.toHaveBeenCalled();
+        expect(mockSocket.connect).not.toHaveBeenCalled();
+      } finally {
+        socketStore.disconnect();
+        vi.useRealTimers();
+      }
+    });
+
+    it("tracks active per-camera recording state with segment-rollover debounce", async () => {
+      vi.useFakeTimers();
+      const { useSocketStore } = await import("./stores/socket.js");
+      const authStore = useAuthStore();
+      const socketStore = useSocketStore();
+
+      try {
+        authStore.setTokens("rec-jwt");
+        socketStore.connect();
+
+        socketHandlers.get("recording:status")?.({
+          recording_id: 10,
+          camera_id: 73,
+          status: "RECORDING",
+        });
+        expect(socketStore.activeRecordingCameras[73]).toBe(true);
+
+        // Brief rollover RAW -> RECORDING within 1.5s keeps badge stable without blinking
+        socketHandlers.get("recording:status")?.({
+          recording_id: 10,
+          camera_id: 73,
+          status: "RAW",
+        });
+        expect(socketStore.activeRecordingCameras[73]).toBe(true);
+        await vi.advanceTimersByTimeAsync(200);
+        socketHandlers.get("recording:status")?.({
+          recording_id: 11,
+          camera_id: 73,
+          status: "RECORDING",
+        });
+        await vi.advanceTimersByTimeAsync(1600);
+        expect(socketStore.activeRecordingCameras[73]).toBe(true);
+
+        // Permanent stop clears camera after grace delay
+        socketHandlers.get("recording:status")?.({
+          recording_id: 11,
+          camera_id: 73,
+          status: "RAW",
+        });
+        await vi.advanceTimersByTimeAsync(1600);
+        expect(socketStore.activeRecordingCameras[73]).toBeUndefined();
+      } finally {
+        socketStore.disconnect();
+        vi.useRealTimers();
+      }
     });
   });
 });

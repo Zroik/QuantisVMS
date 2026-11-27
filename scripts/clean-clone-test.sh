@@ -30,7 +30,7 @@ echo "[1/4] Cloning working tree into isolated temp directory ${TEMP_CLONE_DIR}.
 git clone --quiet "${REPO_ROOT}" "${TEMP_CLONE_DIR}"
 cd "${TEMP_CLONE_DIR}"
 
-echo "[2/4] Generating fresh random secrets & provisioning verified YOLOv8n weights..."
+echo "[2/4] Generating fresh random secrets & provisioning verified YOLO26n weights..."
 node scripts/gen-env.mjs --force
 node scripts/fetch-yolo-model.mjs
 

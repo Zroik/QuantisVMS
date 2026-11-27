@@ -2,14 +2,9 @@
   <div class="cfg-page">
     <header class="hd">
       <div>
-        <p class="crumb">
-          <span>Quantis</span>
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6" /></svg>
-          <b>{{ i18n.t("nav.configuration") }}</b>
-        </p>
         <h1>{{ i18n.t("cfg.shell.title") }}</h1>
       </div>
-      <div class="chip">
+      <div class="chip" role="status">
         <span :class="['dot', dirtyCount > 0 ? 'warn-dot' : '']" aria-hidden="true"></span>
         <div>
           <b>{{ dirtyCount > 0 ? i18n.t("cfg.shell.unsavedChanges", { count: dirtyCount }) : i18n.t("cfg.shell.allSaved") }}</b>
@@ -23,7 +18,7 @@
     </div>
 
     <div v-else class="cfg-grid">
-      <nav class="cfg-left" role="tablist" :aria-label="i18n.t('cfg.shell.sectionsAria')">
+      <nav class="seg cfg-sections" role="tablist" :aria-label="i18n.t('cfg.shell.sectionsAria')">
         <button
           v-for="(tab, idx) in tabs"
           :id="'tab-' + tab.id"
@@ -345,15 +340,19 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
-.cfg-page { padding: 24px 28px 96px; max-width: 1320px; margin: 0 auto; }
+.cfg-page { min-width: 0; width: 100%; padding: 16px 12px 48px; }
 .q-loading { text-align: center; padding: 36px; color: var(--mu); }
-.cfg-grid { display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: 20px; align-items: start; }
-.cfg-left { position: sticky; top: 20px; display: grid; gap: 6px; padding: 10px; border-radius: 20px; background: var(--glass); border: 1px solid var(--line); }
-.cfg-tab { min-height: 44px; padding: 0 14px; border-radius: 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px; text-align: left; font-weight: 600; font-size: var(--fs-sm); color: var(--mu); }
-.cfg-tab:hover { background: var(--well); color: var(--tx); }
-.cfg-tab.active { background: var(--ink); color: var(--oi); }
+.cfg-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.cfg-sections { justify-self: start; }
+.cfg-tab { display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
+.cfg-tab:hover { color: var(--tx); }
 .dirty-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--orange); flex-shrink: 0; }
-.cfg-right { min-width: 0; display: grid; gap: 16px; }
+.cfg-right { min-width: 0; display: grid; gap: 16px; container-type: inline-size; }
+.cfg-right :deep(.cfg-sec > .card) { min-width: 0; }
+@container (min-width: 960px) {
+  .cfg-right :deep(.cfg-paired) { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+  .cfg-right :deep(.cfg-wide) { grid-column: 1 / -1; }
+}
 .dot.warn-dot { background: var(--orange); box-shadow: none; }
 .q-banner { padding: 12px 16px; border-radius: 14px; border: 1px solid var(--line); background: var(--raised); color: var(--good); font-weight: 600; font-size: var(--fs-sm); }
 .q-banner.err { color: var(--crit); }
@@ -366,11 +365,9 @@ onUnmounted(() => {
 .sv-text { font-weight: 600; font-size: var(--fs-sm); }
 .sv-actions { display: flex; gap: 8px; }
 .btn { min-height: 44px; }
-@media (max-width: 900px) {
-  .cfg-page { padding: 16px 14px 110px; }
-  .cfg-grid { grid-template-columns: 1fr; }
-  .cfg-left { position: static; display: flex; overflow-x: auto; gap: 6px; }
-  .cfg-tab { white-space: nowrap; flex-shrink: 0; }
+@media (max-width: 768px) {
+  .cfg-sections { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border-radius: 16px; }
+  .cfg-sections .cfg-tab { min-height: 44px; height: auto; white-space: normal; padding: 6px 8px; }
   .sv { bottom: 84px; border-radius: 20px; }
 }
 </style>

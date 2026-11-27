@@ -246,13 +246,13 @@ const presetOptions = computed(() => {
 
 <style scoped>
 .cfg-sec { display: grid; gap: 16px; }
-.q-two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 14px; }
+.q-two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 14px; }
 .q-weights-grid { margin-top: 14px; display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 12px; padding-top: 14px; border-top: 1px solid var(--line); }
 .q-field { display: grid; gap: 6px; }
 .q-field label { font-size: var(--fs-xs); font-weight: 600; color: var(--mu); }
 .q-label-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .q-num-box { width: 78px; min-height: 36px; padding: 0 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--raised); color: var(--tx); text-align: right; }
-.q-input, .q-select { width: 100%; min-height: 44px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--raised); color: var(--tx); font: inherit; }
+.q-input { width: 100%; min-height: 44px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--raised); color: var(--tx); font: inherit; }
 .q-hint { font-size: var(--fs-xs); color: var(--mu); }
 .q-policy-banner { margin-top: 14px; padding: 12px 14px; border-radius: 14px; border: 1px solid var(--line); background: var(--raised); display: grid; gap: 3px; font-size: var(--fs-sm); }
 .q-policy-banner span { color: var(--mu); }

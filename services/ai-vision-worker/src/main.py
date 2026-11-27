@@ -7,6 +7,7 @@ import signal
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 import pymysql
@@ -212,26 +213,67 @@ def listen_camera_changes(
     pubsub.close()
 
 
+def resolve_and_validate_model_config() -> tuple[str, str]:
+    """Resolve and validate MODEL_NAME and MODEL_PATH, rejecting stale YOLOv8 overrides."""
+    raw_name = (os.getenv("MODEL_NAME") or "yolo26n").strip()
+    model_stem = Path(raw_name).stem.lower()
+    if "yolov8" in model_stem:
+        raise ValueError(f"Unsupported legacy MODEL_NAME '{raw_name}'; YOLO26n is required")
+
+    default_filename = raw_name if raw_name.endswith((".pt", ".engine", ".onnx")) else f"{raw_name}.pt"
+    env_model_path = (os.getenv("MODEL_PATH") or "").strip()
+    raw_model_path = env_model_path or os.path.join(os.getenv("MODEL_DIR", "/data/models"), default_filename)
+    path_stem = Path(raw_model_path).stem.lower()
+    if "yolov8" in path_stem:
+        raise ValueError(f"Unsupported legacy MODEL_PATH '{raw_model_path}'; YOLO26n is required")
+
+    if env_model_path and path_stem != model_stem and not path_stem.startswith(f"{model_stem}_"):
+        raise ValueError(
+            f"Incoherent model configuration: MODEL_NAME='{raw_name}' does not match MODEL_PATH='{raw_model_path}'"
+        )
+
+    model_path = resolve_model_path(raw_model_path)
+    if not os.path.exists(model_path):
+        raise FileNotFoundError(f"MODEL_PATH does not exist: {model_path}")
+    return model_stem, model_path
+
+
+def build_heartbeat_payload(
+    model_name: str,
+    default_model_path: str,
+    manager: Any,
+) -> dict[str, Any]:
+    """Build the ai:heartbeat Redis payload including TensorRT metadata."""
+    detector = manager.detector
+    return {
+        "ts_ms": int(time.time() * 1000),
+        "model": model_name,
+        "model_path": getattr(detector, "model_path", default_model_path),
+        "engine_path": getattr(detector, "effective_model_path", default_model_path),
+        "device": getattr(detector, "device", "unknown"),
+        "backend": getattr(detector, "backend_format", "unknown"),
+        "precision": getattr(detector, "precision", "fp32"),
+        "tensorrt_version": getattr(detector, "tensorrt_version", None),
+        "cameras": list(manager.get_camera_ids()),
+        "readers_alive": manager.get_reader_health(),
+        "consumers_alive": manager.get_consumer_health(),
+        "consumer_errors": manager.get_consumer_errors(),
+    }
+
+
 def main() -> None:
     """Start the AI vision worker."""
     assert_prod_secrets()
     logger.info("Starting AI Vision Worker (Spec §8.2)...")
 
-    default_model_name = os.getenv("MODEL_NAME", "yolov8n")
-    if not default_model_name.endswith((".pt", ".engine", ".onnx")):
-        default_model_name = f"{default_model_name}.pt"
-    raw_model_path = os.getenv("MODEL_PATH") or os.path.join(
-        os.getenv("MODEL_DIR", "/data/models"), default_model_name
-    )
-    model_path = resolve_model_path(raw_model_path)
+    model_name, model_path = resolve_and_validate_model_config()
+    logger.info("Configured AI model: name=%s path=%s", model_name, model_path)
     activity_window_sec = int(os.getenv("ACTIVITY_WINDOW_SEC", "20"))
     ai_fps = float(os.getenv("AI_FPS", "10.0"))
     if activity_window_sec <= 0 or activity_window_sec > 3600:
         raise ValueError("ACTIVITY_WINDOW_SEC must be between 1 and 3600")
     if ai_fps <= 0 or ai_fps > 60:
         raise ValueError("AI_FPS must be between 0.1 and 60")
-    if not os.path.exists(model_path):
-        raise FileNotFoundError(f"MODEL_PATH does not exist: {model_path}")
 
     r_client: redis.Redis | None = None
     for attempt in range(15):
@@ -272,6 +314,14 @@ def main() -> None:
         db_connection=db_conn,
         window_duration_sec=activity_window_sec,
         target_fps=ai_fps,
+    )
+    logger.info(
+        "Detector initialized: backend=%s precision=%s trt_version=%s engine_path=%s device=%s",
+        getattr(manager.detector, "backend_format", "unknown"),
+        getattr(manager.detector, "precision", "fp32"),
+        getattr(manager.detector, "tensorrt_version", None) or "none",
+        getattr(manager.detector, "effective_model_path", model_path),
+        getattr(manager.detector, "device", "unknown"),
     )
     _load_initial_system_config(db_conn, manager)
     manager.start()
@@ -324,15 +374,7 @@ def main() -> None:
         def heartbeat_loop() -> None:
             while not stop_event.is_set():
                 try:
-                    payload = json.dumps(
-                        {
-                            "ts_ms": int(time.time() * 1000),
-                            "cameras": list(manager.get_camera_ids()),
-                            "readers_alive": manager.get_reader_health(),
-                            "consumers_alive": manager.get_consumer_health(),
-                            "consumer_errors": manager.get_consumer_errors(),
-                        }
-                    )
+                    payload = json.dumps(build_heartbeat_payload(model_name, model_path, manager))
                     r_client.set("ai:heartbeat", payload, ex=15)
                 except (redis.RedisError, OSError) as exc:
                     logger.warning("AI heartbeat publish failed: %s", exc)

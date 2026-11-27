@@ -80,9 +80,14 @@ export function setupSocketGateway(httpServer: HttpServer): SocketIOServer {
     const messageTimestamps: number[] = [];
     const MAX_MESSAGES_PER_SEC = 30;
 
-    socket.use((_packet, next) => {
+    socket.use((packet, next) => {
       const now = Date.now();
-      if (socket.data.tokenExp && now / 1000 >= socket.data.tokenExp) {
+      const eventName = packet[0];
+      if (
+        eventName !== "auth:refresh" &&
+        socket.data.tokenExp &&
+        now / 1000 >= socket.data.tokenExp
+      ) {
         socket.disconnect(true);
         return next(new Error("Authentication error: token expired"));
       }
@@ -94,6 +99,37 @@ export function setupSocketGateway(httpServer: HttpServer): SocketIOServer {
       }
       messageTimestamps.push(now);
       next();
+    });
+
+    socket.on("auth:refresh", async (data: any, ack?: (res: any) => void) => {
+      const rawToken = typeof data === "string" ? data : data?.token;
+      if (typeof rawToken !== "string" || rawToken.trim().length === 0) {
+        ack?.({ ok: false, error: "Authentication error: missing token" });
+        return;
+      }
+
+      try {
+        const claims = await verifyAccessTokenWithClaims(rawToken.trim());
+        if (claims.userId !== socket.data.user?.userId) {
+          ack?.({ ok: false, error: "Authentication error: user mismatch" });
+          socket.disconnect(true);
+          return;
+        }
+        const gen = await getUserSessionGen(claims.userId);
+        socket.data.user = {
+          userId: claims.userId,
+          username: claims.username,
+          role: claims.role,
+        };
+        socket.data.tokenExp = claims.exp;
+        socket.data.sessionGen = gen;
+        ack?.({ ok: true, exp: claims.exp });
+      } catch {
+        ack?.({ ok: false, error: "Authentication error: invalid or expired token" });
+        if (socket.data.tokenExp && Date.now() / 1000 >= socket.data.tokenExp) {
+          socket.disconnect(true);
+        }
+      }
     });
 
     socket.on("join:camera", async (data: any, ack?: (res: any) => void) => {

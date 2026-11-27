@@ -224,7 +224,7 @@ onMounted(() => void loadStorageBrowse());
 .q-role-title { font-size: var(--fs-xs); font-weight: 600; color: var(--mu); }
 .q-role-path { font-size: var(--fs-md); font-weight: 700; }
 .q-role-stat { font-size: var(--fs-xs); color: var(--mu); }
-.q-two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
+.q-two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 14px; }
 .q-field { display: grid; gap: 6px; }
 .q-field label { font-size: var(--fs-xs); font-weight: 600; color: var(--mu); }
 .q-label-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }

@@ -22,7 +22,18 @@ pnpm build
 docker compose up -d
 ```
 
-On Windows hosts, `start-vms.bat` launches the singleton host RAM/ONVIF publisher (tracked via `.vms-host-publisher.pid`) and starts Docker Compose. `stop-vms.bat` stops the tracked publisher PID and runs `docker compose down` **without** shutting down WSL2.
+On Windows hosts, `start-vms.bat` launches the singleton host RAM/ONVIF publisher (tracked via `.vms-host-publisher.pid`) and starts Docker Compose. `stop-vms.bat` stops the tracked publisher, runs `docker compose down`, and shuts down WSL2.
+
+### Full factory reset
+
+Use **Reset system settings** in Configuration → Security & Audit to restore global settings. The adjacent **Full factory reset** button prepares a host command after you choose how to handle footage and type the confirmation. Copy the command before stopping Quantis with `stop-vms.bat`, then run it in the installation folder on the host. You can also stop Quantis and open `reset-vms.bat` on the Windows host to use the standalone confirmation window.
+
+- Choose **Keep video in a separate archive** and type `RESET QUANTIS` to preserve video files under a new `quantis-video-archive-*` directory next to `data`. The fresh installation starts with an empty recordings library. The archive retains the original directory layout and can be accessed directly.
+- Choose **Permanently delete video** and type `RESET QUANTIS AND DELETE VIDEO` to remove video in the active `data` directory along with other local app files. Existing archives and backups outside that directory are independent.
+
+The full reset replaces the active Compose project's MySQL, Redis, and transcode scratch volumes. Accounts, cameras, settings, SQL history and ID sequences, and the job queue are initialized fresh on startup. The launcher provisions the model and uses the installation's existing `.env` and bootstrap credentials. Software images and deployment secrets remain available for reuse. This operation removes active application data through Docker and the filesystem. It provides no physical disk erasure.
+
+If reset stops partway through, leave Quantis stopped and inspect `.quantis-reset-in-progress` and any archive before recovering or retrying. The starter blocks while the staging directory exists. Run the tool from the installation checkout that owns the Compose project and `./data`.
 
 ### Health & Readiness Checks
 ```bash

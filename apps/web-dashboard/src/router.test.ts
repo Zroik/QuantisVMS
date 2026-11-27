@@ -9,6 +9,7 @@ vi.mock("./views/LoginView.vue", () => ({ default: { name: "LoginView" } }));
 vi.mock("./views/LiveMatrixView.vue", () => ({ default: { name: "LiveMatrixView" } }));
 vi.mock("./views/TimelineView.vue", () => ({ default: { name: "TimelineView" } }));
 vi.mock("./views/HardwareMonitorView.vue", () => ({ default: { name: "HardwareMonitorView" } }));
+vi.mock("./views/ProcessingMonitorView.vue", () => ({ default: { name: "ProcessingMonitorView" } }));
 vi.mock("./views/configuration/ConfigurationShell.vue", () => ({ default: { name: "ConfigurationShell" } }));
 
 const { router, routes } = await import("./router/index.js");
@@ -25,6 +26,8 @@ describe("Dashboard routing (clean restructure)", () => {
     expect(child("playback")?.meta?.titleKey).toBe("nav.playback");
     expect(child("monitor")?.name).toBe("monitor");
     expect(child("monitor")?.meta?.titleKey).toBe("nav.systemMonitor");
+    expect(child("processes")?.name).toBe("processes");
+    expect(child("processes")?.meta?.titleKey).toBe("nav.processes");
     expect(child("configuration")?.name).toBe("configuration");
     expect(child("configuration")?.meta?.titleKey).toBe("nav.configuration");
     expect(child("configuration")?.meta?.requiresAdmin).toBe(true);

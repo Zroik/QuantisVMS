@@ -75,6 +75,7 @@ describe("Supervisor diagnostics", () => {
     });
     const args = sup.buildFfmpegArgs("out.mp4");
     expect(args).toContain("-segment_atclocktime");
+    expect(args[args.indexOf("-segment_clocktime_wrap_duration") + 1]).toBe("30");
     expect(args[args.indexOf("-rtsp_transport") + 1]).toBe("udp");
   });
 

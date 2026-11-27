@@ -258,7 +258,7 @@
 }
 
 /* Scoped strictly to Quantis shell icon slots — never bare svg */
-:where(.ico, .nav, .crumb, .tb, .ch, .btn-ico, .nt) > svg,
+:where(.ico, .nav, .tb, .ch, .btn-ico, .nt) > svg,
 :where(.nav a, .nav button) > svg {
   display: block;
   width: 17px;
@@ -305,26 +305,6 @@
   from {
     transform: scaleX(0);
   }
-}
-
-/* Breadcrumb */
-.crumb {
-  margin: 0 0 4px;
-  color: var(--mu);
-  font-size: var(--fs-sm);
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.crumb svg {
-  width: 12px;
-  height: 12px;
-}
-
-.crumb b {
-  color: var(--iris);
-  font-weight: 600;
 }
 
 /* Header Row & Chips */
@@ -589,6 +569,85 @@ h1 {
 }
 
 /* Segmented Control Pill */
+/* Native select triggers keep their form and keyboard behavior across browsers. */
+select {
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none'%3E%3Cpath d='m4 6 4 4 4-4' stroke='%236b7280' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  appearance: none;
+  min-width: 0;
+  max-width: 100%;
+  padding: 8px 32px 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--raised) var(--select-chevron) no-repeat right 10px center / 16px;
+  color: var(--tx);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  line-height: 1.25;
+  cursor: pointer;
+  transition: background-color 150ms var(--ease), border-color 150ms var(--ease);
+}
+
+select.q-select { width: 100%; min-height: 44px; }
+select.sel { padding-block: 4px; }
+select:hover:not(:disabled) { background-color: var(--glass); border-color: var(--mu); }
+select:focus-visible { outline: 2px solid var(--iris); outline-offset: 2px; }
+select:disabled { cursor: not-allowed; color: var(--mu); background-color: var(--well); }
+
+@supports (appearance: base-select) and selector(::picker(select)) {
+  select, select::picker(select) { appearance: base-select; }
+  select {
+    display: inline-flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-inline: 12px;
+    background-image: none;
+  }
+  select::picker-icon {
+    content: "";
+    width: 16px;
+    height: 16px;
+    flex: none;
+    background: var(--mu);
+    mask: var(--select-chevron) center / contain no-repeat;
+    transition: transform 200ms var(--ease);
+  }
+  select:open::picker-icon { transform: rotate(180deg); }
+  select::picker(select) {
+    box-sizing: border-box;
+    margin-block: 4px;
+    min-inline-size: min(max(anchor-size(width), 266px), calc(100vw - 24px));
+    max-inline-size: calc(100vw - 24px);
+    max-block-size: min(256px, 60dvh);
+    overflow: auto;
+    padding: 8px;
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    background: var(--raised);
+    color: var(--tx);
+    opacity: 0;
+    transition: opacity 120ms var(--ease), display 120ms allow-discrete, overlay 120ms allow-discrete;
+  }
+  select:open::picker(select) { opacity: 1; }
+  @starting-style {
+    select:open::picker(select) { opacity: 0; }
+  }
+  select option {
+    min-height: 36px;
+    margin-block: 2px;
+    padding: 6px 10px;
+    border-radius: 10px;
+    white-space: normal;
+  }
+  select option:hover, select option:focus-visible, select option:checked { background: var(--well); }
+  select option::checkmark { display: none; }
+  select option:disabled { color: var(--mu); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  select, select::picker(select), select::picker-icon { transition: none; }
+}
+
 .seg {
   max-width: 100%;
   overflow-x: auto;

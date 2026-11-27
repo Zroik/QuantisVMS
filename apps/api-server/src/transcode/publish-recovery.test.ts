@@ -1,3 +1,4 @@
+import { withVideoTimeline } from "./video-timeline.test-helper.js";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -260,6 +261,12 @@ function createFakePool(initial?: {
       return [{ affectedRows: c ? 1 : 0 }, []];
     }
 
+    if (normalized.startsWith("UPDATE recording_chunks SET gate_met = ?")) {
+      const [gate, mean, p25, cq, recId, index] = params;
+      const chunk = chunks.find(c => Number(c.recording_id) === Number(recId) && Number(c.chunk_index) === Number(index));
+      if (chunk) Object.assign(chunk, { gate_met: gate, vmaf_mean: mean, vmaf_p25: p25, optimal_cq: cq });
+      return [{ affectedRows: chunk ? 1 : 0 }, []];
+    }
     if (normalized.startsWith("UPDATE recording_chunks SET status = 'VERIFIED'")) {
       const recId = Number(params[0]);
       for (const c of chunks) {
@@ -503,7 +510,7 @@ describe("Task 2.1 (Q-04): Transcode publish crash consistency", () => {
         managedByWorker: true,
         probeIntervalSec: 60,
         probeSampleSec: 10,
-        executor,
+        executor: withVideoTimeline(executor),
       })
     ).rejects.toThrow("Simulated DB crash on transition to COMPLETED");
 
@@ -1085,7 +1092,7 @@ describe("Task 2.1 (Q-04): Transcode publish crash consistency", () => {
           optimal_cq: null,
           vmaf_mean: null,
           vmaf_p25: null,
-          quality_gate_met: null,
+          quality_gate_met: 1,
           status: "VERIFYING",
           failure_reason: null,
           attempts: 0,

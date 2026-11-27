@@ -131,30 +131,43 @@ export async function handleSystemConfigChangedEvent(
     if (!payload || typeof payload !== "object") return;
     const cfg = payload?.config ?? payload;
     if (!cfg || typeof cfg !== "object") return;
+    let needsRestart = false;
     const nextSegmentSec = parseSegmentSec(cfg?.recording?.segmentDurationMin);
     if (nextSegmentSec !== null) {
-      recorder.setSegmentSec(nextSegmentSec);
+      if (recorder.setSegmentSec(nextSegmentSec)) {
+        needsRestart = true;
+      }
       console.log(`[Recorder] Dynamic update: segment duration set to ${nextSegmentSec}s.`);
     }
     if (typeof cfg?.recording?.clockAligned === "boolean") {
-      recorder.setClockAligned(cfg.recording.clockAligned);
+      if (recorder.setClockAligned(cfg.recording.clockAligned)) {
+        needsRestart = true;
+      }
     }
     const nextTransport = cfg?.camera_streaming?.defaultTransport;
     if (nextTransport === "tcp" || nextTransport === "udp") {
-      recorder.setRtspTransport(nextTransport);
+      if (recorder.setRtspTransport(nextTransport)) {
+        needsRestart = true;
+      }
     }
     if (cfg?.network?.rtspReadTimeoutMs != null) {
       const parsedMs = Number(cfg.network.rtspReadTimeoutMs);
       if (Number.isFinite(parsedMs) && parsedMs >= 2000 && parsedMs <= 60_000) {
-        recorder.setRtspTimeoutMs(parsedMs);
+        if (recorder.setRtspTimeoutMs(parsedMs)) {
+          needsRestart = true;
+        }
       }
     }
+    let restartedByRawDir = false;
     if (typeof cfg?.storage?.rawDir === "string") {
       const contained = await resolveContainedRawDir(cfg.storage.rawDir, storageRootInput).catch(() => null);
       if (contained) {
-        await recorder.setRawDir(contained);
+        restartedByRawDir = await recorder.setRawDir(contained);
         console.log(`[Recorder] Dynamic update: raw recording directory set to ${contained}`);
       }
+    }
+    if (needsRestart && !restartedByRawDir) {
+      await recorder.restartActiveSupervisors();
     }
   } catch (err: any) {
     console.error("[Recorder] Error handling system:config_changed event:", err.message);

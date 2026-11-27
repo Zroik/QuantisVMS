@@ -1,3 +1,4 @@
+import { withVideoTimeline } from "./video-timeline.test-helper.js";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -5,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import type { Pool } from "mysql2/promise";
 import type { ProcessExecutor } from "../vmaf/runner.js";
+import { TranscodeMediaRunner } from "./media-runner.js";
 import { processRecordingTranscode } from "./pipeline.js";
 
 interface FakeRecording {
@@ -17,6 +19,7 @@ interface FakeRecording {
   duration_sec: number;
   status: string;
   failure_reason: string | null;
+  quality_gate_met?: number | null;
 }
 
 function createUnitPool(initialRec: FakeRecording) {
@@ -214,12 +217,16 @@ describe("Final-artifact decode integrity across quality retries", () => {
       compressedDir: compDir,
       tmpDir: scratchDir,
       probeSampleSec: 4,
-      executor,
+      executor: withVideoTimeline(executor),
     });
 
     expect(result.status).toBe("COMPLETED");
     expect(decodeCalls).toHaveLength(1);
     expect(decodeCalls[0]).toContain("-xerror");
+    expect(decodeCalls[0]).toContain("-fps_mode");
+    expect(decodeCalls[0]?.[decodeCalls[0]!.indexOf("-fps_mode") + 1]).toBe("passthrough");
+    expect(decodeCalls[0]).toContain("-enc_time_base:v");
+    expect(decodeCalls[0]?.[decodeCalls[0]!.indexOf("-enc_time_base:v") + 1]).toBe("demux");
     expect(events.lastIndexOf("decode")).toBeGreaterThan(events.lastIndexOf("concat"));
     expect(events.lastIndexOf("decode")).toBeGreaterThan(events.lastIndexOf("vmaf"));
     expect(fs.existsSync(rawPath)).toBe(true);
@@ -312,7 +319,7 @@ describe("Final-artifact decode integrity across quality retries", () => {
         compressedDir: compDir,
         tmpDir: scratchDir,
         probeSampleSec: 4,
-        executor,
+        executor: withVideoTimeline(executor),
       })
     ).rejects.toThrow(/Corrupt frame outside VMAF sample window/);
 
@@ -326,7 +333,7 @@ describe("Final-artifact decode integrity across quality retries", () => {
     expect(fs.existsSync(path.join(compDir, "cam1", "rec_902.mp4"))).toBe(false);
   });
 
-  it("publishes COMPLETED after a successful quality retry and runs full decode on the final candidate", async () => {
+  it.each([true, false])("publishes from final scores (probe passed: %s)", async (probePassed) => {
     const rawPath = path.join(rawDir, "rec_903.mp4");
     await fsp.writeFile(rawPath, Buffer.alloc(1024 * 1024, 0x11));
 
@@ -340,6 +347,7 @@ describe("Final-artifact decode integrity across quality retries", () => {
       duration_sec: 4,
       status: "QUEUED",
       failure_reason: null,
+      quality_gate_met: null,
     });
 
     let concatCount = 0;
@@ -370,12 +378,12 @@ describe("Final-artifact decode integrity across quality retries", () => {
         const filter = args[args.indexOf("-filter_complex") + 1]!;
         const logPath = filter.split("log_path='")[1]!.split("'")[0]!.replace(/\\:/g, ":");
         if (concatCount === 0) {
-          await fsp.writeFile(logPath, makeVmafJson(100, 90.0, 86.0));
+          await fsp.writeFile(logPath, probePassed ? makeVmafJson(100, 90.0, 86.0) : makeVmafJson(100, 80.0, 76.0));
         } else {
           postConcatVmafCount++;
           await fsp.writeFile(
             logPath,
-            postConcatVmafCount === 1 ? makeVmafJson(100, 78.0, 74.0) : makeVmafJson(100, 91.0, 87.0)
+            probePassed && postConcatVmafCount === 1 ? makeVmafJson(100, 78.0, 74.0) : makeVmafJson(100, 91.0, 87.0)
           );
         }
         return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
@@ -398,18 +406,20 @@ describe("Final-artifact decode integrity across quality retries", () => {
       compressedDir: compDir,
       tmpDir: scratchDir,
       probeSampleSec: 4,
-      executor,
+      executor: withVideoTimeline(executor),
     });
 
     expect(result.status).toBe("COMPLETED");
-    expect(concatCount).toBe(2);
-    expect(decodeAtConcat).toBe(2);
+    expect(concatCount).toBe(probePassed ? 2 : 1);
+    expect(decodeAtConcat).toBe(concatCount);
     expect(fs.existsSync(rawPath)).toBe(true);
     expect(fs.existsSync(path.join(compDir, "cam1", "rec_903.mp4"))).toBe(true);
     expect(rec.status).toBe("COMPLETED");
+    expect(result.qualityGateMet).toBe(true);
+    expect(rec.quality_gate_met).toBe(1);
   });
 
-  it("rejects and retains raw when post-concat quality retries remain below VMAF gate", async () => {
+  it.each([true, false])("rejects below-gate final output and retains RAW (probe passed: %s)", async (probePassed) => {
     const rawPath = path.join(rawDir, "rec_904.mp4");
     await fsp.writeFile(rawPath, Buffer.alloc(1024 * 1024, 0x11));
 
@@ -447,7 +457,7 @@ describe("Final-artifact decode integrity across quality retries", () => {
         const logPath = filter.split("log_path='")[1]!.split("'")[0]!.replace(/\\:/g, ":");
         await fsp.writeFile(
           logPath,
-          concatCount === 0 ? makeVmafJson(100, 90.0, 86.0) : makeVmafJson(100, 75.0, 70.0)
+          concatCount === 0 && probePassed ? makeVmafJson(100, 90.0, 86.0) : makeVmafJson(100, 75.0, 70.0)
         );
         return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
       }
@@ -470,11 +480,11 @@ describe("Final-artifact decode integrity across quality retries", () => {
         compressedDir: compDir,
         tmpDir: scratchDir,
         probeSampleSec: 4,
-        executor,
+        executor: withVideoTimeline(executor),
       })
-    ).rejects.toThrow(/Post-concat VMAF gate failed/);
+    ).rejects.toThrow(/FINAL_VMAF_GATE_UNMET/);
 
-    expect(concatCount).toBe(3);
+    expect(concatCount).toBe(probePassed ? 3 : 1);
     expect(rec.status).toBe("FAILED");
     expect(fs.existsSync(rawPath)).toBe(true);
     expect(fs.existsSync(path.join(compDir, "cam1", "rec_904.mp4"))).toBe(false);
@@ -546,12 +556,309 @@ describe("Final-artifact decode integrity across quality retries", () => {
         compressedDir: compDir,
         tmpDir: scratchDir,
         probeSampleSec: 4,
-        executor,
+        executor: withVideoTimeline(executor),
       })
     ).rejects.toThrow(/no readable duration/i);
 
     expect(rec.status).toBe("FAILED");
     expect(fs.existsSync(rawPath)).toBe(true);
     expect(fs.existsSync(path.join(compDir, "cam1", "rec_905.mp4"))).toBe(false);
+  });
+
+  it("rejects packet-boundary truncation occurring AFTER concat timeline guard passes (exit 0, fewer frames), retains raw, and refuses publication", async () => {
+    const rawPath = path.join(rawDir, "rec_906.mp4");
+    await fsp.writeFile(rawPath, Buffer.alloc(1024 * 1024, 0x11));
+
+    const { pool, rec } = createUnitPool({
+      id: 906,
+      camera_id: 1,
+      raw_path: rawPath,
+      compressed_path: null,
+      raw_size_bytes: 1024 * 1024,
+      compressed_size_bytes: null,
+      duration_sec: 4,
+      status: "QUEUED",
+      failure_reason: null,
+    });
+
+    let timelineChecks = 0;
+    let decodeChecks = 0;
+    let finalArtifactPath = "";
+
+    const baseExecutor: ProcessExecutor = async (cmd, args) => {
+      if (cmd.includes("ffprobe")) {
+        return {
+          exitCode: 0,
+          timedOut: false,
+          stdout: JSON.stringify({
+            streams: [{ codec_type: "video", width: 1280, height: 720, nb_frames: "100", avg_frame_rate: "25/1", start_time: "0" }],
+            format: { duration: "4.0", size: "409600", start_time: "0" },
+          }),
+          stderr: "",
+        };
+      }
+      if (args.includes("-f") && args.includes("null") && !args.includes("-filter_complex")) {
+        decodeChecks++;
+        expect(args).toContain("-xerror");
+        expect(args).toContain("-progress");
+        expect(args).toContain("pipe:1");
+        // Simulates boundary.mp4 packet-boundary truncation happening after timeline guard:
+        // FFmpeg exits 0 with 0 stderr, but decoded fewer frames than expected (85674 vs 85920 equivalent).
+        return {
+          exitCode: 0,
+          timedOut: false,
+          stdout: "frame=50\nprogress=continue\nframe=92\nprogress=end\n",
+          stderr: "",
+        };
+      }
+      if (args.includes("-filter_complex")) {
+        const filter = args[args.indexOf("-filter_complex") + 1]!;
+        const logPath = filter.split("log_path='")[1]!.split("'")[0]!.replace(/\\:/g, ":");
+        await fsp.writeFile(logPath, makeVmafJson(100, 91.0, 87.0));
+        return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+      }
+      if (args.includes("-f") && args.includes("concat")) {
+        finalArtifactPath = args[args.length - 1]!;
+        await fsp.writeFile(finalArtifactPath, Buffer.alloc(400 * 1024, 0x22));
+        return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+      }
+      const outPath = args[args.length - 1]!;
+      if (outPath.endsWith(".mp4")) {
+        await fsp.writeFile(outPath, Buffer.alloc(400 * 1024, 0x33));
+      }
+      return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+    };
+
+    const timelineExecutor = withVideoTimeline(baseExecutor);
+    const wrappedExecutor: ProcessExecutor = async (cmd, args, timeoutMs) => {
+      if (cmd.includes("ffprobe") && args.includes("-show_packets") && args.at(-1)?.endsWith(".partial")) {
+        timelineChecks++;
+      }
+      return timelineExecutor(cmd, args, timeoutMs);
+    };
+
+    await expect(
+      processRecordingTranscode(906, {
+        pool,
+        compressedDir: compDir,
+        tmpDir: scratchDir,
+        probeSampleSec: 4,
+        executor: wrappedExecutor,
+      })
+    ).rejects.toThrow(/decoded 92, expected 100/);
+
+    expect(timelineChecks).toBe(1);
+    expect(decodeChecks).toBe(1);
+    expect(rec.status).toBe("FAILED");
+    expect(fs.existsSync(rawPath)).toBe(true);
+    expect(finalArtifactPath).toBeTruthy();
+    expect(fs.existsSync(finalArtifactPath)).toBe(false);
+    expect(fs.existsSync(path.join(compDir, "cam1", "rec_906.mp4"))).toBe(false);
+  });
+
+  describe("TranscodeMediaRunner.verifyDecodeIntegrity frame-count enforcement", () => {
+    it("rejects non-positive expectedVideoFrames without skipping", async () => {
+      let called = false;
+      const runner = new TranscodeMediaRunner(async () => {
+        called = true;
+        return { exitCode: 0, timedOut: false, stdout: "frame=0\nprogress=end\n", stderr: "" };
+      });
+
+      await expect(runner.verifyDecodeIntegrity("/tmp/out.mp4", 10, 0)).rejects.toThrow(/expectedVideoFrames > 0/);
+      await expect(runner.verifyDecodeIntegrity("/tmp/out.mp4", 10, -5)).rejects.toThrow(/expectedVideoFrames > 0/);
+      await expect(runner.verifyDecodeIntegrity("/tmp/out.mp4", 10, Number.NaN)).rejects.toThrow(/expectedVideoFrames > 0/);
+      expect(called).toBe(false);
+    });
+
+    it("rejects missing frame count, missing progress=end, stderr output, or frame count mismatch even on exit 0", async () => {
+      const scenarios: Array<{ stdout: string; stderr: string; expected: number; pattern: RegExp }> = [
+        { stdout: "", stderr: "", expected: 100, pattern: /did not report decoded video frame count/i },
+        { stdout: "progress=end\n", stderr: "", expected: 100, pattern: /did not report decoded video frame count/i },
+        { stdout: "frame=100\nprogress=continue\n", stderr: "", expected: 100, pattern: /did not report decoded video frame count/i },
+        { stdout: "frame=85674\nprogress=end\n", stderr: "", expected: 85920, pattern: /decoded 85674, expected 85920/ },
+        { stdout: "frame=101\nprogress=end\n", stderr: "", expected: 100, pattern: /decoded 101, expected 100/ },
+        { stdout: "frame=100\nprogress=end\n", stderr: "non-fatal warning", expected: 100, pattern: /reported errors on stderr/i },
+      ];
+
+      for (const s of scenarios) {
+        const runner = new TranscodeMediaRunner(async () => ({
+          exitCode: 0,
+          timedOut: false,
+          stdout: s.stdout,
+          stderr: s.stderr,
+        }));
+        await expect(runner.verifyDecodeIntegrity("/tmp/out.mp4", 10, s.expected)).rejects.toThrow(s.pattern);
+      }
+    });
+
+    it("passes only when exitCode=0, stderr is empty, progress=end is present, and final frame= matches expectedVideoFrames, preserving VFR timestamps", async () => {
+      let seenArgs: string[] = [];
+      const runner = new TranscodeMediaRunner(async (_cmd, args) => {
+        seenArgs = args;
+        return {
+          exitCode: 0,
+          timedOut: false,
+          stdout: "frame=40000\nprogress=continue\nframe=85920\nprogress=end\n",
+          stderr: "",
+        };
+      });
+      await expect(runner.verifyDecodeIntegrity("/tmp/out.mp4", 3436.8, 85920)).resolves.toBeUndefined();
+      const nullIdx = seenArgs.indexOf("-f");
+      expect(nullIdx).toBeGreaterThan(0);
+      expect(seenArgs.slice(nullIdx - 4, nullIdx + 2)).toEqual([
+        "-fps_mode",
+        "passthrough",
+        "-enc_time_base:v",
+        "demux",
+        "-f",
+        "null",
+      ]);
+    });
+  });
+
+  describe("static_cq_cache self-healing & independent short-circuit", () => {
+    function createStaticCachePool(rawPath: string) {
+      const base = createUnitPool({
+        id: 907,
+        camera_id: 74,
+        raw_path: rawPath,
+        compressed_path: null,
+        raw_size_bytes: 1024 * 1024,
+        compressed_size_bytes: null,
+        duration_sec: 4,
+        status: "QUEUED",
+        failure_reason: null,
+      });
+      const cameraUpdates: Array<{ sql: string; params: any[] }> = [];
+      const wrapQuery = async (sql: string, params: any[] = []) => {
+        const s = sql.replace(/\s+/g, " ").trim();
+        if (s.includes("FROM recordings r JOIN cameras c")) {
+          const [rows, fields] = await base.pool.query(sql, params);
+          (rows as any[])[0].smart_ai_sampling = 1;
+          (rows as any[])[0].static_cq_cache = 47;
+          (rows as any[])[0].static_cq_cached_at = new Date();
+          return [rows, fields] as [any, any];
+        }
+        if (s.includes("FROM recording_activity_windows")) {
+          return [[{ start_offset_sec: 0, end_offset_sec: 4, motion_score: 0, object_count: 0, detection_weight: 0 }], []] as [any, any];
+        }
+        if (s.startsWith("UPDATE cameras SET static_cq_cache")) {
+          cameraUpdates.push({ sql: s, params });
+          return [{ affectedRows: 1 }, []] as [any, any];
+        }
+        return base.pool.query(sql, params);
+      };
+      const origGetConn = base.pool.getConnection.bind(base.pool);
+      const pool = {
+        query: wrapQuery,
+        getConnection: async () => {
+          const conn = await origGetConn();
+          conn.query = wrapQuery as any;
+          return conn;
+        },
+      } as any;
+      return { pool, rec: base.rec, cameraUpdates };
+    }
+
+    it("updates cameras.static_cq_cache on retry success and skips independent scoring on failing primary passes", async () => {
+      const rawPath = path.join(rawDir, "rec_907.mp4");
+      await fsp.writeFile(rawPath, Buffer.alloc(1024 * 1024, 0x11));
+      const { pool, rec, cameraUpdates } = createStaticCachePool(rawPath);
+
+      let vmafCalls = 0;
+      const executor: ProcessExecutor = async (cmd, args) => {
+        if (cmd.includes("ffprobe")) {
+          return {
+            exitCode: 0,
+            timedOut: false,
+            stdout: JSON.stringify({
+              streams: [{ codec_type: "video", width: 1280, height: 720, nb_frames: "100", avg_frame_rate: "25/1", start_time: "0" }],
+              format: { duration: "4.0", size: "409600", start_time: "0" },
+            }),
+            stderr: "",
+          };
+        }
+        if (args.includes("-filter_complex")) {
+          vmafCalls++;
+          const filter = args[args.indexOf("-filter_complex") + 1]!;
+          const logPath = filter.split("log_path='")[1]!.split("'")[0]!.replace(/\\:/g, ":");
+          // Pass 0 (CQ 47): primary fails -> independent must be skipped (1 call)
+          // Pass 1 (CQ 45): primary passes -> independent runs (2 calls) -> total = 3 VMAF calls
+          const score = vmafCalls === 1 ? { mean: 82.0, p25: 79.0 } : { mean: 86.0, p25: 84.0 };
+          await fsp.writeFile(logPath, makeVmafJson(100, score.mean, score.p25));
+          return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+        }
+        if (args.includes("-f") && args.includes("null")) {
+          return { exitCode: 0, timedOut: false, stdout: "frame=100\nprogress=end\n", stderr: "" };
+        }
+        const outPath = args[args.length - 1]!;
+        if (outPath.endsWith(".mp4") || outPath.endsWith(".partial")) {
+          await fsp.writeFile(outPath, Buffer.alloc(300 * 1024, 0x22));
+        }
+        return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+      };
+
+      await processRecordingTranscode(907, {
+        pool,
+        compressedDir: compDir,
+        tmpDir: scratchDir,
+        probeSampleSec: 4,
+        executor: withVideoTimeline(executor),
+      });
+
+      expect(rec.status).toBe("COMPLETED");
+      expect(vmafCalls).toBe(2);
+      expect(cameraUpdates).toHaveLength(1);
+      expect(cameraUpdates[0]!.params).toEqual([45, 74]);
+    });
+
+    it("clears cameras.static_cq_cache when static_cache fails with FINAL_VMAF_GATE_UNMET", async () => {
+      const rawPath = path.join(rawDir, "rec_908.mp4");
+      await fsp.writeFile(rawPath, Buffer.alloc(1024 * 1024, 0x11));
+      const { pool, rec, cameraUpdates } = createStaticCachePool(rawPath);
+
+      const executor: ProcessExecutor = async (cmd, args) => {
+        if (cmd.includes("ffprobe")) {
+          return {
+            exitCode: 0,
+            timedOut: false,
+            stdout: JSON.stringify({
+              streams: [{ codec_type: "video", width: 1280, height: 720, nb_frames: "100", avg_frame_rate: "25/1", start_time: "0" }],
+              format: { duration: "4.0", size: "409600", start_time: "0" },
+            }),
+            stderr: "",
+          };
+        }
+        if (args.includes("-filter_complex")) {
+          const filter = args[args.indexOf("-filter_complex") + 1]!;
+          const logPath = filter.split("log_path='")[1]!.split("'")[0]!.replace(/\\:/g, ":");
+          await fsp.writeFile(logPath, makeVmafJson(100, 80.0, 76.0));
+          return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+        }
+        if (args.includes("-f") && args.includes("null")) {
+          return { exitCode: 0, timedOut: false, stdout: "frame=100\nprogress=end\n", stderr: "" };
+        }
+        const outPath = args[args.length - 1]!;
+        if (outPath.endsWith(".mp4") || outPath.endsWith(".partial")) {
+          await fsp.writeFile(outPath, Buffer.alloc(300 * 1024, 0x22));
+        }
+        return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+      };
+
+      await expect(
+        processRecordingTranscode(908, {
+          pool,
+          compressedDir: compDir,
+          tmpDir: scratchDir,
+          probeSampleSec: 4,
+          executor: withVideoTimeline(executor),
+        })
+      ).rejects.toThrow(/FINAL_VMAF_GATE_UNMET/);
+
+      expect(rec.status).toBe("FAILED");
+      expect(cameraUpdates).toHaveLength(1);
+      expect(cameraUpdates[0]!.sql).toContain("static_cq_cache = NULL");
+      expect(cameraUpdates[0]!.params).toEqual([74]);
+    });
   });
 });

@@ -41,6 +41,31 @@ describe("Phase 3 Backend: SystemConfigStore, StorageDirectoryManager & SNTP/Pin
     await fsp.rm(tempRoot, { recursive: true, force: true }).catch(() => {});
   });
 
+  it("restores system defaults and appends a reset entry to the existing audit history", async () => {
+    const configured = await request(app).put("/api/config")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ general: { instanceName: "Reset fixture" } });
+    expect(configured.status).toBe(200);
+
+    const denied = await request(app).put("/api/config")
+      .set("Authorization", `Bearer ${viewerToken}`)
+      .send({ reset: true });
+    expect(denied.status).toBe(403);
+    expect(await memoryAdapter.readAllRawSections()).toHaveProperty("general.instanceName", "Reset fixture");
+
+    const reset = await request(app).put("/api/config")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ reset: true });
+    expect(reset.status).toBe(200);
+    expect(reset.body.config.general.instanceName).toBe("Quantis Forensic Node 01");
+    expect(await memoryAdapter.readAllRawSections()).toEqual({});
+    expect(memoryAdapter.globalStaticCqInvalidations).toBe(1);
+    expect(memoryAdapter.publishedEvents.at(-1)).toMatchObject({ reset: true });
+    const { logs } = await memoryAdapter.readAuditLogs(10);
+    expect(logs.map(log => log.id)).toEqual([2, 1]);
+    expect(logs[0]?.action).toBe("CONFIG_FACTORY_RESET");
+  });
+
   it("P3.1: locks GET /api/config to admin (403 for viewer) while allowing GET /api/config/ui-public", async () => {
     const viewerFull = await request(app)
       .get("/api/config")

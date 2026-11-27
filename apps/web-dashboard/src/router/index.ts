@@ -8,6 +8,7 @@ const LoginView = () => import("../views/LoginView.vue");
 const LiveMatrixView = () => import("../views/LiveMatrixView.vue");
 const TimelineView = () => import("../views/TimelineView.vue");
 const HardwareMonitorView = () => import("../views/HardwareMonitorView.vue");
+const ProcessingMonitorView = () => import("../views/ProcessingMonitorView.vue");
 const ConfigurationShell = () => import("../views/configuration/ConfigurationShell.vue");
 
 export const routes: RouteRecordRaw[] = [
@@ -55,6 +56,12 @@ export const routes: RouteRecordRaw[] = [
       {
         path: "hardware",
         redirect: "/monitor",
+      },
+      {
+        path: "processes",
+        name: "processes",
+        component: ProcessingMonitorView,
+        meta: { titleKey: "nav.processes" },
       },
       {
         path: "configuration",

@@ -73,46 +73,59 @@ export class RecorderService {
     return this.supervisors.get(cameraId);
   }
 
-  public setSegmentSec(sec: number): void {
+  public setSegmentSec(sec: number): boolean {
+    const changed = this.options.segmentSec !== sec;
     this.options.segmentSec = sec;
     for (const supervisor of this.supervisors.values()) {
       supervisor.config.segmentSec = sec;
     }
+    return changed;
   }
 
-  public setRtspTransport(transport: "tcp" | "udp"): void {
+  public setRtspTransport(transport: "tcp" | "udp"): boolean {
+    const changed = this.options.rtspTransport !== transport;
     this.options.rtspTransport = transport;
     for (const supervisor of this.supervisors.values()) {
       supervisor.config.rtspTransport = transport;
     }
+    return changed;
   }
 
-  public setClockAligned(aligned: boolean): void {
+  public setClockAligned(aligned: boolean): boolean {
+    const changed = this.options.clockAligned !== aligned;
     this.options.clockAligned = aligned;
     for (const supervisor of this.supervisors.values()) {
       supervisor.config.clockAligned = aligned;
     }
+    return changed;
   }
 
-  public setRtspTimeoutMs(timeoutMs: number): void {
+  public setRtspTimeoutMs(timeoutMs: number): boolean {
     const clamped = Math.max(2000, Math.min(60_000, Math.round(timeoutMs)));
+    const changed = this.options.rtspTimeoutMs !== clamped;
     this.options.rtspTimeoutMs = clamped;
     for (const supervisor of this.supervisors.values()) {
       supervisor.config.rtspTimeoutMs = clamped;
     }
+    return changed;
   }
 
-  public async setRawDir(newRawDir: string): Promise<void> {
-    const resolvedNext = path.resolve(newRawDir);
-    const resolvedCurr = path.resolve(this.options.rawDir || process.env.RAW_DIR || "data/raw");
-    if (resolvedNext === resolvedCurr) return;
-    this.options.rawDir = resolvedNext;
+  public async restartActiveSupervisors(): Promise<void> {
     const activeEntries = [...this.supervisors.entries()].map(
       ([camId, sup]) => [camId, sup.config.rtspUrl] as const
     );
     for (const [camId, rtspUrl] of activeEntries) {
       await this.registerCamera(camId, rtspUrl);
     }
+  }
+
+  public async setRawDir(newRawDir: string): Promise<boolean> {
+    const resolvedNext = path.resolve(newRawDir);
+    const resolvedCurr = path.resolve(this.options.rawDir || process.env.RAW_DIR || "data/raw");
+    if (resolvedNext === resolvedCurr) return false;
+    this.options.rawDir = resolvedNext;
+    await this.restartActiveSupervisors();
+    return true;
   }
 
   public async registerCamera(cameraId: number, rtspUrl: string): Promise<FFmpegSupervisor | undefined> {

@@ -237,7 +237,7 @@ describe("VMAF Runner, Watchdog & Fallback (Gate G1.4, G1.5)", () => {
         referenceFrames: 500,
         executor: fakeExecutor,
       })
-    ).rejects.toThrow("VMAF calculation failed completely");
+    ).rejects.toThrow("VMAF scoring failed");
   });
 
   it("G1.5: Simulated CUDA hang times out, triggers CPU fallback, records backend='cpu'", async () => {
@@ -257,13 +257,16 @@ describe("VMAF Runner, Watchdog & Fallback (Gate G1.4, G1.5)", () => {
 
       // CPU fallback succeeds with n_subsample=2 -> ~half the frames
       if (logPath) {
-        await fs.writeFile(logPath, createMockVmafJson(250, 86.5));
+        const scores = JSON.parse(createMockVmafJson(250, 86.5));
+        scores.frames.forEach((frame: { frameNum: number }) => { frame.frameNum *= 2; });
+        await fs.writeFile(logPath, JSON.stringify(scores));
       }
       return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
     };
 
     const result = await runVmafWithFallback("dist.mp4", "ref.mp4", {
       referenceFrames: 500,
+      paired: true,
       watchdogTimeoutMs: 100, // fast timeout for test
       executor: simulatedHangExecutor,
     });
@@ -307,6 +310,22 @@ describe("VMAF Runner, Watchdog & Fallback (Gate G1.4, G1.5)", () => {
     } finally {
       warnSpy.mockRestore();
     }
+  });
+
+  it("rejects a certified pair with a missing frame index without repeating the command", async () => {
+    const executor = vi.fn<ProcessExecutor>(async (_cmd, args) => {
+      const graph = args[args.indexOf("-filter_complex") + 1]!;
+      expect(graph).toContain("shortest=1:repeatlast=0");
+      const logPath = graph.split("log_path='")[1]!.split("'")[0]!.replace(/\\:/g, ":");
+      const scores = JSON.parse(createMockVmafJson(3));
+      scores.frames[2].frameNum = 3;
+      await fs.writeFile(logPath, JSON.stringify(scores));
+      return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+    });
+    await expect(runVmafWithFallback("dist.mp4", "ref.mp4", {
+      paired: true, referenceFrames: 3, context: "recording=42 phase=verify chunk=1", executor,
+    })).rejects.toThrow(/recording=42.*reason=frame_index_mismatch/);
+    expect(executor).toHaveBeenCalledTimes(1);
   });
 
   it("logs rejected CUDA attempt on unreadable/invalid JSON", async () => {

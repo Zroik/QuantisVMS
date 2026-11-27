@@ -129,7 +129,7 @@ export const useThemeStore = defineStore("theme", () => {
     let y: number;
 
     if (btn && typeof btn.getBoundingClientRect === "function") {
-      const rect = btn.getBoundingClientRect();
+      const rect = (btn.querySelector("[data-theme-icon]") ?? btn).getBoundingClientRect();
       x = rect.left + rect.width / 2;
       y = rect.top + rect.height / 2;
     } else if (

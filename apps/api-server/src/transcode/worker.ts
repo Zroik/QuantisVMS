@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
-import { Queue, Worker, type Job } from "bullmq";
+import { Queue, UnrecoverableError, Worker, type Job } from "bullmq";
 import type { Pool } from "mysql2/promise";
 import type { Redis } from "ioredis";
 import { getRedisClient } from "../redis/client.js";
@@ -79,7 +79,7 @@ export async function handleTranscodeJobFailure(
   if (!job?.data?.recordingId) return;
   const recordingId = Number(job.data.recordingId);
   const maxAttempts = job.opts?.attempts ?? 3;
-  const isTerminal = (job.attemptsMade ?? 1) >= maxAttempts;
+  const isTerminal = err instanceof UnrecoverableError || (job.attemptsMade ?? 1) >= maxAttempts;
   const errMessage = String(err?.message || "Unknown transcode error");
   const isMountUnavailable = errMessage.includes("Storage mount unavailable");
 

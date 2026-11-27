@@ -176,4 +176,120 @@ describe("Stats routes: VMAF-001 endpoint removal & BACKEND-006 overlap guard", 
     expect(telemetryStarts).toBe(2);
     expect(emitSpy).toHaveBeenCalledTimes(2);
   });
+
+  it("GET /api/stats/processes requires auth and returns 1 deduplicated row per recording with chunk & Redis stage info", async () => {
+    const unauth = await request(app).get("/api/stats/processes");
+    expect(unauth.status).toBe(401);
+
+    vi.spyOn(redisClient, "getRedisClient").mockReturnValue({
+      hgetall: vi.fn().mockResolvedValue({
+        "2389": JSON.stringify({
+          phase: "ENCODING",
+          percent: 76,
+          chunk_index: 10,
+          total_chunks: 12,
+          cq: 48,
+          updated_at: Date.now(),
+        }),
+      }),
+      get: vi.fn().mockResolvedValue(String(Date.now())),
+    } as any);
+
+    vi.spyOn(dbConnection, "getDbPool").mockReturnValue({
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes("WHERE r.status IN")) {
+          return [
+            [
+              {
+                id: 2389,
+                camera_id: 177,
+                camera_name: "IP Webcam (Hotspot)",
+                status: "ENCODING",
+                raw_path: "/data/raw/cam177/20261123_040117_1_2.mp4",
+                compressed_path: null,
+                duration_sec: 1948,
+                raw_size_bytes: 4901745279,
+                compressed_size_bytes: null,
+                optimal_cq: null,
+                vmaf_mean: null,
+                vmaf_p25: null,
+                attempts: 0,
+                failure_reason: null,
+                started_at: "2026-11-23T04:01:17.000Z",
+                ended_at: "2026-11-23T04:33:44.000Z",
+                updated_at: "2026-11-23T06:24:57.000Z",
+              },
+            ],
+          ];
+        }
+        if (sql.includes("FROM recordings r") && sql.includes("LIMIT 30")) {
+          return [
+            [
+              {
+                id: 2389,
+                camera_id: 177,
+                camera_name: "IP Webcam (Hotspot)",
+                status: "ENCODING",
+                raw_path: "/data/raw/cam177/20261123_040117_1_2.mp4",
+                compressed_path: null,
+                duration_sec: 1948,
+                raw_size_bytes: 4901745279,
+                compressed_size_bytes: null,
+                optimal_cq: null,
+                vmaf_mean: null,
+                vmaf_p25: null,
+                attempts: 0,
+                failure_reason: null,
+                started_at: "2026-11-23T04:01:17.000Z",
+                ended_at: "2026-11-23T04:33:44.000Z",
+                updated_at: "2026-11-23T06:24:57.000Z",
+              },
+              {
+                id: 2387,
+                camera_id: 177,
+                camera_name: "IP Webcam (Hotspot)",
+                status: "COMPLETED",
+                raw_path: "/data/raw/cam177/20261123_031553_1_1.mp4",
+                compressed_path: "/data/compressed/cam177/20261123_031553_1_1.mp4",
+                duration_sec: 2648,
+                raw_size_bytes: 6594320682,
+                compressed_size_bytes: 970137514,
+                optimal_cq: 18,
+                vmaf_mean: 75.57,
+                vmaf_p25: 0,
+                attempts: 0,
+                failure_reason: null,
+                started_at: "2026-11-23T03:15:53.000Z",
+                ended_at: "2026-11-23T04:00:00.000Z",
+                updated_at: "2026-11-23T06:23:08.000Z",
+              },
+            ],
+          ];
+        }
+        if (sql.includes("FROM recording_chunks")) {
+          return [
+            [
+              { recording_id: 2389, total_chunks: 12, encoded_chunks: 10, avg_cq: 48 },
+            ],
+          ];
+        }
+        return [[]];
+      }),
+    } as any);
+
+    const res = await request(app)
+      .get("/api/stats/processes")
+      .set("Authorization", `Bearer ${viewerToken}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.summary.activeCount).toBe(1);
+    expect(res.body.summary.workerOnline).toBe(true);
+    expect(res.body.items).toHaveLength(2);
+    expect(res.body.items[0].recordingId).toBe(2389);
+    expect(res.body.items[0].fileName).toBe("20261123_040117_1_2.mp4");
+    expect(res.body.items[0].progressPct).toBe(76);
+    expect(res.body.items[0].stageDetail).toContain("Encoding chunk 11/12");
+    expect(res.body.items[1].recordingId).toBe(2387);
+    expect(res.body.items[1].progressPct).toBe(100);
+  });
 });

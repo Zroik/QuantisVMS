@@ -116,6 +116,7 @@ export class InMemoryConfigAdapter implements ConfigPersistencePort {
 
   async transactionalReset(actor: AuditActor): Promise<void> {
     this.sections = {};
+    this.globalStaticCqInvalidations += 1;
     this.auditLogs.unshift({
       id: this.nextId++,
       timestamp: new Date().toISOString(),
@@ -290,6 +291,11 @@ export class MysqlRedisConfigAdapter implements ConfigPersistencePort {
     try {
       await conn.beginTransaction();
       await conn.query("DELETE FROM system_config");
+      await conn.query(
+        `UPDATE cameras
+         SET static_cq_cache = NULL, static_cq_cached_at = NULL
+         WHERE static_cq_cache IS NOT NULL OR static_cq_cached_at IS NOT NULL`
+      );
       await conn.query(
         `INSERT INTO system_audit_logs (timestamp, user, action, target, ip, status)
          VALUES (UTC_TIMESTAMP(3), ?, 'CONFIG_FACTORY_RESET', ?, ?, 'SUCCESS')`,

@@ -86,6 +86,8 @@ export interface VmafRunOptions {
   referenceSeek?: VmafInputSeek;
   tempDir?: string;
   executor?: ProcessExecutor;
+  paired?: boolean;
+  context?: string;
 }
 
 export interface VmafRunResult extends VmafParsedResult {
@@ -213,7 +215,8 @@ export function buildVmafArgs(
   logJsonPath: string,
   backend: "cuda" | "cpu",
   dimensions?: VmafDimensions,
-  seekOptions?: BuildVmafSeekOptions
+  seekOptions?: BuildVmafSeekOptions,
+  paired = false
 ): string[] {
   const normDist = distortedPath.replace(/\\/g, "/");
   const normRef = referencePath.replace(/\\/g, "/");
@@ -222,18 +225,20 @@ export function buildVmafArgs(
     (dimensions?.width !== undefined && dimensions.width > 1920) ||
     (dimensions?.height !== undefined && dimensions.height > 1080);
 
+  const clock = paired ? "settb=1/1000,setpts=N*40" : "settb=AVTB,setpts=PTS-STARTPTS";
   let filterGraph: string;
   if (backend === "cuda") {
     const cudaThreadsSuffix = getOptionalCudaThreadsSuffix();
     const scaleChain = needsDownscale ? ",scale_cuda=1920:1080" : "";
-    filterGraph = `[0:v]settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p,hwupload_cuda${scaleChain}[dist];[1:v]settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p,hwupload_cuda${scaleChain}[ref];[dist][ref]libvmaf_cuda=model=version=vmaf_v0.6.1:log_path='${escapedLog}':log_fmt=json${cudaThreadsSuffix}`;
+    filterGraph = `[0:v]${clock},format=yuv420p,hwupload_cuda${scaleChain}[dist];[1:v]${clock},format=yuv420p,hwupload_cuda${scaleChain}[ref];[dist][ref]libvmaf_cuda=model=version=vmaf_v0.6.1:log_path='${escapedLog}':log_fmt=json${cudaThreadsSuffix}`;
   } else {
     const vmafThreads = process.env.VMAF_THREADS ? Number(process.env.VMAF_THREADS) : 16;
     const vmafSubsample = getVmafSubsample();
     const cpuScale = needsDownscale ? ",scale=1920:1080:flags=bicubic" : "";
-    filterGraph = `[0:v]settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p${cpuScale}[dist];[1:v]settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p${cpuScale}[ref];[dist][ref]libvmaf=model=version=vmaf_v0.6.1:log_path='${escapedLog}':log_fmt=json:n_threads=${vmafThreads}:n_subsample=${vmafSubsample}`;
+    filterGraph = `[0:v]${clock},format=yuv420p${cpuScale}[dist];[1:v]${clock},format=yuv420p${cpuScale}[ref];[dist][ref]libvmaf=model=version=vmaf_v0.6.1:log_path='${escapedLog}':log_fmt=json:n_threads=${vmafThreads}:n_subsample=${vmafSubsample}`;
   }
 
+  if (paired) filterGraph += ":shortest=1:repeatlast=0";
   const args: string[] = ["-hide_banner", "-loglevel", "warning"];
   appendSeekInputArgs(args, normDist, seekOptions?.distortedSeek);
   appendSeekInputArgs(args, normRef, seekOptions?.referenceSeek);
@@ -276,56 +281,54 @@ export async function runVmafWithFallback(
     }
   };
 
+  const reasons: string[] = [];
+  let invalidPair = false;
   const attemptRun = async (
     backend: "cuda" | "cpu",
     attemptNum: number
   ): Promise<VmafParsedResult | null> => {
     await cleanupLog();
-    const args = buildVmafArgs(
-      distortedPath,
-      referencePath,
-      logJsonPath,
-      backend,
-      dimensions,
-      seekOptions
-    );
-    const execResult = await executor(ffmpegBin, args, timeoutMs);
-
-    if (execResult.timedOut || execResult.exitCode !== 0) {
-      if (backend === "cuda") {
-        console.warn(
-          `[VMAF CUDA Warning] attempt=${attemptNum} reason=process_failed exitCode=${execResult.exitCode} timedOut=${execResult.timedOut}:`,
-          execResult.stderr?.slice(-300)
-        );
-      }
+    const started = Date.now();
+    const context = options.context ? " " + options.context : "";
+    const reject = (reason: string) => {
+      const detail = "attempt=" + attemptNum + " " + reason + " elapsedMs=" + (Date.now() - started);
+      reasons.push(backend + " " + detail);
+      console.warn("[VMAF " + backend.toUpperCase() + " Warning] " + detail + context);
       return null;
+    };
+    const args = buildVmafArgs(
+      distortedPath, referencePath, logJsonPath, backend, dimensions, seekOptions, options.paired
+    );
+    const result = await executor(ffmpegBin, args, timeoutMs);
+    if (result.timedOut || result.exitCode !== 0) {
+      return reject("reason=" + (result.timedOut ? "timeout" : "process_failed") +
+        " exitCode=" + result.exitCode + " " + result.stderr?.slice(-300));
     }
 
     try {
       const content = await fs.readFile(logJsonPath, "utf-8");
       const parsed = parseVmafJson(content);
-
       if (referenceFrames !== undefined && referenceFrames > 0) {
         const expected = expectedVmafFrames(referenceFrames, backend);
-        const tolerance = backend === "cuda" ? 0 : 1;
+        const tolerance = options.paired || backend === "cuda" ? 0 : 1;
         if (Math.abs(parsed.framesScored - expected) > tolerance) {
-          if (backend === "cuda") {
-            console.warn(
-              `[VMAF CUDA Warning] attempt=${attemptNum} reason=frame_count_mismatch framesScored=${parsed.framesScored} expected=${expected} tolerance=${tolerance}`
-            );
+          invalidPair = Boolean(options.paired);
+          return reject("reason=frame_count_mismatch framesScored=" + parsed.framesScored +
+            " expected=" + expected + " tolerance=" + tolerance);
+        }
+        if (options.paired) {
+          const step = backend === "cpu" ? getVmafSubsample() : 1;
+          const frames: Array<{ frameNum: number; metrics?: { vmaf?: number } }> = JSON.parse(content).frames;
+          const scored = frames.filter(frame => Number.isFinite(frame.metrics?.vmaf));
+          if (scored.length !== expected || scored.some((frame, index) => frame.frameNum !== index * step)) {
+            invalidPair = true;
+            return reject("reason=frame_index_mismatch subsample=" + step);
           }
-          return null;
         }
       }
-
       return parsed;
     } catch (err) {
-      if (backend === "cuda") {
-        console.warn(
-          `[VMAF CUDA Warning] attempt=${attemptNum} reason=json_parse_error error=${err instanceof Error ? err.message : String(err)}`
-        );
-      }
-      return null;
+      return reject("reason=json_parse_error error=" + (err instanceof Error ? err.message : String(err)));
     }
   };
 
@@ -340,7 +343,7 @@ export async function runVmafWithFallback(
         };
       }
 
-      res = await attemptRun("cuda", 2);
+      res = invalidPair ? null : await attemptRun("cuda", 2);
       if (res) {
         return {
           ...res,
@@ -350,7 +353,7 @@ export async function runVmafWithFallback(
       }
     }
 
-    const cpuRes = await attemptRun("cpu", 1);
+    const cpuRes = invalidPair ? null : await attemptRun("cpu", 1);
     if (cpuRes) {
       return {
         ...cpuRes,
@@ -360,7 +363,7 @@ export async function runVmafWithFallback(
     }
 
     throw new Error(
-      `VMAF calculation failed completely on both CUDA and CPU fallback (timeout: ${timeoutMs}ms, frames: ${referenceFrames ?? "unspecified"})`
+      "VMAF scoring failed" + (options.context ? " " + options.context : "") + ": " + reasons.join(" | ")
     );
   } finally {
     await cleanupLog();

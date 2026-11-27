@@ -4,7 +4,7 @@ import path from "node:path";
 import fsp from "node:fs/promises";
 import { createApp } from "../app.js";
 import { getDbPool, closeDbPool } from "../db/connection.js";
-import { closeRedisClients } from "../redis/client.js";
+import { closeRedisClients, getRedisClient } from "../redis/client.js";
 import { closeTranscodeQueue } from "../transcode/queue-singleton.js";
 import { hashPassword, generateTokens } from "../auth/service.js";
 
@@ -185,12 +185,16 @@ describe("Gate G3.8: Recordings Stream Endpoint (Range 206, 401 Unauth, Traversa
       expect(off.status).toBe(200);
       expect(off.body.enabled).toBe(false);
       expect(typeof off.body.recorder_acknowledged).toBe("boolean");
+      expect(Array.isArray(off.body.active_recording_camera_ids)).toBe(true);
+      expect(off.body.active_recording_camera_ids).toEqual([]);
 
       const read = await request(app)
         .get("/api/recordings/recording-state")
         .set("Authorization", `Bearer ${adminToken}`);
       expect(read.status).toBe(200);
       expect(read.body.enabled).toBe(false);
+      expect(Array.isArray(read.body.active_recording_camera_ids)).toBe(true);
+      expect(read.body.active_recording_camera_ids).toEqual([]);
     } finally {
       const on = await request(app)
         .put("/api/recordings/recording-state")
@@ -198,6 +202,61 @@ describe("Gate G3.8: Recordings Stream Endpoint (Range 206, 401 Unauth, Traversa
         .send({ enabled: true });
       expect(on.status).toBe(200);
       expect(typeof on.body.recorder_acknowledged).toBe("boolean");
+    }
+  });
+
+  it("item 8: recording-state reports active_recording_camera_ids only when recorder heartbeat is live and camera is enabled", async () => {
+    const redis = getRedisClient();
+    const prevHeartbeat = await redis.get("recorder:heartbeat");
+    const [activeRecCamRes] = await pool.query<any>(
+      `INSERT INTO cameras (name, rtsp_url_enc, rtsp_host, enabled, active_yolo_classes)
+       VALUES ('Active Rec State Cam', 0x1234, '127.0.0.1:554', 1, '[]')`
+    );
+    const activeRecCamId = Number(activeRecCamRes.insertId);
+    const [disabledCamRes] = await pool.query<any>(
+      `INSERT INTO cameras (name, rtsp_url_enc, rtsp_host, enabled, active_yolo_classes)
+       VALUES ('Disabled Rec State Cam', 0x1234, '127.0.0.1:554', 0, '[]')`
+    );
+    const disabledCamId = Number(disabledCamRes.insertId);
+    const segPathA = path.join(rawBaseDir, `rec_state_${activeRecCamId}.mp4`);
+    const segPathB = path.join(rawBaseDir, `rec_state_${disabledCamId}.mp4`);
+
+    try {
+      await pool.query(
+        `INSERT INTO recordings (camera_id, started_at, raw_path, status)
+         VALUES (?, UTC_TIMESTAMP(3), ?, 'RECORDING'), (?, UTC_TIMESTAMP(3), ?, 'RECORDING')`,
+        [activeRecCamId, segPathA, disabledCamId, segPathB]
+      );
+
+      // Without heartbeat, active list must stay empty so stale rows don't lie
+      await redis.del("recorder:heartbeat");
+      const noHb = await request(app)
+        .get("/api/recordings/recording-state")
+        .set("Authorization", `Bearer ${adminToken}`);
+      expect(noHb.status).toBe(200);
+      expect(noHb.body.recorder_online).toBe(false);
+      expect(noHb.body.active_recording_camera_ids).toEqual([]);
+
+      // With live heartbeat, enabled camera appears and disabled camera is filtered out
+      await redis.set("recorder:heartbeat", String(Date.now()), "EX", 30);
+      const withHb = await request(app)
+        .get("/api/recordings/recording-state")
+        .set("Authorization", `Bearer ${adminToken}`);
+      expect(withHb.status).toBe(200);
+      expect(withHb.body.recorder_online).toBe(true);
+      expect(withHb.body.active_recording_camera_ids).toContain(activeRecCamId);
+      expect(withHb.body.active_recording_camera_ids).not.toContain(disabledCamId);
+    } finally {
+      await pool.query("DELETE FROM recordings WHERE camera_id IN (?, ?)", [
+        activeRecCamId,
+        disabledCamId,
+      ]);
+      await pool.query("DELETE FROM cameras WHERE id IN (?, ?)", [activeRecCamId, disabledCamId]);
+      if (prevHeartbeat !== null) {
+        await redis.set("recorder:heartbeat", prevHeartbeat, "EX", 30);
+      } else {
+        await redis.del("recorder:heartbeat");
+      }
     }
   });
 });

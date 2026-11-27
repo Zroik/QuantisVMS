@@ -6,6 +6,7 @@ export const STORAGE_IDENTITY_FILENAME = ".quantis-storage-id";
 
 const MAX_IDENTITY_FILE_BYTES = 16 * 1024;
 const ROLE_DIR_NAMES = new Set(["raw", "compressed", "tmp"]);
+export const NON_LOCAL_FS_TYPES = new Set(["9p", "drvfs", "cifs", "smb3", "fuse.sshfs"]);
 const MOUNT_UNAVAILABLE_ERR_CODES = new Set([
   "ESTALE",
   "ENOTCONN",
@@ -448,4 +449,77 @@ export async function isStorageMountHealthy(
   }
 
   return true;
+}
+
+export interface DetectFilesystemOptions {
+  mountInfoContent?: string;
+  mountInfoPath?: string;
+  platform?: NodeJS.Platform;
+}
+
+/**
+ * Resolves the Linux filesystem type (`fsType` from `/proc/self/mountinfo`)
+ * covering `targetPath` or its longest existing ancestor, or `null` when
+ * running outside Linux or when mountinfo cannot be read.
+ */
+export async function detectFilesystemType(
+  targetPath: string,
+  options: DetectFilesystemOptions = {}
+): Promise<string | null> {
+  const platform = options.platform ?? process.platform;
+  if (platform !== "linux") {
+    return null;
+  }
+
+  let mountInfoText: string;
+  if (options.mountInfoContent !== undefined) {
+    mountInfoText = options.mountInfoContent;
+  } else {
+    try {
+      mountInfoText = await fsp.readFile(options.mountInfoPath ?? "/proc/self/mountinfo", "utf8");
+    } catch {
+      return null;
+    }
+  }
+
+  const entries = parseMountInfo(mountInfoText);
+  if (entries.length === 0) {
+    return null;
+  }
+
+  const normalizedInput = targetPath.replace(/\\/g, "/");
+  const resolved = normalizedInput.startsWith("/")
+    ? path.posix.normalize(normalizedInput)
+    : path.posix.resolve(normalizedInput);
+  let canonicalTarget = resolved;
+  if (options.mountInfoContent === undefined || process.platform === "linux") {
+    const existing = await findLongestExistingAncestor(resolved, path.posix);
+    if (existing) {
+      canonicalTarget = await fsp.realpath(existing).catch(() => existing);
+    }
+  }
+  const covering = findCoveringMount(entries, canonicalTarget);
+  return covering ? covering.fsType.toLowerCase() : null;
+}
+
+/**
+ * Returns `true` when `sourcePath` resides on a non-local mount (`9p`, `drvfs`,
+ * `cifs`, `smb3`, `fuse.sshfs`) while `scratchDir` is backed by a local filesystem.
+ */
+export async function shouldStageSourceToScratch(
+  sourcePath: string,
+  scratchDir: string,
+  options: DetectFilesystemOptions = {}
+): Promise<{ stage: boolean; sourceFsType: string | null; scratchFsType: string | null }> {
+  const [sourceFsType, scratchFsType] = await Promise.all([
+    detectFilesystemType(sourcePath, options),
+    detectFilesystemType(scratchDir, options),
+  ]);
+  const sourceIsNonLocal = Boolean(sourceFsType && NON_LOCAL_FS_TYPES.has(sourceFsType));
+  const scratchIsNonLocal = Boolean(scratchFsType && NON_LOCAL_FS_TYPES.has(scratchFsType));
+  return {
+    stage: sourceIsNonLocal && !scratchIsNonLocal,
+    sourceFsType,
+    scratchFsType,
+  };
 }

@@ -1,5 +1,5 @@
 <template>
-  <section class="cfg-sec">
+  <section class="cfg-sec cfg-paired">
     <article class="card">
       <div class="ch">
         <span class="ico" aria-hidden="true">
@@ -186,10 +186,10 @@ async function runNtpProbe(): Promise<void> {
 
 <style scoped>
 .cfg-sec { display: grid; gap: 16px; }
-.q-two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 14px; }
+.q-two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 14px; }
 .q-field { display: grid; gap: 5px; }
 .q-field label { font-size: var(--fs-xs); font-weight: 600; color: var(--mu); }
-.q-input, .q-select { width: 100%; min-height: 44px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--raised); color: var(--tx); font: inherit; }
+.q-input { width: 100%; min-height: 44px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--raised); color: var(--tx); font: inherit; }
 .q-action-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 12px 14px; border-radius: 14px; border: 1px solid var(--line); background: var(--raised); }
 .q-action-meta { display: grid; gap: 2px; }
 .q-action-meta small { font-size: var(--fs-xs); color: var(--mu); }

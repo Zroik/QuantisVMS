@@ -289,5 +289,67 @@ describe("Gate G3.5: Socket.IO Gateway Authentication & Room-based Detections", 
       await pool.query("DELETE FROM cameras WHERE id IN (?, ?)", [archivedCamId, disabledCamId]);
     }
   });
+
+  it("refreshes socket token claims in place via auth:refresh and rejects expired unrefreshed sockets", async () => {
+    const jwtMod = await import("jsonwebtoken");
+    const { getJwtSecret } = await import("../auth/service.js");
+    const shortToken = jwtMod.default.sign(
+      { userId: 999998, username: "short_viewer", role: "viewer", typ: "access" },
+      getJwtSecret(),
+      { algorithm: "HS256", expiresIn: 1 }
+    );
+    const freshToken = (
+      await generateTokens({ userId: 999998, username: "short_viewer", role: "viewer" })
+    ).accessToken;
+
+    const socketA: ClientSocketType = ClientSocket(`http://127.0.0.1:${serverPort}`, {
+      auth: { token: shortToken },
+      transports: ["websocket"],
+      reconnection: false,
+    });
+    const socketB: ClientSocketType = ClientSocket(`http://127.0.0.1:${serverPort}`, {
+      auth: { token: shortToken },
+      transports: ["websocket"],
+      reconnection: false,
+    });
+
+    try {
+      await Promise.all([
+        new Promise<void>((resolve) => socketA.on("connect", () => resolve())),
+        new Promise<void>((resolve) => socketB.on("connect", () => resolve())),
+      ]);
+
+      // Wait until shortToken expires
+      await new Promise((r) => setTimeout(r, 1150));
+
+      // Socket A refreshes in place via auth:refresh and stays connected
+      const refreshAck = await new Promise<any>((resolve) => {
+        socketA.emit("auth:refresh", { token: freshToken }, resolve);
+      });
+      expect(refreshAck.ok).toBe(true);
+      expect(socketA.connected).toBe(true);
+
+      const joinAckAfterRefresh = await new Promise<any>((resolve) => {
+        socketA.emit("join:system", {}, resolve);
+      });
+      expect(joinAckAfterRefresh).toEqual({ ok: true, room: "system" });
+
+      // Socket A rejects tokens belonging to a different user
+      const wrongUserAck = await new Promise<any>((resolve) => {
+        socketA.emit("auth:refresh", { token: validToken }, resolve);
+      });
+      expect(wrongUserAck.ok).toBe(false);
+
+      // Socket B did not refresh; normal packets trigger token expiry disconnect
+      const disconnected = new Promise<string>((resolve) => {
+        socketB.once("disconnect", (reason) => resolve(reason));
+      });
+      socketB.emit("join:system", {});
+      expect(await disconnected).toBe("io server disconnect");
+    } finally {
+      socketA.disconnect();
+      socketB.disconnect();
+    }
+  });
 });
 

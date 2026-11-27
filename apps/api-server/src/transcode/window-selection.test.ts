@@ -1,5 +1,19 @@
 import { describe, it, expect } from "vitest";
-import { selectProbeWindow, type ActivityWindow } from "./window-selection.js";
+import { selectIndependentWindow, selectProbeWindow, type ActivityWindow } from "./window-selection.js";
+
+describe("Independent verification window", () => {
+  it("centers in the earlier gap when both gaps are equal", () => {
+    expect(selectIndependentWindow(120, 60, 145, 10, 10)).toEqual({ start: 127.5, duration: 10 });
+  });
+
+  it("uses the only available gap and respects the end of the chunk", () => {
+    expect(selectIndependentWindow(30, 16, 30, 10, 10)).toEqual({ start: 40, duration: 6 });
+  });
+
+  it("skips a tail without three seconds outside the primary sample", () => {
+    expect(selectIndependentWindow(120, 12.5, 120, 10, 10)).toBeNull();
+  });
+});
 
 describe("Gate G4.1: Smart Probing Window Selection (Spec §8.3, Gate G4.1)", () => {
   const P = 600; // PROBE_INTERVAL_SEC

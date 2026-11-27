@@ -240,12 +240,48 @@ recordingsRouter.get("/", async (req: Request, res: Response): Promise<void> => 
 
 const recordingStateSchema = z.object({ enabled: z.boolean() }).strict();
 
+async function readRecordingRuntimeState(): Promise<{
+  enabled: boolean;
+  recorder_online: boolean;
+  active_recording_camera_ids: number[];
+}> {
+  const redis = getRedisClient();
+  const [rawEnabled, rawHeartbeat] = await Promise.all([
+    redis.get("recording:enabled"),
+    redis.get("recorder:heartbeat"),
+  ]);
+  const enabled = rawEnabled !== "0";
+  const recorderOnline = Boolean(rawHeartbeat);
+
+  let activeRecordingCameraIds: number[] = [];
+  if (enabled && recorderOnline) {
+    const pool = getDbPool();
+    const [rows] = await pool.query<any[]>(
+      `SELECT DISTINCT r.camera_id
+       FROM recordings r
+       INNER JOIN cameras c ON c.id = r.camera_id
+       WHERE r.status = 'RECORDING'
+         AND c.archived_at IS NULL
+         AND c.enabled = 1
+       ORDER BY r.camera_id ASC`
+    );
+    activeRecordingCameraIds = rows
+      .map((row) => Number(row.camera_id))
+      .filter((id) => Number.isInteger(id) && id > 0);
+  }
+
+  return {
+    enabled,
+    recorder_online: recorderOnline,
+    active_recording_camera_ids: activeRecordingCameraIds,
+  };
+}
+
 // GET /api/recordings/recording-state
 recordingsRouter.get("/recording-state", async (_req: Request, res: Response): Promise<void> => {
   try {
-    const redis = getRedisClient();
-    const raw = await redis.get("recording:enabled");
-    res.json({ enabled: raw !== "0" });
+    const state = await readRecordingRuntimeState();
+    res.json(state);
   } catch (err: any) {
     res.status(500).json({ error: `Failed to read recording state: ${err.message}` });
   }
@@ -266,7 +302,13 @@ recordingsRouter.put(
       const redis = getRedisClient();
       await redis.set("recording:enabled", enabled ? "1" : "0");
       const receivers = await redis.publish("recording:control", JSON.stringify({ enabled }));
-      res.json({ enabled, recorder_acknowledged: receivers > 0 });
+      const state = await readRecordingRuntimeState();
+      res.json({
+        enabled,
+        recorder_acknowledged: receivers > 0,
+        recorder_online: state.recorder_online,
+        active_recording_camera_ids: enabled ? state.active_recording_camera_ids : [],
+      });
     } catch (err: any) {
       res.status(500).json({ error: `Failed to update recording state: ${err.message}` });
     }

@@ -159,4 +159,29 @@ describe("MediaMTX Client RTSP Transport Pinning (Q-06)", () => {
     });
     expect(calls.find((c) => c.url.endsWith("/add/cam8"))?.body?.rtspTransport).toBe("tcp");
   });
+
+  it("skips PATCH when GET returns an identical path configuration", async () => {
+    const calls: Array<{ url: string; method: string }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      calls.push({ url, method });
+      if (url.includes("/v3/config/paths/get/")) {
+        return new Response(
+          JSON.stringify({
+            source: "rtsp://rtsp-proxy:8555/cam9",
+            sourceOnDemand: false,
+            rtspTransport: "tcp",
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    const ok = await syncCameraToMediaMTX(9);
+    expect(ok).toBe(true);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.url).toContain("/v3/config/paths/get/cam9");
+  });
 });

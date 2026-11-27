@@ -288,7 +288,7 @@ describe("VideoPlayer WHEP session lifecycle (Task 3.3 / Q-09)", () => {
 
     expect(mocks.fetchMock).toHaveBeenCalledTimes(1);
     expect(mocks.hlsInstances).toHaveLength(1);
-    expect(wrapper.text()).toContain("HLS (Fallback)");
+    expect(wrapper.text()).not.toContain("HLS (Fallback)");
 
     for (const expectedDelayMs of [1_000, 2_000, 4_000, 8_000]) {
       const prevCount = mocks.hlsInstances.length;

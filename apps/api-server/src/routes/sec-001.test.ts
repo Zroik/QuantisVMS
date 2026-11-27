@@ -614,4 +614,59 @@ describe("SEC-001: Archived Camera RBAC & Socket Delegation (Mocked Unit Verific
       adminSocket.disconnect();
     }
   });
+
+  it("refreshes socket token claims via auth:refresh in place and still disconnects unrefreshed expired sockets", async () => {
+    const jwtMod = await import("jsonwebtoken");
+    const { getJwtSecret } = await import("../auth/service.js");
+    const shortViewerToken = jwtMod.default.sign(
+      { userId: 2, username: "sec_viewer", role: "viewer", typ: "access" },
+      getJwtSecret(),
+      { algorithm: "HS256", expiresIn: 1 }
+    );
+
+    const refreshedSocket: ClientSocketType = ClientSocket(`http://127.0.0.1:${port}`, {
+      auth: { token: shortViewerToken },
+      transports: ["websocket"],
+      reconnection: false,
+    });
+    const staleSocket: ClientSocketType = ClientSocket(`http://127.0.0.1:${port}`, {
+      auth: { token: shortViewerToken },
+      transports: ["websocket"],
+      reconnection: false,
+    });
+
+    try {
+      await Promise.all([
+        new Promise<void>((resolve) => refreshedSocket.on("connect", () => resolve())),
+        new Promise<void>((resolve) => staleSocket.on("connect", () => resolve())),
+      ]);
+
+      await new Promise((r) => setTimeout(r, 1150));
+
+      const refreshAck = await new Promise<any>((resolve) => {
+        refreshedSocket.emit("auth:refresh", { token: viewerToken }, resolve);
+      });
+      expect(refreshAck.ok).toBe(true);
+      expect(refreshedSocket.connected).toBe(true);
+
+      const joinAck = await new Promise<any>((resolve) => {
+        refreshedSocket.emit("join:system", {}, resolve);
+      });
+      expect(joinAck).toEqual({ ok: true, room: "system" });
+
+      const mismatchAck = await new Promise<any>((resolve) => {
+        refreshedSocket.emit("auth:refresh", { token: adminToken }, resolve);
+      });
+      expect(mismatchAck.ok).toBe(false);
+
+      const staleDisconnected = new Promise<string>((resolve) => {
+        staleSocket.once("disconnect", (reason) => resolve(reason));
+      });
+      staleSocket.emit("join:system", {});
+      expect(await staleDisconnected).toBe("io server disconnect");
+    } finally {
+      refreshedSocket.disconnect();
+      staleSocket.disconnect();
+    }
+  });
 });

@@ -1,633 +1,217 @@
 <template>
-  <div class="timeline-view app">
-    <!-- Breadcrumb Trail -->
-    <p class="crumb">
-      <span>Quantis</span>
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6" /></svg>
-      <b>{{ t('nav.playback') }}</b>
-    </p>
+  <div class="timeline-view workstation" :class="{ 'rail-hidden': !railOpen }" @keydown.esc="closeDetails">
+    <h1 class="sr-only">{{ t('nav.playback') }}</h1>
 
-    <!-- Zero-Camera Empty State Banner -->
-    <div v-if="!hasCameras" class="empty-banner rv" role="status">
-      <svg viewBox="0 0 24 24" aria-hidden="true">
-        <path d="M23 7l-7 5 7 5zM1 5h15v14H1z" />
-        <path d="M4 4l16 16" />
-      </svg>
-      <div>
-        <b>{{ t('timeline.noCamerasConnected') }}</b>
-        <p>
-          {{ t('timeline.addCameraPrompt') }}
-          <router-link v-if="authStore.user?.role !== 'viewer'" :to="{ name: 'configuration' }">
-            {{ t('nav.configuration') }}
-          </router-link>
-          <span v-else>{{ t('nav.configuration') }}</span>.
-        </p>
-      </div>
-    </div>
-
-    <!-- Header Section with Realtime Status Chip -->
-    <div class="hd">
-      <h1>{{ t('nav.playback') }}</h1>
-      <div class="chip" aria-live="off">
-        <i class="dot pulse"></i>
-        <b class="mono">{{ liveServerClock }}</b>
-        <hr />
-        <div>
-          <b>{{ t('timeline.syncLive') }}</b>
-          <small>{{ t('timeline.syncLiveSub') }}</small>
-        </div>
-      </div>
-    </div>
-
-    <!-- Camera Selection & Refresh Bar -->
-    <div class="cam-bar card rv" style="--i:0;">
-      <div class="cam-bar-info">
-        <span class="ico" style="width: 34px; height: 34px;">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M23 7l-7 5 7 5zM1 5h15v14H1z" /></svg>
-        </span>
-        <div>
-          <span class="eb">{{ t('timeline.selectedCamera') }}</span>
-          <strong class="cam-title">{{ currentCameraName }}</strong>
-        </div>
-      </div>
-
-      <div class="cam-bar-actions">
-        <select
-          class="sel mono"
-          :aria-label="t('timeline.selectCamera')"
-          v-model="selectedCamId"
-          :disabled="!hasCameras"
-          @change="onCameraChange"
-        >
-          <option v-if="!hasCameras" :value="0">{{ t('timeline.noCameras') }}</option>
-          <option v-for="cam in camerasStore.cameras" :key="cam.id" :value="cam.id">
-            {{ cam.name }}
-          </option>
-        </select>
-
-        <button
-          class="btn o s"
-          type="button"
-          :title="t('timeline.refreshTooltip')"
-          :disabled="!hasCameras"
-          @click="() => fetchRecordings()"
-        >
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.4-5.7M20 4v5h-5" /></svg>
-          <span>{{ t('timeline.refresh') }}</span>
-        </button>
-      </div>
-    </div>
-
-    <!-- Hero Summary Card with Stacked Disk Usage -->
-    <article class="card hero rv" style="--i:1; margin-bottom: 16px;">
-      <p class="eb">{{ t('timeline.heroEyebrow') }}</p>
-      <h2>{{ t('timeline.segmentPrefix') }} #{{ activeRecording ? activeRecording.id : '-' }} · {{ currentCameraName }}</h2>
-      <p v-if="activeRecording">
-        {{ t('timeline.producedAt') }} <b>{{ formatDateTime(activeRecording.started_at) }}</b>
-        {{ t('timeline.withDuration') }} <b>{{ formatDuration(activeRecording.duration_sec) }}</b>.
-        {{ t('timeline.rawSize') }} <b>{{ formatBytes(activeRecording?.raw_size_bytes) }}</b>
-        {{ t('timeline.compressedTo') }}
-        <b>{{ activeRecording?.compressed_size_bytes ? formatBytes(activeRecording.compressed_size_bytes) : t('timeline.notFinished') }}</b>
-        {{ t('timeline.vmafBased') }}.
-      </p>
-      <p v-else>{{ t('timeline.noActiveSegment') }}</p>
-
-      <!-- Quick Action Buttons -->
-      <div class="acts">
-        <button class="btn p" type="button" :disabled="!isPlayerReady" @click="captureSnapshot">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>
-          <span>{{ t('timeline.captureSnapshot') }} ({{ snapshotExtLabel }})</span>
-        </button>
-        <button class="btn o" type="button" :disabled="!activeRecording" @click="downloadVideo">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg>
-          <span>{{ t('timeline.downloadMp4') }}</span>
-        </button>
-
-        <div class="seg" role="group" :aria-label="t('timeline.streamModeLabel')" style="margin-left: auto;">
-          <button
-            type="button"
-            :aria-pressed="streamMode === 'compressed'"
-            :disabled="!isCurrentRecordingCompressed"
-            :title="!isCurrentRecordingCompressed ? t('timeline.streamModeUncompressedTooltip') : t('timeline.streamModeCompressed')"
-            @click="setStreamMode('compressed')"
-          >
-            {{ t('timeline.streamModeCompressed') }}
-          </button>
-          <button
-            type="button"
-            :aria-pressed="streamMode === 'raw'"
-            :disabled="!isCurrentRecordingRawAvailable"
-            :title="!isCurrentRecordingRawAvailable ? t('timeline.rawDeletedTooltip') : t('timeline.streamModeRaw')"
-            @click="setStreamMode('raw')"
-          >
-            {{ t('timeline.streamModeRaw') }}
-          </button>
-        </div>
-      </div>
-
-      <!-- Segment Storage Breakdown Stack -->
-      <div class="ch" style="margin-bottom: 10px; margin-top: 10px;">
-        <span class="ico">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3c4.4 0 8 1.3 8 3s-3.6 3-8 3-8-1.3-8-3 3.6-3 8-3zM4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/></svg>
-        </span>
-        <div style="flex: 1;">
-          <h2>{{ t('timeline.compressionRatio') }}</h2>
-          <p>{{ t('timeline.storageEfficiency') }}</p>
-        </div>
-        <div style="text-align: right;">
-          <b style="font-size: 20px; color: var(--iris); letter-spacing: -.02em;">
-            {{ compressionRatioStr }}
-          </b>
-          <p class="mono">{{ formatBytes(currentFileSizeBytes) }} {{ t('timeline.activeBadge') }}</p>
-        </div>
-      </div>
-
-      <div class="ratio-bars" role="img" :aria-label="t('timeline.compressionRatio')">
-        <div class="ratio-row">
-          <span class="mono">{{ t('timeline.rawPrefix') }}</span>
-          <div class="m"><b :style="{ width: `${rawRatioPct}%`, background: 'var(--coral)' }"></b></div>
-        </div>
-        <div class="ratio-row">
-          <span class="mono">{{ t('timeline.compPrefix') }}</span>
-          <div class="m"><b :style="{ width: `${compRatioPct}%`, background: 'var(--iris)' }"></b></div>
-        </div>
-      </div>
-
-      <div class="leg">
-        <div>
-          <span><i style="background: var(--coral);"></i>{{ t('timeline.rawFile') }}</span>
-          <b>{{ formatBytes(activeRecording?.raw_size_bytes) }}</b>
-        </div>
-        <div>
-          <span><i style="background: var(--iris);"></i>{{ t('timeline.compressedFile') }}</span>
-          <b>{{ activeRecording?.compressed_size_bytes && isCurrentRecordingCompressed ? formatBytes(activeRecording.compressed_size_bytes) : '-' }}</b>
-        </div>
-        <div>
-          <span><i :style="{ background: vmafIndicatorColor }"></i>{{ t('timeline.vmafQuality') }}</span>
-          <b :style="{ color: vmafIndicatorColor }">{{ vmafScoreText }}</b>
-        </div>
-        <div>
-          <span><i style="background: var(--mu);"></i>{{ t('timeline.nodeStatus') }}</span>
-          <b style="color: var(--iris);">{{ activeRecording?.status || 'RAW' }}</b>
-        </div>
-      </div>
-    </article>
-
-    <!-- Forensic Video Player & Jog Shuttle Card -->
-    <article class="card rv" style="--i:2; margin-bottom: 16px;">
-      <div class="ch">
-        <span class="ico">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2" stroke-width="1.8"/><path d="M8 21h8M12 17v4" stroke-width="1.8"/></svg>
-        </span>
-        <div style="flex: 1;">
-          <h2>{{ t('timeline.playerTitle') }}</h2>
-          <p class="mono">{{ t('timeline.playerSub') }}</p>
-        </div>
-
-        <div style="display: flex; align-items: center; gap: 8px;">
-          <span class="pill" :class="{ warn: !isPlaying }">
-            ● {{ isPlaying ? t('timeline.playing') : t('timeline.paused') }} ({{ playbackRate }}x)
-          </span>
-          <button class="btn o s" type="button" @click="toggleFullscreen" :title="`${t('timeline.fullscreen')} (F)`">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
-            <span>{{ t('timeline.fullscreen') }}</span>
-          </button>
-        </div>
-      </div>
-
-      <!-- Player Frame -->
-      <div class="player-wrapper" ref="playerContainerRef">
-        <video
-          v-if="videoPlaybackUrl"
-          ref="playbackVideoRef"
-          class="video-el"
-          :style="timelineVideoStyle"
-          playsinline
-          preload="metadata"
-          :src="videoPlaybackUrl"
-          @timeupdate="onTimeUpdate"
-          @loadedmetadata="onLoadedMetadata"
-          @error="onVideoError"
-          @ended="onVideoEnded"
-          @play="isPlaying = true"
-          @pause="isPlaying = false"
-          @click="togglePlay"
-        ></video>
-        <div v-else-if="!videoError" class="video-empty-state">
-          {{
-            !hasCameras
-              ? t('timeline.emptyNoCameras')
-              : !hasRecordings
-                ? t('timeline.emptyNoRecordings')
-                : isTicketLoading
-                  ? t('common.loading')
-                  : t('timeline.emptySelectSegment')
-          }}
-        </div>
-
-        <!-- Top Chip Overlay (Flat Surface, Zero Backdrop Blur) -->
-        <div class="player-chip mono" :class="{ on: isPlaying }">
-          <i class="player-beacon"></i>
-          <span>{{ isPlaying ? t('timeline.playingUpper') : t('timeline.pausedUpper') }}</span>
-          <s>|</s>
-          <span>{{ playbackRate }}x</span>
-          <s>|</s>
-          <span>{{ t('timeline.segmentPrefixUpper') }} #{{ activeRecording ? activeRecording.id : '-' }}</span>
-          <s>|</s>
-          <span>{{ formatSeconds(currentTimeSec) }} / {{ formatSeconds(videoDurationSec) }}</span>
-        </div>
-
-        <!-- Big Center Play Button Overlay -->
-        <button
-          v-if="!isPlaying && isPlayerReady && !videoError"
-          class="big-play-btn"
-          type="button"
-          @click="togglePlay"
-          :aria-label="t('timeline.play')"
-        >
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z" fill="currentColor"/></svg>
-        </button>
-
-        <!-- Video Error Overlay -->
-        <div v-if="videoError" class="video-error-overlay">
-          <svg viewBox="0 0 24 24" aria-hidden="true" style="width: 32px; height: 32px; color: var(--crit); margin-bottom: 8px; fill: none; stroke: currentColor; stroke-width: 2;">
-            <path d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/>
-          </svg>
-          <p style="font-weight: 700; font-size: 14px; color: #f2f2ee;">{{ t('timeline.videoLoadFailed') }}</p>
-          <p style="font-size: 12px; color: #a8a8a2; margin-top: 4px;">{{ videoError }}</p>
-          <button class="btn o s" type="button" style="margin-top: 12px;" @click="retryPlayback">
-            {{ t('timeline.retry') }}
-          </button>
-        </div>
-
-        <!-- Interactive Bottom Scrub Bar (36px Touch Hit Area + Pointer Drag) -->
-        <div
-          class="player-scrub"
-          role="slider"
-          tabindex="0"
-          :aria-label="t('timeline.seekTime')"
-          :aria-valuemin="0"
-          :aria-valuemax="Math.floor(videoDurationSec || 0)"
-          :aria-valuenow="Math.floor(currentTimeSec || 0)"
-          :aria-valuetext="formatElapsedValueText"
-          @pointerdown="onScrubPointerDown"
-          @pointermove="onScrubPointerMove"
-          @pointerup="onScrubPointerUp"
-          @pointercancel="onScrubPointerUp"
-          @keydown.left.prevent="stepSeconds(-5)"
-          @keydown.right.prevent="stepSeconds(5)"
-          @keydown.down.prevent="stepSeconds(-10)"
-          @keydown.up.prevent="stepSeconds(10)"
-          @keydown.home.prevent="seekToTime(0)"
-          @keydown.end.prevent="seekToTime(effectiveDurationSec)"
-          @keydown.page-down.prevent="stepSeconds(-30)"
-          @keydown.page-up.prevent="stepSeconds(30)"
-        >
-          <div class="scrub-rail">
-            <div
-              class="scrub-fill"
-              :style="{ width: `${videoDurationSec > 0 ? (currentTimeSec / videoDurationSec) * 100 : 0}%` }"
-            ></div>
-          </div>
-        </div>
-      </div>
-
-      <!-- Jog Shuttle Bardeck Controls -->
-      <div class="bardeck-controls">
-        <div class="grp-jog">
-          <button
-            class="btn o s"
-            type="button"
-            :title="`${t('timeline.prevSegment')} (Alt + ←)`"
-            :aria-label="t('timeline.prevSegment')"
-            :disabled="!isPlayerReady || !hasPreviousSegment"
-            @click="playPreviousSegment"
-            :style="{ opacity: !isPlayerReady || !hasPreviousSegment ? 0.35 : 1 }"
-          >
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 5v14M17 12 7 5v14z"/></svg>
-          </button>
-          <button class="btn o s" type="button" :disabled="!isPlayerReady" @click="stepSeconds(-5)">-5s</button>
-          <button class="btn o s" type="button" :disabled="!isPlayerReady" @click="stepSeconds(-1)">-1s</button>
-
-          <button class="btn p s" type="button" :disabled="!isPlayerReady" @click="togglePlay" style="padding: 0 16px;">
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <path :d="isPlaying ? 'M7 5h4v14H7zM13 5h4v14h-4z' : 'M8 5v14l11-7z'"/>
-            </svg>
-            <span>{{ isPlaying ? t('timeline.paused') : t('timeline.play') }}</span>
-          </button>
-
-          <button class="btn o s" type="button" :disabled="!isPlayerReady" @click="stepSeconds(1)">+1s</button>
-          <button class="btn o s" type="button" :disabled="!isPlayerReady" @click="stepSeconds(5)">+5s</button>
-          <button
-            class="btn o s"
-            type="button"
-            :title="`${t('timeline.nextSegment')} (Alt + →)`"
-            :aria-label="t('timeline.nextSegment')"
-            :disabled="!isPlayerReady || !hasNextSegment"
-            @click="playNextSegment"
-            :style="{ opacity: !isPlayerReady || !hasNextSegment ? 0.35 : 1 }"
-          >
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5v14M7 12l10-7v14z"/></svg>
-          </button>
-        </div>
-
-        <!-- Playback Rate Pill Segment -->
-        <div class="seg" role="group" :aria-label="t('timeline.playbackRate')">
-          <button
-            v-for="rate in [0.5, 1, 1.5, 2, 4]"
-            :key="rate"
-            type="button"
-            :aria-pressed="playbackRate === rate"
-            :disabled="!isPlayerReady"
-            @click="setPlaybackRate(rate)"
-          >
-            {{ rate }}x
-          </button>
-        </div>
-
-        <!-- Auto Advance Toggle -->
-        <button
-          class="btn o s"
-          type="button"
-          :class="{ active: autoAdvance }"
-          :disabled="!isPlayerReady"
-          @click="autoAdvance = !autoAdvance"
-          :title="t('timeline.autoAdvanceTooltip')"
-        >
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
-          <span>{{ t('timeline.autoAdvance') }}</span>
-        </button>
-      </div>
-    </article>
-
-    <!-- AI Activity Ribbon Card -->
-    <article class="card rv" style="--i:3; margin-bottom: 16px;">
-      <div class="ch">
-        <span class="ico">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17l6-6 4 4 8-8M15 7h6v6"/></svg>
-        </span>
-        <div style="flex: 1;">
-          <h2>{{ t('timeline.activityRibbon') }}</h2>
-          <p class="mono">
-            {{ t('timeline.activityWindows', { count: activityWindows.length }) }} · {{ t('timeline.weightedLegend') }}
-          </p>
-        </div>
-
-        <div class="ribbon-legend">
-          <span><i style="background: var(--crit);"></i>{{ t('timeline.levelHigh') }}</span>
-          <span><i style="background: var(--warn);"></i>{{ t('timeline.levelMid') }}</span>
-          <span><i style="background: var(--iris);"></i>{{ t('timeline.levelLow') }}</span>
-        </div>
-      </div>
-
-      <!-- Timeline Band Track (Temporally Aligned Absolute Bars) -->
-      <div
-        class="band-track"
-        ref="timelineTrackRef"
-        :aria-label="t('timeline.activityRibbon')"
-        @pointerdown="onScrubPointerDown"
-        @pointermove="onScrubPointerMove"
-        @pointerup="onScrubPointerUp"
-        @pointercancel="onScrubPointerUp"
-      >
-        <div v-if="activityWindows.length === 0" class="empty-band">
-          {{ activityWindowsSource === 'unavailable' ? t('timeline.activityIndexUnavailable') : t('timeline.noActivityData') }}
-        </div>
-        <template v-else>
-          <i
-            v-for="(w, idx) in activityWindows"
-            :key="idx"
-            class="band-bar"
-            :style="getActivityBarStyle(w)"
-            :title="t('timeline.windowTooltip', { sec: w.start_offset_sec, score: w.weighted_activity_score })"
-          ></i>
-        </template>
-
-        <b
-          class="playhead-line"
-          :style="{ left: `${videoDurationSec > 0 ? (currentTimeSec / videoDurationSec) * 100 : 0}%` }"
-        ></b>
-      </div>
-
-      <!-- Time Axis -->
-      <div class="ax mono">
-        <span>00:00</span>
-        <span>{{ formatSeconds(effectiveDurationSec * 0.25) }}</span>
-        <span>{{ formatSeconds(effectiveDurationSec * 0.5) }}</span>
-        <span>{{ formatSeconds(effectiveDurationSec * 0.75) }}</span>
-        <span>{{ formatSeconds(effectiveDurationSec) }}</span>
-      </div>
-    </article>
-
-    <!-- Two-Column Section: AI Detections & Available Segments -->
-    <section class="g c">
-      <article class="card rv" style="--i:4;">
-        <div class="ch">
-          <span class="ico">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1"/></svg>
-          </span>
-          <div style="flex: 1;">
-            <h2>{{ t('timeline.eventsList') }}</h2>
-            <p class="mono">{{ t('timeline.eventsCount', { filtered: filteredEvents.length, total: detectionEvents.length }) }}</p>
-          </div>
-        </div>
-
-        <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px;">
-          <div class="seg" role="group" :aria-label="t('timeline.eventCategories')">
-            <button
-              v-for="cat in ['semua', 'person', 'vehicle', 'pet']"
-              :key="cat"
-              type="button"
-              :aria-pressed="selectedEventFilter === cat"
-              @click="selectedEventFilter = cat"
-            >
-              {{ cat === 'semua' ? t('timeline.filterAll') : cat === 'person' ? t('toggle.person') : cat === 'vehicle' ? t('toggle.vehicles') : t('toggle.pets') }}
-            </button>
-          </div>
-
-          <select class="sel mono" style="height: 34px; margin-left: auto;" v-model="minConfidence" :aria-label="t('timeline.allConfidence')">
-            <option :value="0">{{ t('timeline.allConfidence') }}</option>
-            <option :value="0.4">&ge; 40%</option>
-            <option :value="0.6">&ge; 60%</option>
-            <option :value="0.8">&ge; 80%</option>
+    <section class="stage-col" :aria-label="t('timeline.playerTitle')">
+      <header class="cam-header" ref="headerRef">
+        <div class="cam-select-wrap">
+          <select id="playback-camera" v-model="selectedCamId" class="camera-select" :aria-label="t('timeline.selectCamera')" :disabled="!hasCameras" @change="onCameraChange">
+            <option v-if="!hasCameras" :value="0">{{ t('timeline.noCameras') }}</option>
+            <option v-for="cam in camerasStore.cameras" :key="cam.id" :value="cam.id">{{ cam.name }}</option>
           </select>
+          <button class="btn o icon" type="button" :title="t('timeline.refreshTooltip')" :aria-label="t('timeline.refresh')" :disabled="!hasCameras" @click="fetchRecordings()"><RefreshCw /></button>
+        </div>
+        <button v-if="activeRecording" ref="detailsTrigger" class="seg-summary-btn mono" type="button" :aria-expanded="detailsOpen" aria-controls="playback-details" :aria-label="t('timeline.segmentDetails')" @click="detailsOpen = !detailsOpen">
+          <span class="sdot" :class="{ done: isRecordingPlayable(activeRecording), rec: activeRecording.status === 'RECORDING' }"></span>
+          <b>#{{ activeRecording.id }}</b>
+          <span>{{ formatDateTime(activeRecording.started_at) }}</span>
+          <Info />
+        </button>
+        <div class="header-actions">
+          <button class="btn o" type="button" :disabled="!isPlayerReady" :title="t('timeline.captureSnapshot')" @click="captureSnapshot"><Camera /><span>{{ t('timeline.snapshotShort') }}</span></button>
+          <button class="btn p" type="button" :disabled="!activeRecording" :aria-label="t('timeline.downloadMp4')" @click="downloadVideo"><Download /><span>MP4</span></button>
+          <button class="btn o icon" type="button" :aria-expanded="railOpen" aria-controls="playback-rail" :aria-label="t('timeline.toggleRail')" :title="t('timeline.toggleRail')" @click="railOpen = !railOpen"><PanelRight /></button>
         </div>
 
-        <p v-if="filteredEvents.length === 0" class="empty-state">
-          {{ t('timeline.noEventsMatch') }}
-        </p>
+        <section v-if="activeRecording" v-show="detailsOpen" id="playback-details" class="info-popover" :aria-label="t('timeline.segmentDetails')">
+          <div class="pop-head">
+            <h2 class="mono">{{ t('timeline.segmentPrefix') }} #{{ activeRecording.id }}</h2>
+            <button class="btn o sm icon" type="button" :aria-label="t('timeline.closeDetails')" @click="closeDetails()"><X /></button>
+          </div>
+          <dl class="pop-dl">
+            <dt>{{ t('timeline.camera') }}</dt><dd>{{ currentCameraName }}</dd>
+            <dt>{{ t('timeline.recordedAt') }}</dt><dd>{{ formatDateTime(activeRecording.started_at) }}</dd>
+            <dt>{{ t('timeline.durationLabel') }}</dt><dd>{{ formatDuration(activeRecording.duration_sec) }}</dd>
+            <dt>{{ t('timeline.rawFile') }}</dt><dd>{{ formatBytes(activeRecording.raw_size_bytes) }}</dd>
+            <dt>{{ t('timeline.compressedFile') }}</dt><dd>{{ formatBytes(activeRecording.compressed_size_bytes) }}</dd>
+            <dt>{{ t('timeline.compressionRatio') }}</dt><dd>{{ compressionRatioStr }}</dd>
+            <dt>{{ t('timeline.vmafQuality') }}</dt><dd :style="{ color: vmafIndicatorColor }">{{ vmafScoreText }}</dd>
+            <dt>{{ t('timeline.nodeStatus') }}</dt><dd>{{ activeRecording.status }}</dd>
+          </dl>
+          <div class="seg detail-stream" role="group" :aria-label="t('timeline.streamModeLabel')">
+            <button type="button" :aria-pressed="streamMode === 'compressed'" :disabled="!isCurrentRecordingCompressed" @click="setStreamMode('compressed')">{{ t('timeline.streamModeCompressed') }}</button>
+            <button type="button" :aria-pressed="streamMode === 'raw'" :disabled="!isCurrentRecordingRawAvailable" @click="setStreamMode('raw')">{{ t('timeline.streamModeRaw') }}</button>
+          </div>
+        </section>
+      </header>
 
-        <div v-else class="event-scroll-list">
-          <button
-            v-for="ev in filteredEvents"
-            :key="ev.id"
-            class="event-card-row"
-            type="button"
-            @click="seekToEvent(ev)"
-          >
-            <div style="display: flex; align-items: center; gap: 10px;">
-              <span class="event-type-dot"></span>
-              <span style="font-weight: 700; font-size: 13.5px; color: var(--tx);">{{ ev.class_name }}</span>
-              <span class="pill iris mono" style="font-size: 11px;">
-                {{ (ev.confidence * 100).toFixed(0) }}%
-              </span>
+      <div class="viewport" ref="playerContainerRef">
+        <div class="video-frame">
+          <video
+            v-if="videoPlaybackUrl"
+            ref="playbackVideoRef"
+            class="video-el"
+            :style="timelineVideoStyle"
+            playsinline
+            preload="metadata"
+            :src="videoPlaybackUrl"
+            @timeupdate="onTimeUpdate"
+            @loadedmetadata="onLoadedMetadata"
+            @error="onVideoError"
+            @ended="onVideoEnded"
+            @play="isPlaying = true"
+            @pause="isPlaying = false"
+            @click="togglePlay"
+          ></video>
+          <div v-if="videoError" class="no-signal" role="status">
+            <div>
+              <b>{{ t('timeline.videoLoadFailed') }}</b>
+              <p>{{ videoError }}</p>
+              <button class="btn o sm retry" type="button" @click="retryPlayback">{{ t('timeline.retry') }}</button>
             </div>
-            <div class="mono" style="font-size: 12px; color: var(--mu);">
-              {{ formatTime(ev.detected_at, true) }} (+{{ getEventOffsetSec(ev) }}s)
+          </div>
+          <div v-else-if="!videoPlaybackUrl" class="no-signal" role="status">
+            <div>
+              <b>{{ !hasCameras ? t('timeline.emptyNoCameras') : isTicketLoading || isRecordingsLoading ? t('common.loading') : !hasRecordings ? t('timeline.emptyNoRecordings') : t('timeline.emptySelectSegment') }}</b>
+              <p v-if="!hasCameras">
+                {{ t('timeline.addCameraPrompt') }}
+                <router-link v-if="authStore.isAdmin" :to="{ name: 'configuration' }">{{ t('nav.configuration') }}</router-link>
+                <span v-else>{{ t('nav.configuration') }}</span>
+              </p>
             </div>
-          </button>
+          </div>
+          <button v-else-if="!isPlaying" class="big-play" type="button" :aria-label="t('timeline.play')" @click="togglePlay"><Play /></button>
         </div>
+      </div>
 
-        <div
-          v-if="eventsTotal > detectionEvents.length"
-          class="truncation-notice"
-          data-testid="events-truncation-notice"
-          role="status"
-        >
-          <span class="mono tabular-nums">
-            {{ t('timeline.eventsTruncatedNotice', { count: detectionEvents.length, total: eventsTotal }) }}
-          </span>
-          <button
-            type="button"
-            class="btn o s pagination-btn"
-            data-testid="events-load-more-btn"
-            :disabled="isLoadingMoreEvents"
-            @click="loadMoreEvents"
-          >
-            {{ isLoadingMoreEvents ? t('timeline.loadingMoreEvents') : t('timeline.loadMoreEvents') }}
-          </button>
-        </div>
-      </article>
-
-      <article class="card rv" style="--i:5;">
-        <div class="ch">
-          <span class="ico">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16" /></svg>
-          </span>
-          <div style="flex: 1;">
-            <h2>{{ t('timeline.segmentsList') }}</h2>
-            <p class="mono tabular-nums">{{ recordingsRangeText }}</p>
+      <div class="deck">
+        <div class="transport" role="group" :aria-label="t('timeline.playerTitle')">
+          <div class="jog">
+            <button class="btn o sm icon" type="button" :title="t('timeline.prevSegment')" :aria-label="t('timeline.prevSegment')" :disabled="!hasPreviousSegment" @click="playPreviousSegment"><SkipBack /></button>
+            <button class="btn o sm mono" type="button" :disabled="!isPlayerReady" @click="stepSeconds(-5)">-5s</button>
+            <button class="btn o sm mono" type="button" :disabled="!isPlayerReady" @click="stepSeconds(-1)">-1s</button>
+            <button class="btn p sm" type="button" :disabled="!isPlayerReady" @click="togglePlay">
+              <Pause v-if="isPlaying" /><Play v-else />
+              {{ isPlaying ? t('timeline.pauseAction') : t('timeline.play') }}
+            </button>
+            <button class="btn o sm mono" type="button" :disabled="!isPlayerReady" @click="stepSeconds(1)">+1s</button>
+            <button class="btn o sm mono" type="button" :disabled="!isPlayerReady" @click="stepSeconds(5)">+5s</button>
+            <button class="btn o sm icon" type="button" :title="t('timeline.nextSegment')" :aria-label="t('timeline.nextSegment')" :disabled="!hasNextSegment" @click="playNextSegment"><SkipForward /></button>
           </div>
 
-          <select class="sel mono" style="height: 34px; font-size: 12px;" v-model="recordingStatusFilter" :aria-label="t('timeline.segmentsList')">
+          <div class="time-readout mono">
+            <span class="wall">{{ playbackClock }}</span>
+            <span class="rel">{{ formatElapsedValueText }}</span>
+          </div>
+
+          <div class="deck-right">
+            <div class="seg" role="group" :aria-label="t('timeline.playbackRate')">
+              <button v-for="rate in [0.5, 1, 1.5, 2, 4]" :key="rate" type="button" :aria-pressed="playbackRate === rate" :disabled="!isPlayerReady" @click="setPlaybackRate(rate)">{{ rate }}×</button>
+            </div>
+            <button class="btn o sm" type="button" :aria-pressed="autoAdvance" :aria-label="t('timeline.autoAdvance')" :title="t('timeline.autoAdvanceTooltip')" @click="autoAdvance = !autoAdvance"><ArrowRight />{{ t('timeline.autoShort') }}</button>
+            <button class="btn o sm icon" type="button" :title="t('timeline.fullscreen')" :aria-label="t('timeline.fullscreen')" @click="toggleFullscreen"><Maximize /></button>
+          </div>
+        </div>
+
+        <div class="tl-wrap">
+          <div class="tl-track" :title="activityWindowsSource === 'unavailable' ? t('timeline.activityIndexUnavailable') : undefined" :style="{ '--progress': seekProgress + '%' }">
+            <div class="tl-fill"></div>
+            <i v-for="w in activityWindows" :key="w.start_offset_sec" class="activity-mark" :style="getActivityBarStyle(w)" aria-hidden="true"></i>
+            <div class="tl-head"></div>
+            <input class="seek-input" type="range" min="0" :max="effectiveDurationSec" step="any"
+              :value="currentTimeSec" :disabled="!isPlayerReady" :aria-label="t('timeline.seekTime')"
+              :aria-valuetext="formatElapsedValueText" @input="seekToTime(Number(($event.target as HTMLInputElement).value))" />
+          </div>
+          <div class="tl-axis mono" aria-hidden="true">
+            <span v-for="fraction in [0, .25, .5, .75, 1]" :key="fraction">{{ formatSeconds(effectiveDurationSec * fraction) }}</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <aside id="playback-rail" v-show="railOpen" class="rail-col" :aria-label="t('timeline.playbackRail')">
+      <section class="rail-card" aria-labelledby="playback-segments">
+        <header class="card-hd">
+          <h2 id="playback-segments">{{ t('timeline.segmentsShort') }} <span class="count-pill mono">{{ recordingsTotal }}</span></h2>
+          <select v-model="recordingStatusFilter" class="sel sm" @change="fetchRecordings(1)" :aria-label="t('timeline.allStatus')">
             <option value="ALL">{{ t('timeline.allStatus') }}</option>
             <option value="FINISHED">{{ t('timeline.statusFinished') }}</option>
+            <option value="COMPRESSED">{{ t('timeline.statusCompressed') }}</option>
             <option value="RECORDING">{{ t('timeline.statusRecording') }}</option>
           </select>
+        </header>
+        <div class="rail-filters">
+          <div class="day-chips" role="group" :aria-label="t('timeline.dateFromLabel')">
+            <button class="chip-btn" type="button" :aria-pressed="!recordingsFrom && !recordingsTo" @click="clearDateFilters">{{ t('timeline.allDates') }}</button>
+            <button v-for="day in quickDates" :key="day" class="chip-btn" type="button" :aria-pressed="recordingsFrom === day && recordingsTo === day" @click="selectDate(day)">{{ dateChipFormat.format(new Date(day)) }}</button>
+          </div>
+          <div class="filter-row">
+            <input v-model="recordingsFrom" type="date" class="sel sm mono" data-testid="recordings-from-input" :disabled="!hasCameras" :aria-label="t('timeline.dateFromLabel')" @change="onDateFilterChange" />
+            <input v-model="recordingsTo" type="date" class="sel sm mono" data-testid="recordings-to-input" :disabled="!hasCameras" :aria-label="t('timeline.dateToLabel')" @change="onDateFilterChange" />
+          </div>
         </div>
-
-        <div class="segment-filters">
-          <label class="date-field">
-            <span>{{ t('timeline.dateFromLabel') }}</span>
-            <input
-              v-model="recordingsFrom"
-              type="date"
-              class="sel mono date-input"
-              data-testid="recordings-from-input"
-              :aria-label="t('timeline.dateFromLabel')"
-              :disabled="!hasCameras"
-              @change="onDateFilterChange"
-            />
-          </label>
-          <label class="date-field">
-            <span>{{ t('timeline.dateToLabel') }}</span>
-            <input
-              v-model="recordingsTo"
-              type="date"
-              class="sel mono date-input"
-              data-testid="recordings-to-input"
-              :aria-label="t('timeline.dateToLabel')"
-              :disabled="!hasCameras"
-              @change="onDateFilterChange"
-            />
-          </label>
-          <button
-            v-if="recordingsFrom || recordingsTo"
-            type="button"
-            class="btn o s pagination-btn"
-            @click="clearDateFilters"
-          >
-            {{ t('timeline.clearDateFilter') }}
+        <div class="rail-list">
+          <p v-if="isRecordingsLoading" class="empty-state" role="status">{{ t('timeline.loadingRecordings') }}</p>
+          <div v-else-if="recordingsError" class="empty-state" role="status">
+            <p>{{ recordingsError }}</p>
+            <button class="btn o sm retry" type="button" @click="fetchRecordings()">{{ t('timeline.retry') }}</button>
+          </div>
+          <p v-else-if="!filteredRecordings.length" class="empty-state">{{ t('timeline.emptyNoRecordings') }}</p>
+          <button v-for="rec in isRecordingsLoading || recordingsError ? [] : filteredRecordings" :key="rec.id" class="seg-row segment-card-row" type="button" :aria-current="activeRecording?.id === rec.id ? 'true' : undefined" @click="selectRecording(rec)">
+            <span class="row-top">
+              <span class="row-time"><i class="dot-sm" :class="{ done: isRecordingPlayable(rec), rec: rec.status === 'RECORDING' }"></i>{{ formatDateTime(rec.started_at) }}</span>
+              <span class="dur-tag mono">{{ formatDuration(rec.duration_sec) }}</span>
+            </span>
+            <span class="row-sub mono">
+              <span>#{{ rec.id }} · {{ rec.status }}</span>
+              <span>{{ formatBytes(rec.compressed_size_bytes || rec.raw_size_bytes) }}</span>
+            </span>
           </button>
         </div>
+        <footer class="rail-foot">
+          <button type="button" class="btn o sm" data-testid="segments-prev-btn" :disabled="recordingsPage <= 1 || isRecordingsLoading" @click="goToRecordingsPage(recordingsPage - 1)">{{ t('timeline.prevPage') }}</button>
+          <span class="mono">{{ t('timeline.pageIndicator', { page: recordingsPage, totalPages: totalRecordingsPages }) }}</span>
+          <button type="button" class="btn o sm" data-testid="segments-next-btn" :disabled="recordingsPage >= totalRecordingsPages || isRecordingsLoading" @click="goToRecordingsPage(recordingsPage + 1)">{{ t('timeline.nextPage') }}</button>
+        </footer>
+      </section>
 
-        <div v-if="isRecordingsLoading" class="empty-state">
-          {{ t('timeline.loadingRecordings') }}
+      <section class="rail-card" aria-labelledby="playback-events">
+        <header class="card-hd">
+          <h2 id="playback-events">{{ t('timeline.eventsShort') }} <span class="count-pill mono">{{ filteredEvents.length }}</span></h2>
+          <select v-model="minConfidence" class="sel sm mono" :aria-label="t('timeline.allConfidence')">
+            <option :value="0">{{ t('timeline.confidenceShort') }}</option>
+            <option :value="0.4">≥ 40%</option>
+            <option :value="0.6">≥ 60%</option>
+            <option :value="0.8">≥ 80%</option>
+          </select>
+        </header>
+        <div class="rail-filters">
+          <div class="day-chips" role="group" :aria-label="t('timeline.eventCategories')">
+            <button v-for="[cat, label] in eventCategories" :key="cat" class="chip-btn" type="button" :aria-pressed="selectedEventFilter === cat" @click="selectedEventFilter = cat">{{ t(label) }}</button>
+          </div>
         </div>
-        <div v-else-if="recordingsError" class="empty-state error-state" style="text-align: center; padding: 16px;">
-          <p style="margin-bottom: 8px; color: var(--crit);">{{ recordingsError }}</p>
-          <button class="btn s o pagination-btn" type="button" @click="() => fetchRecordings()">
-            {{ t('timeline.retry') }}
+        <div class="rail-list">
+          <p v-if="!filteredEvents.length" class="empty-state">{{ t('timeline.noEventsMatch') }}</p>
+          <button v-for="ev in filteredEvents" :key="ev.id" class="evt-row event-card-row" type="button" @click="seekToEvent(ev)">
+            <span class="row-top">
+              <span class="row-time"><i class="dot-sm evt"></i>{{ ev.class_name }}</span>
+              <span class="dur-tag iris mono">{{ (ev.confidence * 100).toFixed(0) }}%</span>
+            </span>
+            <span class="row-sub mono"><span>{{ formatTime(ev.detected_at, true) }}</span><span>+{{ getEventOffsetSec(ev) }}s</span></span>
           </button>
         </div>
-        <p v-else-if="filteredRecordings.length === 0" class="empty-state">
-          {{ t('timeline.emptyNoRecordings') }}
-        </p>
-        <div v-else class="segment-scroll-list">
-          <button
-            v-for="rec in filteredRecordings"
-            :key="rec.id"
-            class="segment-card-row"
-            :class="{ active: activeRecording?.id === rec.id }"
-            type="button"
-            @click="selectRecording(rec)"
-          >
-            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
-              <div style="display: flex; align-items: center; gap: 8px;">
-                <i
-                  class="segment-dot"
-                  :class="{ live: rec.status === 'RECORDING', done: isRecordingPlayable(rec) }"
-                ></i>
-                <span style="font-weight: 700; font-size: 13.5px;">{{ t('timeline.segmentPrefix') }} #{{ rec.id }}</span>
-              </div>
-              <span class="pill mono" style="font-size: 11px;">
-                {{ rec.status === 'RECORDING' ? t('timeline.statusRecordingText') : formatDuration(rec.duration_sec) }}
-              </span>
-            </div>
-
-            <div style="font-size: 12px; color: var(--mu); margin: 4px 0;">
-              {{ formatDateTime(rec.started_at) }}
-            </div>
-
-            <div class="mono" style="display: flex; justify-content: space-between; font-size: 11.5px; color: var(--mu);">
-              <span>{{ t('timeline.rawPrefix') }}: <b>{{ formatBytes(rec.raw_size_bytes) }}</b></span>
-              <span>
-                {{ rec.compressed_size_bytes ? `${t('timeline.compPrefix')}: ${formatBytes(rec.compressed_size_bytes)}` : t('timeline.notCompressed') }}
-              </span>
-            </div>
-          </button>
-        </div>
-
-        <div v-if="recordingsTotal > recordingsPageSize || recordingsPage > 1" class="pagination-bar">
-          <button
-            type="button"
-            class="btn o s pagination-btn"
-            data-testid="segments-prev-btn"
-            :disabled="recordingsPage <= 1 || isRecordingsLoading"
-            @click="goToRecordingsPage(recordingsPage - 1)"
-          >
-            {{ t('timeline.prevPage') }}
-          </button>
-          <span class="mono tabular-nums page-indicator">
-            {{ t('timeline.pageIndicator', { page: recordingsPage, totalPages: totalRecordingsPages }) }}
-          </span>
-          <button
-            type="button"
-            class="btn o s pagination-btn"
-            data-testid="segments-next-btn"
-            :disabled="recordingsPage >= totalRecordingsPages || isRecordingsLoading"
-            @click="goToRecordingsPage(recordingsPage + 1)"
-          >
-            {{ t('timeline.nextPage') }}
-          </button>
-        </div>
-      </article>
-    </section>
+        <footer v-if="eventsTotal > detectionEvents.length" class="rail-foot" data-testid="events-truncation-notice" role="status">
+          <span>{{ t('timeline.eventsTruncatedNotice', { count: detectionEvents.length, total: eventsTotal }) }}</span>
+          <button type="button" class="btn o sm" data-testid="events-load-more-btn" :disabled="isLoadingMoreEvents" @click="loadMoreEvents">{{ isLoadingMoreEvents ? t('timeline.loadingMoreEvents') : t('timeline.loadMoreEvents') }}</button>
+        </footer>
+      </section>
+    </aside>
   </div>
 </template>
 
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, nextTick } from "vue";
+import { ArrowRight, Camera, Download, Info, Maximize, PanelRight, Pause, Play, RefreshCw, SkipBack, SkipForward, X } from "lucide-vue-next";
 import { useCamerasStore } from "../stores/cameras.js";
 import { useAuthStore } from "../stores/auth.js";
 import { useConfigStore } from "../stores/config.js";
@@ -644,8 +228,8 @@ import { useMediaTicket } from "../modules/media/useMediaTicket.js";
 import { useDateTimeFormat } from "../modules/datetime/useDateTimeFormat.js";
 import { useSystemConfig } from "../modules/config/useSystemConfig.js";
 
-const { t } = useI18n();
-const { liveServerClock, formatDateTime, formatTime } = useDateTimeFormat();
+const { t, locale } = useI18n();
+const { formatDateTime, formatTime } = useDateTimeFormat();
 const { uiPublic } = useSystemConfig();
 const { acquirePlaybackStream, acquireDownloadUrl, cancelPendingPlayback } = useMediaTicket();
 
@@ -655,7 +239,22 @@ const configStore = useConfigStore();
 
 const playbackVideoRef = ref<HTMLVideoElement | null>(null);
 const playerContainerRef = ref<HTMLElement | null>(null);
-const timelineTrackRef = ref<HTMLElement | null>(null);
+const headerRef = ref<HTMLElement | null>(null);
+const detailsTrigger = ref<HTMLButtonElement | null>(null);
+const detailsOpen = ref(false);
+const railOpen = ref(true);
+
+const closeDetails = () => {
+  if (!detailsOpen.value) return;
+  detailsOpen.value = false;
+  detailsTrigger.value?.focus();
+};
+
+const onOutsideDetails = (event: PointerEvent) => {
+  if (detailsOpen.value && !headerRef.value?.contains(event.target as Node)) {
+    detailsOpen.value = false;
+  }
+};
 
 const selectedCamId = ref<number>(0);
 const streamMode = ref<"raw" | "compressed">("raw");
@@ -679,7 +278,12 @@ const selectedEventFilter = ref<string>("semua");
 const minConfidence = ref<number>(0);
 const recordingStatusFilter = ref<string>("ALL");
 
-let isScrubbing = false;
+const eventCategories = [
+  ["semua", "timeline.filterAll"],
+  ["person", "timeline.personShort"],
+  ["vehicle", "timeline.vehicleShort"],
+  ["pet", "timeline.petShort"],
+] as const;
 
 const isRecordingCompressed = (rec: any): boolean => {
   if (!rec) return false;
@@ -701,11 +305,6 @@ const getRecordingAgeHours = (rec: any): number => {
 
 const isCurrentRecordingCompressed = computed(() => isRecordingCompressed(activeRecording.value));
 const isCurrentRecordingRawAvailable = computed(() => isRecordingRawAvailable(activeRecording.value));
-
-const snapshotExtLabel = computed(() => {
-  const fmt = uiPublic.value.snapshotFormat || "jpeg";
-  return fmt === "png" ? "PNG" : fmt === "webp" ? "WEBP" : "JPG";
-});
 
 const vmafGatePass = computed(() => {
   const gate = activeRecording.value?.quality_gate_met;
@@ -761,34 +360,18 @@ const timelineVideoStyle = computed(() => {
 const isPlayerReady = computed(() => Boolean(videoPlaybackUrl.value));
 
 const effectiveDurationSec = computed(() =>
-  Math.max(20, Number(videoDurationSec.value || activeRecording.value?.duration_sec || 60))
+  Math.max(0, Number(videoDurationSec.value || activeRecording.value?.duration_sec || 0))
 );
 
-const currentFileSizeBytes = computed(() => {
-  if (!activeRecording.value) return 0;
-  if (streamMode.value === "compressed" && activeRecording.value.compressed_size_bytes) {
-    return activeRecording.value.compressed_size_bytes;
-  }
-  return activeRecording.value.raw_size_bytes || 0;
-});
-
-const rawRatioPct = computed(() => {
-  const raw = Number(activeRecording.value?.raw_size_bytes || 0);
-  const comp = isCurrentRecordingCompressed.value
-    ? Number(activeRecording.value?.compressed_size_bytes || 0)
-    : 0;
-  if (raw <= 0 && comp <= 0) return 0;
-  const maxBytes = Math.max(raw, comp, 1);
-  return Number(((raw / maxBytes) * 100).toFixed(1));
-});
-
-const compRatioPct = computed(() => {
-  if (!isCurrentRecordingCompressed.value) return 0;
-  const raw = Number(activeRecording.value?.raw_size_bytes || 0);
-  const comp = Number(activeRecording.value?.compressed_size_bytes || 0);
-  if (comp <= 0) return 0;
-  const maxBytes = Math.max(raw, comp, 1);
-  return Number(((comp / maxBytes) * 100).toFixed(1));
+const seekProgress = computed(() =>
+  effectiveDurationSec.value > 0
+    ? Math.min(100, (currentTimeSec.value / effectiveDurationSec.value) * 100)
+    : 0
+);
+const playbackClock = computed(() => {
+  if (!activeRecording.value) return "—";
+  const startedAt = Date.parse(activeRecording.value.started_at);
+  return Number.isFinite(startedAt) ? formatTime(new Date(startedAt + currentTimeSec.value * 1000), true) : "—";
 });
 
 const compressionRatioStr = computed(() => {
@@ -806,8 +389,8 @@ const filteredRecordings = computed(() => {
   if (recordingStatusFilter.value === "FINISHED") {
     return recordings.value.filter((r) => isRecordingPlayable(r));
   }
-  if (recordingStatusFilter.value === "RECORDING") {
-    return recordings.value.filter((r) => r.status === "RECORDING");
+  if (recordingStatusFilter.value === "COMPRESSED") {
+    return recordings.value.filter((r) => isRecordingCompressed(r));
   }
   return recordings.value;
 });
@@ -956,44 +539,6 @@ const toggleFullscreen = () => {
   }
 };
 
-const seekFromPointer = (target: HTMLElement, clientX: number) => {
-  if (!playbackVideoRef.value) return;
-  const rect = target.getBoundingClientRect();
-  if (rect.width <= 0) return;
-  const percent = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-  const targetTime = percent * effectiveDurationSec.value;
-  playbackVideoRef.value.currentTime = targetTime;
-  currentTimeSec.value = targetTime;
-};
-
-const onScrubPointerDown = (e: PointerEvent) => {
-  const target = e.currentTarget as HTMLElement | null;
-  if (!target || !playbackVideoRef.value) return;
-  isScrubbing = true;
-  try {
-    target.setPointerCapture(e.pointerId);
-  } catch {}
-  seekFromPointer(target, e.clientX);
-};
-
-const onScrubPointerMove = (e: PointerEvent) => {
-  if (!isScrubbing) return;
-  const target = e.currentTarget as HTMLElement | null;
-  if (!target) return;
-  seekFromPointer(target, e.clientX);
-};
-
-const onScrubPointerUp = (e: PointerEvent) => {
-  if (!isScrubbing) return;
-  isScrubbing = false;
-  const target = e.currentTarget as HTMLElement | null;
-  if (target) {
-    try {
-      target.releasePointerCapture(e.pointerId);
-    } catch {}
-  }
-};
-
 const captureSnapshot = () => {
   const video = playbackVideoRef.value;
   if (!video) return;
@@ -1127,7 +672,7 @@ const setStreamMode = async (mode: "raw" | "compressed") => {
 };
 
 const onTimeUpdate = () => {
-  if (playbackVideoRef.value && !isScrubbing) {
+  if (playbackVideoRef.value) {
     currentTimeSec.value = playbackVideoRef.value.currentTime;
   }
 };
@@ -1135,7 +680,9 @@ const onTimeUpdate = () => {
 const onLoadedMetadata = () => {
   if (playbackVideoRef.value) {
     videoDurationSec.value =
-      playbackVideoRef.value.duration || activeRecording.value?.duration_sec || 60;
+      Number.isFinite(playbackVideoRef.value.duration)
+        ? playbackVideoRef.value.duration
+        : (activeRecording.value?.duration_sec || 0);
     playbackVideoRef.value.playbackRate = playbackRate.value;
     videoError.value = null;
     if (pendingAutoplay.value) {
@@ -1196,6 +743,18 @@ const recordingsPage = ref<number>(1);
 const recordingsPageSize = ref<number>(100);
 const recordingsFrom = ref<string>("");
 const recordingsTo = ref<string>("");
+const quickDates = ref<string[]>([]);
+const dateChipFormat = computed(() => new Intl.DateTimeFormat(locale.value, {
+  day: "numeric",
+  month: "short",
+  timeZone: "UTC",
+}));
+
+const selectDate = (day: string) => {
+  recordingsFrom.value = day;
+  recordingsTo.value = day;
+  onDateFilterChange();
+};
 const eventsTotal = ref<number>(0);
 const eventsPage = ref<number>(1);
 const isLoadingMoreEvents = ref<boolean>(false);
@@ -1203,27 +762,6 @@ const isLoadingMoreEvents = ref<boolean>(false);
 const totalRecordingsPages = computed(() =>
   Math.max(1, Math.ceil(recordingsTotal.value / Math.max(1, recordingsPageSize.value)))
 );
-
-const recordingsStartIndex = computed(() => {
-  if (recordings.value.length === 0 || recordingsTotal.value === 0) return 0;
-  return (recordingsPage.value - 1) * recordingsPageSize.value + 1;
-});
-
-const recordingsEndIndex = computed(() => {
-  if (recordings.value.length === 0 || recordingsTotal.value === 0) return 0;
-  return Math.min(recordingsTotal.value, recordingsStartIndex.value + recordings.value.length - 1);
-});
-
-const recordingsRangeText = computed(() => {
-  if (recordingsTotal.value > 0 && recordings.value.length > 0) {
-    return t("timeline.segmentsRange", {
-      start: recordingsStartIndex.value,
-      end: recordingsEndIndex.value,
-      total: recordingsTotal.value,
-    });
-  }
-  return t("timeline.segmentsAvailable", { count: filteredRecordings.value.length });
-});
 
 function toIsoBoundary(dateStr: string, endOfDay: boolean): string | null {
   const trimmed = dateStr.trim();
@@ -1279,6 +817,8 @@ const fetchRecordings = async (targetPage?: number) => {
     const toIso = toIsoBoundary(recordingsTo.value, true);
     if (fromIso) params.set("from", fromIso);
     if (toIso) params.set("to", toIso);
+    if (recordingStatusFilter.value === "COMPRESSED") params.set("status", "COMPLETED");
+    if (recordingStatusFilter.value === "RECORDING") params.set("status", "RECORDING");
 
     const res = await apiFetch(`/api/recordings?${params.toString()}`, {
       signal: abortCtrl.signal,
@@ -1289,6 +829,12 @@ const fetchRecordings = async (targetPage?: number) => {
       const data = await res.json();
       if (currentSeq !== recordingsFetchSeq || selectedCamId.value !== camId) return;
       recordings.value = data.recordings || [];
+      if (!fromIso && !toIso && pageToFetch === 1 && recordingStatusFilter.value === "ALL") {
+        const days = recordings.value.map((rec) => new Date(rec.started_at))
+          .filter((date) => Number.isFinite(date.getTime()))
+          .map((date) => date.toISOString().slice(0, 10));
+        quickDates.value = [...new Set(days)].slice(0, 2);
+      }
       recordingsTotal.value = Number(data.total ?? recordings.value.length);
       recordingsPage.value = Number(data.page ?? pageToFetch);
       if (data.limit) recordingsPageSize.value = Number(data.limit);
@@ -1311,6 +857,8 @@ const fetchRecordings = async (targetPage?: number) => {
       } else {
         activeRecording.value = null;
         videoPlaybackUrl.value = "";
+        currentTimeSec.value = 0;
+        videoDurationSec.value = 0;
         activityWindows.value = [];
         detectionEvents.value = [];
         eventsTotal.value = 0;
@@ -1358,9 +906,11 @@ const selectRecording = async (rec: any) => {
   cancelPendingPlayback();
   videoPlaybackUrl.value = "";
   activeRecording.value = rec;
+  activityWindows.value = [];
+  activityWindowsSource.value = "indexed";
   videoError.value = null;
   currentTimeSec.value = 0;
-  videoDurationSec.value = rec.duration_sec || 60;
+  videoDurationSec.value = rec.duration_sec || 0;
   detectionEvents.value = [];
   eventsTotal.value = 0;
   eventsPage.value = 1;
@@ -1492,6 +1042,11 @@ const seekToEvent = (ev: any) => {
 };
 
 const onCameraChange = () => {
+  detailsOpen.value = false;
+  quickDates.value = [];
+  activityWindows.value = [];
+  currentTimeSec.value = 0;
+  videoDurationSec.value = 0;
   cancelPendingPlayback();
   if (recordingDetailAbortController) {
     recordingDetailAbortController.abort();
@@ -1536,6 +1091,7 @@ const onGlobalKeydown = (e: KeyboardEvent) => {
 
 onMounted(() => {
   window.addEventListener("keydown", onGlobalKeydown);
+  document.addEventListener("pointerdown", onOutsideDetails);
   if (authStore.isAdmin) {
     configStore.fetchConfig().catch(() => {});
   }
@@ -1561,457 +1117,511 @@ onUnmounted(() => {
     recordingDetailAbortController.abort();
     recordingDetailAbortController = null;
   }
+  document.removeEventListener("pointerdown", onOutsideDetails);
   window.removeEventListener("keydown", onGlobalKeydown);
 });
 </script>
 
 <style scoped>
-.timeline-view {
-  min-width: 0;
-  width: 100%;
-  padding: 24px clamp(16px, 2vw, 32px) 48px;
+.workstation {
+  --well-hover: color-mix(in srgb, var(--tx) 10%, var(--glass));
+  --iris-soft: color-mix(in srgb, var(--iris) 14%, var(--glass));
+  --good-soft: color-mix(in srgb, var(--good) 12%, var(--glass));
 }
 
-.cam-bar {
-  margin-bottom: 16px;
-  padding: 12px 18px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 12px;
+.btn {
+  height: 36px; padding: 0 14px; border-radius: 999px;
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+  font-size: var(--fs-sm); font-weight: 600; white-space: nowrap;
+  transition: background-color .14s, color .14s, box-shadow .14s, transform .1s;
 }
-
-.cam-bar-info {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.cam-title {
-  display: block;
-  font-size: 15px;
-  font-weight: 700;
-  color: var(--tx);
-}
-
-.cam-bar-actions {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
+.btn:active:not(:disabled) { transform: scale(.97); }
+.btn svg { width: 16px; height: 16px; }
+.btn.p { background: var(--ink); color: var(--oi); }
+.btn.p:hover:not(:disabled) { opacity: .9; }
+.btn.o { background: var(--glass2); color: var(--tx); box-shadow: inset 0 0 0 1px var(--line); }
+.btn.o:hover:not(:disabled) { background: var(--well-hover); }
+.btn.icon { width: 36px; padding: 0; }
+.btn.sm { height: 32px; padding: 0 11px; font-size: 12.5px; }
+.btn.sm.icon { width: 32px; padding: 0; }
+.btn[aria-pressed="true"].o,
+.btn[aria-expanded="true"].o {
+  background: var(--iris-soft);
+  color: var(--iris);
+  box-shadow: inset 0 0 0 1px var(--iris);
 }
 
 .sel {
-  height: 40px;
-  padding: 0 12px;
-  border-radius: 999px;
+  appearance: none;
+  height: 36px;
+  padding: 0 30px 0 12px;
+  border-radius: 10px;
   border: 1px solid var(--line);
-  background: var(--glass2);
+  background: var(--raised) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none'%3E%3Cpath d='m4 6 4 4 4-4' stroke='%238c8c85' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 9px center / 15px;
   color: var(--tx);
-  font-weight: 600;
   font-size: var(--fs-sm);
-  outline: none;
+  font-weight: 600;
   cursor: pointer;
+  min-width: 0;
+  max-width: 100%;
+  transition: border-color .14s, background-color .14s;
+}
+.sel:hover:not(:disabled) { border-color: var(--mu); }
+.sel.sm { height: 32px; font-size: 12px; padding: 0 26px 0 10px; border-radius: 9px; }
+input[type="date"].sel {
+  background-image: none;
+  padding: 0 10px;
 }
 
-.sel:focus-visible {
-  border-color: var(--iris);
-}
-
-.acts {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-  margin: 16px 0;
-}
-
-.ratio-bars {
-  display: grid;
-  gap: 8px;
-}
-
-.ratio-row {
-  display: grid;
-  grid-template-columns: 56px 1fr;
-  align-items: center;
-  gap: 10px;
-  font-size: 12px;
-  color: var(--mu);
-}
-
-.player-wrapper {
-  position: relative;
-  width: 100%;
-  aspect-ratio: 16 / 9;
-  background: #000;
-  border-radius: 18px;
-  overflow: hidden;
-  border: 1px solid var(--line);
-}
-
-.video-el {
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-  display: block;
-  cursor: pointer;
-}
-
-.video-empty-state {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #a8a8a2;
-  font-size: 13px;
-  text-align: center;
-  padding: 24px;
-}
-
-.player-chip {
-  position: absolute;
-  top: 14px;
-  left: 14px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 14px;
+.seg {
+  display: inline-flex;
+  background: var(--well);
   border-radius: 999px;
-  background: #141413;
-  color: #f7f7f5;
-  font-size: 11px;
-  pointer-events: none;
-  border: 1px solid rgba(255, 255, 255, 0.16);
+  padding: 3px;
+  gap: 2px;
+}
+.seg button {
+  height: 30px; padding: 0 11px; border-radius: 999px;
+  font-size: 12.5px; font-weight: 600; color: var(--mu); white-space: nowrap;
+  transition: background-color .14s, color .14s;
+}
+.seg button:hover:not(:disabled):not([aria-pressed="true"]) { color: var(--tx); }
+.seg button[aria-pressed="true"] {
+  background: var(--raised);
+  color: var(--tx);
+  box-shadow: 0 1px 3px #00000024, 0 0 0 1px var(--rim);
 }
 
-.player-beacon {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: #a8a8a2;
-}
 
-.player-chip.on .player-beacon {
-  background: #4cc380;
-}
-
-.big-play-btn {
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  width: 68px;
-  height: 68px;
-  border-radius: 50%;
-  background: #f7f7f5;
-  color: #111111;
+.workstation {
+  flex: 1;
+  min-height: 570px;
+  height: 100%;
+  padding: 12px;
   display: grid;
-  place-items: center;
-  border: 1px solid rgba(0, 0, 0, 0.15);
-  cursor: pointer;
+  grid-template-columns: minmax(0, 1fr) 336px;
+  gap: 12px;
+  min-width: 0;
 }
-
-.big-play-btn svg {
-  width: 30px;
-  height: 30px;
-  margin-left: 3px;
+.workstation.rail-hidden {
+  grid-template-columns: minmax(0, 1fr);
 }
+.workstation.rail-hidden .rail-col { display: none; }
 
-.video-error-overlay {
-  position: absolute;
-  inset: 0;
-  background: #121211;
+
+.stage-col {
   display: flex;
   flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  min-height: 0;
+}
+
+
+.cam-header {
+  background: var(--glass);
+  box-shadow: 0 0 0 1px var(--rim), var(--sh);
+  border-radius: 18px;
+  padding: 8px 12px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+  position: relative;
+  z-index: 15;
+}
+
+.cam-select-wrap {
+  display: flex; align-items: center; gap: 6px;
+  min-width: 0;
+}
+
+.seg-summary-btn {
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: var(--well);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--mu);
+  transition: background-color .14s, color .14s;
+}
+.seg-summary-btn:hover { background: var(--well-hover); color: var(--tx); }
+.seg-summary-btn b { color: var(--tx); font-weight: 700; }
+.seg-summary-btn .sdot {
+  width: 7px; height: 7px; border-radius: 50%; background: var(--mu);
+}
+.seg-summary-btn .sdot.done { background: var(--good); }
+.seg-summary-btn .sdot.rec { background: var(--crit); }
+
+
+.header-actions {
+  margin-inline-start: auto;
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+}
+
+
+.info-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 12px;
+  width: min(332px, calc(100vw - 32px));
+  background: var(--glass2);
+  border: 1px solid var(--rim);
+  border-radius: 18px;
+  padding: 14px 16px;
+  box-shadow: 0 18px 44px -10px #00000066;
+  z-index: 40;
+}
+.info-popover[hidden] { display: none; }
+.pop-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding-bottom: 10px; margin-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+.pop-head h2 { font-size: 14px; font-weight: 700; }
+.pop-dl {
+  display: grid; grid-template-columns: auto 1fr; gap: 7px 14px;
+  font-size: 12.5px;
+}
+.pop-dl dt { color: var(--mu); }
+.pop-dl dd { text-align: right; font-weight: 600; color: var(--tx); }
+
+
+.viewport {
+  flex: 1;
+  min-height: 220px;
+  background: #050505;
+  border-radius: 20px;
+  box-shadow: 0 0 0 1px var(--rim);
+  position: relative;
+  overflow: hidden;
+  display: flex;
   align-items: center;
   justify-content: center;
-  padding: 24px;
-  text-align: center;
 }
 
-.player-scrub {
-  position: absolute;
-  bottom: 0;
-  left: 0;
-  right: 0;
-  min-height: 36px;
-  display: flex;
-  align-items: flex-end;
-  cursor: pointer;
-  touch-action: none;
-}
-
-.scrub-rail {
+.video-frame {
   width: 100%;
-  height: 8px;
-  background: rgba(255, 255, 255, 0.24);
-  transition: height 0.15s ease;
-}
-
-.player-scrub:hover .scrub-rail {
-  height: 11px;
-}
-
-.scrub-fill {
   height: 100%;
-  background: #6aa6ee;
-  border-radius: 0 4px 4px 0;
+  max-width: 100%;
+  max-height: 100%;
+  aspect-ratio: 16 / 9;
+  position: relative;
+  overflow: hidden;
+  background: #000;
+  cursor: pointer;
 }
 
-.bardeck-controls {
+.video-el { position: absolute; inset: 0; display: block; cursor: pointer; }
+
+.big-play {
+  position: absolute;
+  top: 50%; left: 50%; transform: translate(-50%, -50%);
+  width: 64px; height: 64px; border-radius: 50%;
+  background: #f7f7f5; color: #111;
+  border: 1px solid #00000026;
+  box-shadow: 0 10px 30px #00000066;
+  display: grid; place-items: center;
+  z-index: 5;
+  transition: transform .14s var(--ease), opacity .14s;
+}
+.big-play:hover { transform: translate(-50%, -50%) scale(1.06); background: #fff; }
+.big-play svg { width: 26px; height: 26px; margin-left: 3px; fill: currentColor; stroke: none; }
+
+.no-signal {
+  position: absolute; inset: 0; z-index: 3;
+  background: #080808;
+  display: grid; place-items: center; text-align: center; padding: 20px;
+  color: #a8a8a2;
+}
+.no-signal[hidden] { display: none; }
+.no-signal b { display: block; color: #f2f2ee; font-size: 15px; margin-bottom: 4px; }
+
+
+.deck {
+  background: var(--glass);
+  box-shadow: 0 0 0 1px var(--rim), var(--sh);
+  border-radius: 20px;
+  padding: 12px 16px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.transport {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   flex-wrap: wrap;
-  padding-top: 12px;
-  margin-top: 12px;
+}
+
+.jog {
+  display: flex; align-items: center; gap: 5px; flex-wrap: wrap;
+}
+
+.time-readout {
+  display: inline-flex; align-items: baseline; gap: 8px;
+  font-size: 13px;
+}
+.time-readout .wall { font-size: 15px; font-weight: 700; color: var(--tx); }
+.time-readout .rel { font-size: 12px; color: var(--mu); }
+
+.deck-right {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+}
+
+
+.tl-wrap {
+  display: flex; flex-direction: column; gap: 6px;
+  padding-top: 8px;
   border-top: 1px solid var(--line);
 }
 
-.grp-jog {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.ribbon-legend {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  font-size: 12px;
-  color: var(--mu);
-}
-
-.ribbon-legend span {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-
-.ribbon-legend i {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  display: inline-block;
-}
-
-.band-track {
+.tl-track {
   position: relative;
-  height: 68px;
+  height: 36px;
+  border-radius: 10px;
   background: var(--well);
-  border-radius: 12px;
-  overflow: hidden;
-  display: flex;
-  align-items: center;
+  border: 1px solid var(--line);
   cursor: pointer;
   touch-action: none;
-  border: 1px solid var(--line);
-  margin-top: 6px;
+  user-select: none;
+  overflow: hidden;
 }
+.tl-track:hover { border-color: var(--mu); }
 
-.band-bar {
+.tl-fill {
   position: absolute;
-  bottom: 0;
-  border-radius: 2px 2px 0 0;
+  left: 0; top: 0; bottom: 0;
+  width: var(--progress);
+  background: var(--iris-soft);
+  border-right: 2px solid var(--iris);
   pointer-events: none;
 }
 
-.empty-band {
-  width: 100%;
-  text-align: center;
-  color: var(--mu);
-  font-size: 12px;
-  padding: 0 12px;
-}
-
-.playhead-line {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  width: 2px;
+.tl-head {
+  position: absolute; top: 0; bottom: 0; width: 2px; left: var(--progress);
   background: var(--tx);
   pointer-events: none;
   z-index: 5;
 }
-
-.ax {
-  display: flex;
-  justify-content: space-between;
-  color: var(--fa);
-  font-size: 12px;
-  margin-top: 8px;
+.tl-head::before {
+  content: "";
+  position: absolute; top: 0; left: -4px;
+  width: 10px; height: 6px;
+  background: var(--tx);
+  clip-path: polygon(0 0, 100% 0, 50% 100%);
 }
 
-.event-scroll-list,
-.segment-scroll-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  max-height: 280px;
-  overflow-y: auto;
-  scrollbar-width: thin;
-  padding-right: 4px;
+
+.tl-axis {
+  display: flex; justify-content: space-between;
+  font-size: 11px; color: var(--fa);
+  padding: 0 2px;
 }
 
-.event-card-row,
-.segment-card-row {
-  display: flex;
-  flex-direction: column;
-  padding: 10px 14px;
-  border-radius: 12px;
-  background: var(--glass2);
-  border: 1px solid var(--line);
-  text-align: left;
-  cursor: pointer;
-  transition: background-color 0.15s ease, border-color 0.15s ease;
-  width: 100%;
-}
 
-.event-card-row {
-  flex-direction: row;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.event-card-row:hover,
-.segment-card-row:hover {
-  background: var(--well);
-  border-color: var(--iris);
-}
-
-.segment-card-row.active {
-  background: var(--raised);
-  border-color: var(--iris);
-}
-
-.event-type-dot,
-.segment-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--mu);
-}
-
-.event-type-dot {
-  background: var(--iris);
-}
-
-.segment-dot.live {
-  background: var(--warn);
-}
-
-.segment-dot.done {
-  background: var(--good);
-}
-
-.empty-state {
-  padding: 24px;
-  text-align: center;
-  color: var(--mu);
-  font-size: 13px;
-}
-
-.empty-banner {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  margin-bottom: 16px;
-  padding: 14px 18px;
-  border-radius: 16px;
-  background: var(--well);
-  border: 1px solid var(--line);
-  color: var(--tx);
-}
-
-.empty-banner svg {
-  width: 26px;
-  height: 26px;
-  flex-shrink: 0;
-  fill: none;
-  stroke: var(--mu);
-  stroke-width: 1.8;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
-.empty-banner b {
-  display: block;
-  font-size: 14px;
-}
-
-.empty-banner p {
-  margin: 2px 0 0;
-  font-size: 12.5px;
-  color: var(--mu);
-}
-
-.empty-banner a {
-  color: var(--iris);
-  font-weight: 700;
-  text-decoration: underline;
-  text-underline-offset: 2px;
-}
-
-.truncation-notice {
-  margin-top: 10px;
-  padding: 10px 12px;
-  border-radius: 12px;
-  border: 1px solid var(--line);
-  background: var(--raised);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  font-size: var(--fs-xs);
-  color: var(--mu);
-}
-
-.segment-filters {
-  display: flex;
-  align-items: flex-end;
-  gap: 10px;
-  flex-wrap: wrap;
-  margin-bottom: 12px;
-}
-
-.date-field {
+.rail-col {
   display: grid;
-  gap: 4px;
-  font-size: var(--fs-xs);
-  font-weight: 600;
-  color: var(--mu);
+  grid-template-rows: minmax(0, 1.55fr) minmax(200px, 0.85fr);
+  gap: 10px;
+  min-height: 0;
+  overflow: hidden;
 }
 
-.date-input {
-  min-height: 44px;
-  border-radius: 12px;
-  padding: 0 10px;
-  font-size: var(--fs-xs);
+.rail-card {
+  background: var(--glass);
+  box-shadow: 0 0 0 1px var(--rim), var(--sh);
+  border-radius: 20px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
 }
 
-.pagination-bar {
-  margin-top: 12px;
-  padding-top: 12px;
-  border-top: 1px solid var(--line);
+.card-hd {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  flex-wrap: wrap;
+  flex-shrink: 0;
 }
-
-.page-indicator {
-  font-size: var(--fs-xs);
+.card-hd h2 {
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: -.01em;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.count-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--well);
   color: var(--mu);
 }
 
-.pagination-btn {
-  min-height: 44px;
-  min-width: 44px;
+.rail-filters {
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--line);
+  display: grid;
+  gap: 7px;
+  flex-shrink: 0;
+}
+.filter-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+.day-chips {
+  display: flex; gap: 5px; flex-wrap: wrap;
+}
+.chip-btn {
+  height: 27px; padding: 0 10px; border-radius: 999px;
+  font-size: 12px; font-weight: 600; color: var(--mu);
+  background: var(--well);
+  transition: background-color .12s, color .12s;
+}
+.chip-btn:hover { color: var(--tx); background: var(--well-hover); }
+.chip-btn[aria-pressed="true"] {
+  background: var(--ink); color: var(--oi);
+}
+
+.rail-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  scrollbar-width: thin;
+}
+
+.seg-row, .evt-row {
+  width: 100%;
+  text-align: left;
+  padding: 8px 11px;
+  border-radius: 12px;
+  background: var(--glass2);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  transition: background-color .12s, border-color .12s;
+}
+.seg-row:hover, .evt-row:hover {
+  background: var(--well);
+  border-color: var(--iris);
+}
+.seg-row[aria-current="true"] {
+  background: var(--iris-soft);
+  border-color: var(--iris);
+}
+
+.row-top {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.row-time {
+  display: inline-flex; align-items: center; gap: 7px;
+  font-size: 13px; font-weight: 700; color: var(--tx);
+}
+.dot-sm {
+  width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0;
+  background: var(--fa);
+}
+.dot-sm.done { background: var(--good); }
+.dot-sm.rec { background: var(--crit); }
+.dot-sm.evt { background: var(--warn); }
+
+.dur-tag {
+  font-size: 11px; font-weight: 700;
+  padding: 2px 7px; border-radius: 999px;
+  background: var(--well); color: var(--tx);
+}
+.dur-tag.done { color: var(--good); background: var(--good-soft); }
+.dur-tag.iris { color: var(--iris); background: var(--iris-soft); }
+
+.row-sub {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-size: 11.5px; color: var(--mu);
+}
+
+.rail-foot {
+  padding: 7px 12px;
+  border-top: 1px solid var(--line);
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  flex-shrink: 0;
+  font-size: 12px; color: var(--mu);
+}
+
+.empty-state {
+  padding: 20px 12px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--mu);
+}
+
+.workstation svg {
+  flex-shrink: 0;
+  stroke-width: 1.8;
+}
+
+.seg-summary-btn svg { width: 14px; height: 14px; }
+.seg-summary-btn span:not(.sdot) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.seg-summary-btn, .cam-select-wrap { max-width: 100%; }
+.camera-select { max-width: min(40vw, 230px); }
+.detail-stream, .retry { margin-top: 10px; }
+.no-signal a { text-decoration: underline; color: #f2f2ee; }
+.rail-list > * { flex-shrink: 0; }
+.filter-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.filter-row input { width: 100%; }
+
+.seek-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  z-index: 8;
+  cursor: pointer;
+}
+.tl-track:focus-within { outline: 2px solid var(--iris); outline-offset: 2px; }
+.activity-mark { position: absolute; bottom: 0; max-height: 5px; pointer-events: none; }
+.workstation button:disabled { opacity: .45; cursor: not-allowed; }
+
+@media (max-width: 1120px) {
+  .workstation {
+    grid-template-columns: minmax(0, 1fr);
+    height: auto;
+  }
+  .viewport {
+    flex: none;
+    min-height: 180px;
+    aspect-ratio: 16 / 9;
+  }
+  .rail-col { grid-template-rows: 360px 240px; }
+}
+
+@media (max-width: 480px) {
+  .workstation { padding: 8px; }
+  .deck { padding-inline: 10px; }
+  .seg button { padding-inline: 8px; }
+  .camera-select { max-width: min(66vw, 230px); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .workstation *, .workstation *::before { transition: none; }
 }
 </style>

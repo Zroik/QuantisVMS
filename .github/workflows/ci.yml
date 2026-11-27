@@ -57,7 +57,7 @@ jobs:
         with:
           python-version: "3.12"
           enable-cache: true
-      - name: Provision SHA-256 Verified YOLOv8n Weights
+      - name: Provision SHA-256 Verified YOLO26n Weights
         run: node scripts/fetch-yolo-model.mjs
       - name: AI Vision Worker Ruff & Pytest
         run: |

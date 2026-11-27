@@ -8,6 +8,19 @@ export interface ActivityWindow {
   weighted_activity_score: number;
 }
 
+export function selectIndependentWindow(
+  chunkStart: number, chunkDuration: number, primaryStart: number, primaryDuration: number,
+  maxSampleDuration: number
+): { start: number; duration: number } | null {
+  const before = primaryStart - chunkStart;
+  const afterStart = primaryStart + primaryDuration;
+  const after = chunkStart + chunkDuration - afterStart;
+  const [gapStart, gapDuration] = before >= after ? [chunkStart, before] : [afterStart, after];
+  const duration = Math.min(gapDuration, maxSampleDuration);
+  if (duration < 3) return null;
+  return { start: gapStart + (gapDuration - duration) / 2, duration };
+}
+
 export interface StaticCqCacheInfo {
   cq: number;
   cachedAt: Date;

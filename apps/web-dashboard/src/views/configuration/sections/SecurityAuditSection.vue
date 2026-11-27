@@ -1,5 +1,5 @@
 <template>
-  <section class="cfg-sec">
+  <section class="cfg-sec cfg-paired">
     <article class="card">
       <div class="ch">
         <span class="ico" aria-hidden="true">
@@ -62,7 +62,7 @@
       <p v-if="passFeedback" :class="['q-msg', passOk ? 'ok' : 'err']">{{ passFeedback }}</p>
     </article>
 
-    <article class="card">
+    <article class="card cfg-wide">
       <div class="ch">
         <div>
           <h2>{{ i18n.t("cfg.security.opsTitle") }}</h2>
@@ -76,6 +76,9 @@
           </label>
           <button type="button" class="btn danger" @click="confirmResetOpen = true">
             {{ i18n.t("cfg.security.factoryResetBtn") }}
+          </button>
+          <button type="button" class="btn danger" @click="openFullReset">
+            {{ i18n.t("cfg.security.fullResetBtn") }}
           </button>
         </div>
       </div>
@@ -111,17 +114,58 @@
       :description="i18n.t('cfg.security.resetConfirmDesc')"
       :confirm-label="i18n.t('cfg.security.factoryResetBtn')"
       :cancel-label="i18n.t('cfg.actions.cancel')"
+      :loading="isSaving"
       destructive
       @cancel="confirmResetOpen = false"
       @confirm="executeFactoryReset"
     />
+    <ModalDialog
+      :open="fullResetOpen"
+      title-id="q-full-reset-title"
+      initial-focus-selector=".q-full-reset-cancel"
+      @close="closeFullReset"
+    >
+      <section class="q-full-reset">
+        <h2 id="q-full-reset-title">{{ i18n.t("cfg.security.fullResetBtn") }}</h2>
+        <p>{{ i18n.t("cfg.security.fullResetDesc") }}</p>
+        <fieldset v-if="!fullResetCommand">
+          <legend>{{ i18n.t("cfg.security.fullResetFootage") }}</legend>
+          <label>
+            <input v-model="fullResetChoice" type="radio" name="reset-footage" value="keep" @change="fullResetTyped = ''" />
+            {{ i18n.t("cfg.security.fullResetKeep") }}
+          </label>
+          <label>
+            <input v-model="fullResetChoice" type="radio" name="reset-footage" value="delete" @change="fullResetTyped = ''" />
+            {{ i18n.t("cfg.security.fullResetDelete") }}
+          </label>
+        </fieldset>
+        <label v-if="fullResetPhrase && !fullResetCommand">
+          {{ i18n.t("cfg.security.fullResetType", { phrase: fullResetPhrase }) }}
+          <input v-model="fullResetTyped" type="text" class="q-input" autocomplete="off" spellcheck="false" />
+        </label>
+        <label v-if="fullResetCommand">
+          {{ i18n.t("cfg.security.fullResetHost") }}
+          <input ref="fullResetOutput" :value="fullResetCommand" type="text" class="q-input mono" readonly @focus="selectHostCommand" />
+        </label>
+        <div class="q-ops-btns">
+          <button type="button" class="btn o q-full-reset-cancel" @click="closeFullReset">
+            {{ i18n.t(fullResetCommand ? "cfg.security.fullResetClose" : "cfg.actions.cancel") }}
+          </button>
+          <button v-if="!fullResetCommand" type="button" class="btn danger"
+            :disabled="!fullResetPhrase || fullResetTyped !== fullResetPhrase" @click="prepareFullReset">
+            {{ i18n.t("cfg.security.fullResetPrepare") }}
+          </button>
+        </div>
+      </section>
+    </ModalDialog>
   </section>
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { computed, nextTick, onMounted, ref } from "vue";
 import Badge from "../../../components/ui/Badge.vue";
 import ConfirmDialog from "../../../components/ui/ConfirmDialog.vue";
+import ModalDialog from "../../../components/ui/ModalDialog.vue";
 import { useI18n } from "../../../i18n/index.js";
 import { useSystemConfig } from "../../../modules/config/useSystemConfig.js";
 import { useDateTimeFormat } from "../../../modules/datetime/useDateTimeFormat.js";
@@ -132,7 +176,7 @@ const emit = defineEmits<{ (e: "toast", message: string): void }>();
 
 const i18n = useI18n();
 const authStore = useAuthStore();
-const { draft, saved, resetToFactory, applyImportedJson } = useSystemConfig();
+const { draft, saved, isSaving, resetToFactory, applyImportedJson } = useSystemConfig();
 const { formatDateTime } = useDateTimeFormat();
 
 const auditLogs = ref<any[]>([]);
@@ -142,6 +186,40 @@ const updatingPass = ref(false);
 const passOk = ref(false);
 const passFeedback = ref("");
 const confirmResetOpen = ref(false);
+const fullResetOpen = ref(false);
+const fullResetChoice = ref<"" | "keep" | "delete">("");
+const fullResetTyped = ref("");
+const fullResetCommand = ref("");
+const fullResetOutput = ref<HTMLInputElement | null>(null);
+const fullResetPhrase = computed(() => {
+  if (fullResetChoice.value === "keep") return "RESET QUANTIS";
+  if (fullResetChoice.value === "delete") return "RESET QUANTIS AND DELETE VIDEO";
+  return "";
+});
+
+function openFullReset(): void {
+  fullResetOpen.value = true;
+}
+
+function closeFullReset(): void {
+  fullResetOpen.value = false;
+  fullResetChoice.value = "";
+  fullResetTyped.value = "";
+  fullResetCommand.value = "";
+}
+
+async function prepareFullReset(): Promise<void> {
+  const phrase = fullResetPhrase.value;
+  if (!phrase || fullResetTyped.value !== phrase) return;
+  const option = fullResetChoice.value === "keep" ? "--keep-video" : "--delete-video";
+  fullResetCommand.value = `node scripts/full-factory-reset.mjs ${option} --confirm "${phrase}"`;
+  await nextTick();
+  fullResetOutput.value?.focus();
+}
+
+function selectHostCommand(event: FocusEvent): void {
+  (event.currentTarget as HTMLInputElement).select();
+}
 
 async function loadAuditLogs(): Promise<void> {
   try {
@@ -200,6 +278,7 @@ async function onImportFile(e: Event): Promise<void> {
 }
 
 async function executeFactoryReset(): Promise<void> {
+  if (isSaving.value) return;
   const ok = await resetToFactory();
   confirmResetOpen.value = false;
   if (ok) {
@@ -209,16 +288,24 @@ async function executeFactoryReset(): Promise<void> {
 }
 
 defineExpose({
-  isModalOpen: () => confirmResetOpen.value,
-  closeModal: () => { confirmResetOpen.value = false; },
+  isModalOpen: () => confirmResetOpen.value || fullResetOpen.value,
+  closeModal: () => {
+    confirmResetOpen.value = false;
+    closeFullReset();
+  },
   reloadAudit: loadAuditLogs,
 });
 onMounted(() => void loadAuditLogs());
 </script>
 
 <style scoped>
+.q-full-reset { display: grid; gap: 14px; width: min(560px, calc(100vw - 32px)); padding: 20px; border-radius: 12px; background: var(--raised); color: var(--tx); }
+.q-full-reset h2, .q-full-reset p { margin: 0; }
+.q-full-reset label { display: block; }
+.q-full-reset fieldset { display: grid; gap: 8px; }
+.q-full-reset .q-input { display: block; width: 100%; margin-top: 6px; }
 .cfg-sec { display: grid; gap: 16px; }
-.q-two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
+.q-two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 14px; }
 .q-field { display: grid; gap: 6px; }
 .q-field label { font-size: var(--fs-xs); font-weight: 600; color: var(--mu); }
 .q-input { width: 100%; min-height: 44px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--raised); color: var(--tx); }

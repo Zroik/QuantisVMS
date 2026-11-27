@@ -6,6 +6,8 @@
 
 /wsl/
 /data/
+/.quantis-reset-in-progress/
+/quantis-video-archive-*/
 node_modules/
 **/node_modules/**
 **/dist/**

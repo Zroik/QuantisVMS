@@ -1,3 +1,4 @@
+import { withVideoTimeline } from "./video-timeline.test-helper.js";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -143,6 +144,12 @@ function createUnitPool(initialRec: FakeRecording) {
       const found = chunks.find((c) => c.recording_id === recId && c.chunk_index === chunkIndex);
       if (found) found.status = "ENCODED";
       return [{ affectedRows: found ? 1 : 0 }, []];
+    }
+    if (s.startsWith("UPDATE recording_chunks SET gate_met = ?")) {
+      const [gate, mean, p25, cq, recId, index] = params;
+      const chunk = chunks.find(c => Number(c.recording_id) === Number(recId) && Number(c.chunk_index) === Number(index));
+      if (chunk) Object.assign(chunk, { gate_met: gate, vmaf_mean: mean, vmaf_p25: p25, optimal_cq: cq });
+      return [{ affectedRows: chunk ? 1 : 0 }, []];
     }
     if (s.startsWith("UPDATE recording_chunks SET status = 'VERIFIED'")) {
       for (const c of chunks) {
@@ -394,10 +401,8 @@ describe("Pipeline chunking, tail guards, mount-aware ENOENT, and immediate scra
 
         const outPath = args[args.length - 1]!;
         createdFfmpegOutputs.push(outPath);
-        const ssIdx = args.indexOf("-ss");
-        if (outPath.includes("chunk_") && outPath.endsWith(".mp4") && !outPath.includes("dist_cq") && ssIdx >= 0) {
-          encodedOffsets.push(Number(args[ssIdx + 1]));
-        }
+        const trim = args.find(arg => arg.startsWith("trim=start_pts="));
+        if (trim && /chunk_\d+\.mp4$/.test(outPath)) encodedOffsets.push(Number(trim.match(/start_pts=(-?\d+)/)?.[1]));
         await fsp.mkdir(path.dirname(outPath), { recursive: true });
         await fsp.writeFile(outPath, Buffer.alloc(2048, 0x22));
         return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
@@ -412,14 +417,12 @@ describe("Pipeline chunking, tail guards, mount-aware ENOENT, and immediate scra
       compressedDir,
       probeIntervalSec: 600,
       probeSampleSec: 10,
-      executor,
+      executor: withVideoTimeline(executor),
     });
 
     expect(result.status).toBe("COMPLETED");
-    // Chunk 1 fallback probes only within chunk 1 [600, 630] (sampleStart=610 -> 600 -> 620), never -ss 0!
-    const chunk1Starts = readIntervalStarts.filter((s) => s >= 600);
-    expect(chunk1Starts).toEqual([610, 600, 620]);
-    expect(readIntervalStarts.slice(1)).not.toContain(0);
+    // The indexed timeline proves the empty tail before starting any interval seek.
+    expect(readIntervalStarts).toEqual([]);
     expect(createdFfmpegOutputs.some((p) => p.endsWith("ref_sample.mp4"))).toBe(false);
 
     // Only chunk 0 was inserted, encoded, and verified
@@ -547,7 +550,7 @@ describe("Pipeline chunking, tail guards, mount-aware ENOENT, and immediate scra
       compressedDir,
       probeIntervalSec: 600,
       probeSampleSec: 10,
-      executor: makeExecutor(false),
+      executor: withVideoTimeline(makeExecutor(false)),
     });
     expect(okRes.status).toBe("COMPLETED");
     expect(okRun.chunks).toHaveLength(1);
@@ -572,7 +575,7 @@ describe("Pipeline chunking, tail guards, mount-aware ENOENT, and immediate scra
         compressedDir,
         probeIntervalSec: 600,
         probeSampleSec: 10,
-        executor: makeExecutor(true),
+        executor: withVideoTimeline(makeExecutor(true), Array.from({ length: 15002 }, (_, i) => i * 40)),
       })
     ).rejects.toThrow("exit code 234");
     expect(failRun.rec.status).toBe("FAILED");
@@ -631,7 +634,7 @@ describe("Pipeline chunking, tail guards, mount-aware ENOENT, and immediate scra
     expect(brokenMountRun.rec.status).toBe("QUEUED");
   });
 
-  it("unlinks intermediate scratch files immediately inside finally blocks and honors TRANSCODE_SCRATCH_DIR (WSL-001)", async () => {
+  it.each([false, true])("cleans scratch and checks disjoint samples (degraded independent sample: %s)", async (degraded) => {
     const scratchDir = path.join(tmpRoot, "fast_scratch");
     await fsp.mkdir(scratchDir, { recursive: true });
     process.env.TRANSCODE_SCRATCH_DIR = scratchDir;
@@ -697,9 +700,9 @@ describe("Pipeline chunking, tail guards, mount-aware ENOENT, and immediate scra
         if (args.includes("-f") && args.includes("null")) {
           const joined = args.join(" ");
           const isVmaf = args.some((a) => a.includes("libvmaf"));
-          if (isVmaf && joined.includes(".partial")) {
+          if (isVmaf && joined.includes("verify-dist.nut")) {
             check5VmafCalls++;
-            if (check5VmafCalls === 2) {
+            if (check5VmafCalls === 3) {
               const recScratchDir = path.join(scratchDir, "rec_206");
               const entries = fs.existsSync(recScratchDir) ? await fsp.readdir(recScratchDir) : [];
               verifyLeftoversAfterChunk0.push(
@@ -707,6 +710,7 @@ describe("Pipeline chunking, tail guards, mount-aware ENOENT, and immediate scra
               );
             }
           }
+          const score = degraded && joined.includes("verify-dist.nut") && check5VmafCalls % 2 === 0 ? 65 : 92;
           const match = joined.match(/log_path='([^']+)'/);
           if (match?.[1]) {
             const logPath = match[1].replace(/\\:/g, ":");
@@ -714,10 +718,10 @@ describe("Pipeline chunking, tail guards, mount-aware ENOENT, and immediate scra
             await fsp.writeFile(
               logPath,
               JSON.stringify({
-                pooled_metrics: { vmaf: { mean: 92, harmonic_mean: 91, min: 88 } },
+                pooled_metrics: { vmaf: { mean: score, harmonic_mean: score, min: score } },
                 frames: Array.from({ length: 250 }, (_, i) => ({
                   frameNum: i,
-                  metrics: { vmaf: 92 },
+                  metrics: { vmaf: score },
                 })),
               }),
               "utf-8"
@@ -748,14 +752,22 @@ describe("Pipeline chunking, tail guards, mount-aware ENOENT, and immediate scra
       return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
     });
 
-    const result = await processRecordingTranscode(206, {
+    const transcode = processRecordingTranscode(206, {
       pool,
       compressedDir,
       probeIntervalSec: 60,
       probeSampleSec: 10,
-      executor,
+      executor: withVideoTimeline(executor),
     });
 
+    if (degraded) {
+      await expect(transcode).rejects.toThrow(/FINAL_VMAF_GATE_UNMET/);
+      expect(fs.existsSync(rawPath)).toBe(true);
+      expect(fs.existsSync(path.join(compressedDir, "cam1", "scratch_cleanup.mp4"))).toBe(false);
+      expect(check5VmafCalls).toBe(12);
+      return;
+    }
+    const result = await transcode;
     expect(result.status).toBe("COMPLETED");
     expect(result.compressedPath).toBe(path.join(compressedDir, "cam1", "scratch_cleanup.mp4"));
     // Scratch files were created inside TRANSCODE_SCRATCH_DIR rather than default tmpDir
@@ -773,7 +785,7 @@ describe("Pipeline chunking, tail guards, mount-aware ENOENT, and immediate scra
     expect(leftoversDuringEncoding).toEqual([]);
     // Check 5 vmaf_*.json unlinked before chunk 1 verification starts
     expect(verifyLeftoversAfterChunk0).toEqual([]);
-    expect(check5VmafCalls).toBe(2);
+    expect(check5VmafCalls).toBe(4);
     // Entire rec_206 scratch directory removed at end
     await expect(fsp.access(path.join(scratchDir, "rec_206"))).rejects.toThrow();
   });
@@ -865,7 +877,7 @@ describe("Pipeline chunking, tail guards, mount-aware ENOENT, and immediate scra
         tmpDir,
         compressedDir,
         probeSampleSec: 10,
-        executor,
+        executor: withVideoTimeline(executor),
       });
 
       expect(result.status).toBe("COMPLETED");
@@ -1038,7 +1050,7 @@ describe("Pipeline chunking, tail guards, mount-aware ENOENT, and immediate scra
             exitCode: 0,
             timedOut: false,
             stdout: JSON.stringify({
-              streams: [{ width: 1920, height: 1080, nb_frames: "45000", r_frame_rate: "25/1" }],
+              streams: [{ width: 1920, height: 1080, nb_frames: "30001", r_frame_rate: "25/1" }],
               format: { duration: "1800", size: "16384" },
             }),
             stderr: "",
@@ -1064,7 +1076,7 @@ describe("Pipeline chunking, tail guards, mount-aware ENOENT, and immediate scra
               {
                 width: 1920,
                 height: 1080,
-                nb_frames: isFinal ? "45000" : "250",
+                nb_frames: isFinal ? "30001" : "250",
                 r_frame_rate: "25/1",
               },
             ],
@@ -1113,7 +1125,7 @@ describe("Pipeline chunking, tail guards, mount-aware ENOENT, and immediate scra
       compressedDir,
       probeIntervalSec: 600,
       probeSampleSec: 10,
-      executor,
+      executor: withVideoTimeline(executor, Array.from({ length: 45000 }, (_, i) => i * 40).filter(pts => pts < 600000 || pts === 600000 || pts >= 1200000)),
     });
 
     expect(result.status).toBe("COMPLETED");
@@ -1198,7 +1210,7 @@ describe("Pipeline chunking, tail guards, mount-aware ENOENT, and immediate scra
                 {
                   width: 1920,
                   height: 1080,
-                  nb_frames: isFinal ? "15010" : "250",
+                  nb_frames: isFinal ? String(15000 + tailDecodableFrames) : "250",
                   r_frame_rate: "25/1",
                 },
               ],
@@ -1251,7 +1263,7 @@ describe("Pipeline chunking, tail guards, mount-aware ENOENT, and immediate scra
         probeIntervalSec: 600,
         minTailChunkSec: 0,
         probeSampleSec: 10,
-        executor,
+        executor: withVideoTimeline(executor, Array.from({ length: 15000 + tailDecodableFrames }, (_, i) => i * 40)),
       });
       return { res, chunks };
     };
@@ -1327,7 +1339,7 @@ describe("Pipeline chunking, tail guards, mount-aware ENOENT, and immediate scra
         if (cmd === "ffmpeg") {
           if (args.includes("-f") && args.includes("null")) {
             const joined = args.join(" ");
-            if (args.some((a) => a.includes("libvmaf")) && joined.includes(".partial")) {
+            if (args.some((a) => a.includes("libvmaf")) && joined.includes("verify-dist.nut")) {
               check5VmafCmds.push(args);
             }
             const match = joined.match(/log_path='([^']+)'/);
@@ -1366,7 +1378,7 @@ describe("Pipeline chunking, tail guards, mount-aware ENOENT, and immediate scra
         compressedDir,
         probeIntervalSec: 60,
         probeSampleSec: 10,
-        executor,
+        executor: withVideoTimeline(executor),
       });
 
       return { chunkEncodeCmds, check5VmafCmds };
@@ -1387,14 +1399,10 @@ describe("Pipeline chunking, tail guards, mount-aware ENOENT, and immediate scra
     for (const args of multiWithAudio.chunkEncodeCmds) {
       expect(args.join(" ")).toContain("-c:a aac -b:a 128k");
     }
-    // Check 5 directly seeks both .partial and rawPath without extractSample
+    // Check 5 scores the certified pair without independently seeking either input.
     for (const args of multiWithAudio.check5VmafCmds) {
-      const firstI = args.indexOf("-i");
-      const secondI = args.lastIndexOf("-i");
-      expect(args[firstI - 4]).toBe("-ss");
-      expect(args[firstI - 2]).toBe("-t");
-      expect(args[secondI - 4]).toBe("-ss");
-      expect(args[secondI - 2]).toBe("-t");
+      expect(args).not.toContain("-ss");
+      expect(args.some(arg => arg.endsWith("verify-raw.nut"))).toBe(true);
     }
   });
 });

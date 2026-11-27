@@ -1,5 +1,5 @@
 import { defineStore } from "pinia";
-import { ref } from "vue";
+import { ref, watch } from "vue";
 import { io, type Socket } from "socket.io-client";
 import { useAuthStore, onAuthCleared } from "./auth.js";
 import { useTelemetryStore } from "./telemetry.js";
@@ -54,7 +54,55 @@ export const useSocketStore = defineStore("socket", () => {
   const systemAlerts = ref<SystemAlertItem[]>([]);
   const recordingStatusUpdates = ref<Record<number, string>>({});
   const recordingEnabled = ref<boolean | null>(null);
+  const activeRecordingCameras = ref<Record<number, boolean>>({});
+  const hasRecordingSnapshot = ref<boolean>(false);
   let nextAlertId = 1;
+  let lastAuthenticatedToken: string | null = null;
+  let serverReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let serverReconnectAttempt = 0;
+  const recordingClearTimers = new Map<number, ReturnType<typeof setTimeout>>();
+
+  const clearServerReconnectTimer = () => {
+    if (serverReconnectTimer) {
+      clearTimeout(serverReconnectTimer);
+      serverReconnectTimer = null;
+    }
+  };
+
+  const clearRecordingClearTimers = () => {
+    for (const timer of recordingClearTimers.values()) {
+      clearTimeout(timer);
+    }
+    recordingClearTimers.clear();
+  };
+
+  const applyRecordingStateSnapshot = (payload: {
+    enabled?: unknown;
+    active_recording_camera_ids?: unknown;
+  }) => {
+    if (!payload || typeof payload !== "object") return;
+    if (typeof payload.enabled === "boolean") {
+      recordingEnabled.value = payload.enabled;
+      if (!payload.enabled) {
+        clearRecordingClearTimers();
+        activeRecordingCameras.value = {};
+        hasRecordingSnapshot.value = true;
+        return;
+      }
+    }
+    if (Array.isArray(payload.active_recording_camera_ids)) {
+      clearRecordingClearTimers();
+      const next: Record<number, boolean> = {};
+      for (const rawId of payload.active_recording_camera_ids) {
+        const camId = Number(rawId);
+        if (Number.isInteger(camId) && camId > 0) {
+          next[camId] = true;
+        }
+      }
+      activeRecordingCameras.value = next;
+      hasRecordingSnapshot.value = true;
+    }
+  };
 
   const dismissAlert = (id: number) => {
     systemAlerts.value = systemAlerts.value.filter((a) => a.id !== id);
@@ -76,6 +124,10 @@ export const useSocketStore = defineStore("socket", () => {
   };
 
   const disconnect = () => {
+    clearServerReconnectTimer();
+    clearRecordingClearTimers();
+    serverReconnectAttempt = 0;
+    lastAuthenticatedToken = null;
     if (socket.value) {
       socket.value.disconnect();
       socket.value = null;
@@ -92,11 +144,66 @@ export const useSocketStore = defineStore("socket", () => {
     systemAlerts.value = [];
     recordingStatusUpdates.value = {};
     recordingEnabled.value = null;
+    activeRecordingCameras.value = {};
+    hasRecordingSnapshot.value = false;
   });
+
+  const scheduleServerDisconnectReconnect = () => {
+    if (serverReconnectTimer || !socket.value || !authStore.token) return;
+    const delayMs =
+      serverReconnectAttempt === 0
+        ? 1000
+        : Math.min(15000, 1000 * Math.pow(2, Math.min(serverReconnectAttempt, 4)));
+    serverReconnectAttempt++;
+    serverReconnectTimer = setTimeout(async () => {
+      serverReconnectTimer = null;
+      if (!socket.value || isConnected.value) return;
+
+      const now = Date.now();
+      if (now - lastConnectRefresh >= 5000) {
+        lastConnectRefresh = now;
+        await authStore.refreshAccessToken();
+      }
+
+      if (!socket.value || isConnected.value) return;
+      if (!authStore.token) {
+        authStore.clearAuth();
+        disconnect();
+        if (typeof window !== "undefined" && window.location.pathname !== "/login") {
+          window.location.replace("/login");
+        }
+        return;
+      }
+
+      lastAuthenticatedToken = authStore.token;
+      socket.value.connect();
+    }, delayMs);
+  };
+
+  watch(
+    () => authStore.token,
+    (nextToken) => {
+      if (
+        nextToken &&
+        nextToken !== lastAuthenticatedToken &&
+        socket.value &&
+        isConnected.value
+      ) {
+        lastAuthenticatedToken = nextToken;
+        socket.value.emit("auth:refresh", { token: nextToken }, (ack?: { ok?: boolean }) => {
+          if (ack && ack.ok === false && socket.value) {
+            isConnected.value = false;
+            scheduleServerDisconnectReconnect();
+          }
+        });
+      }
+    }
+  );
 
   const connect = () => {
     if (socket.value || !authStore.token) return;
 
+    lastAuthenticatedToken = authStore.token;
     socket.value = io("/", {
       auth: (cb) => cb({ token: authStore.token ?? "" }),
       reconnectionAttempts: Infinity,
@@ -106,6 +213,9 @@ export const useSocketStore = defineStore("socket", () => {
     });
 
     socket.value.on("connect", () => {
+      clearServerReconnectTimer();
+      serverReconnectAttempt = 0;
+      lastAuthenticatedToken = authStore.token ?? null;
       isConnected.value = true;
       hasConnectedOnce.value = true;
       socket.value?.emit("join:system");
@@ -114,10 +224,13 @@ export const useSocketStore = defineStore("socket", () => {
       }
     });
 
-    socket.value.on("disconnect", () => {
+    socket.value.on("disconnect", (reason?: string) => {
       isConnected.value = false;
       cameraDetections.value = {};
       useTelemetryStore().markStale();
+      if (reason === "io server disconnect") {
+        scheduleServerDisconnectReconnect();
+      }
     });
 
     socket.value.on("connect_error", async (err: any) => {
@@ -131,8 +244,9 @@ export const useSocketStore = defineStore("socket", () => {
       lastConnectRefresh = now;
       const refreshed = await authStore.refreshAccessToken();
       if (refreshed && authStore.token) {
+        lastAuthenticatedToken = authStore.token;
         socket.value?.connect();
-      } else {
+      } else if (!authStore.token) {
         authStore.clearAuth();
         disconnect();
         if (typeof window !== "undefined" && window.location.pathname !== "/login") {
@@ -174,16 +288,38 @@ export const useSocketStore = defineStore("socket", () => {
 
     socket.value.on("recording:status", (payload: any) => {
       const id = Number(payload?.recording_id);
+      const camId = Number(payload?.camera_id);
       const status = String(payload?.status || "");
       if (id) {
         recordingStatusUpdates.value[id] = status;
       }
+      if (Number.isInteger(camId) && camId > 0) {
+        const pendingClear = recordingClearTimers.get(camId);
+        if (pendingClear) {
+          clearTimeout(pendingClear);
+          recordingClearTimers.delete(camId);
+        }
+        if (status === "RECORDING") {
+          activeRecordingCameras.value = {
+            ...activeRecordingCameras.value,
+            [camId]: true,
+          };
+          hasRecordingSnapshot.value = true;
+        } else if (status === "RAW" || status === "SKIPPED" || status === "FAILED") {
+          // Wait briefly across segment rollover (RAW -> next RECORDING) before clearing badge.
+          const timer = setTimeout(() => {
+            recordingClearTimers.delete(camId);
+            const next = { ...activeRecordingCameras.value };
+            delete next[camId];
+            activeRecordingCameras.value = next;
+          }, 1500);
+          recordingClearTimers.set(camId, timer);
+        }
+      }
     });
 
     socket.value.on("recording:state", (payload: any) => {
-      if (typeof payload?.enabled === "boolean") {
-        recordingEnabled.value = payload.enabled;
-      }
+      applyRecordingStateSnapshot(payload);
     });
 
     socket.value.on("hw:stats", (payload: any) => {
@@ -216,6 +352,9 @@ export const useSocketStore = defineStore("socket", () => {
     systemAlerts,
     recordingStatusUpdates,
     recordingEnabled,
+    activeRecordingCameras,
+    hasRecordingSnapshot,
+    applyRecordingStateSnapshot,
     pushSystemAlert,
     dismissAlert,
     connect,

@@ -1,12 +1,18 @@
 [project]
 name = "vms-ai-vision-worker"
 version = "1.0.0"
-description = "AI Vision Worker for Quantis (YOLOv8n + CUDA)"
+description = "AI Vision Worker for Quantis (YOLO26n + CUDA)"
 requires-python = ">=3.12,<3.14"
 dependencies = [
-    "torch>=2.4.0",
-    "torchvision>=0.19.0",
+    "torch>=2.6.0,<2.7.0",
+    "torchvision>=0.21.0,<0.22.0",
     "ultralytics>=8.4.0",
+    "opencv-python-headless>=4.6.0",
+    "tensorrt-cu12>=10.7.0,<11.0.0; sys_platform == 'linux'",
+    "tensorrt-cu12-libs>=10.7.0,<11.0.0; sys_platform == 'linux'",
+    "tensorrt-cu12-bindings>=10.7.0,<11.0.0; sys_platform == 'linux'",
+    "onnx>=1.16.0,<2.0.0",
+    "onnxslim>=0.1.31",
     "av>=19.0.0",
     "redis>=8.0.0",
     "pymysql>=1.2.0",
@@ -34,11 +40,23 @@ testpaths = ["tests"]
 python_files = ["test_*.py"]
 pythonpath = ["."]
 
+[tool.uv]
+environments = ["sys_platform == 'linux'", "sys_platform == 'win32'"]
+exclude-dependencies = ["opencv-python"]
+
 [[tool.uv.index]]
 name = "pytorch"
 url = "https://download.pytorch.org/whl/cu124"
 explicit = true
 
+[[tool.uv.index]]
+name = "nvidia"
+url = "https://pypi.nvidia.com"
+explicit = true
+
 [tool.uv.sources]
 torch = { index = "pytorch" }
 torchvision = { index = "pytorch" }
+tensorrt-cu12 = { index = "nvidia" }
+tensorrt-cu12-libs = { index = "nvidia" }
+tensorrt-cu12-bindings = { index = "nvidia" }

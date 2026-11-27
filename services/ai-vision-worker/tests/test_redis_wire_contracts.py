@@ -144,7 +144,7 @@ def test_system_config_fixture_loads_into_vision_worker_manager(monkeypatch):
     monkeypatch.setattr(CameraWorkerPipeline, "start", lambda self: None)
     monkeypatch.setattr(CameraWorkerPipeline, "stop", lambda self: None)
 
-    manager = VisionWorkerManager(model_path="yolov8n.pt")
+    manager = VisionWorkerManager(model_path="yolo26n.pt")
     db_rows = [
         {"config_key": "ai_engine", "config_value": json.dumps(sections["ai_engine"])},
         {"config_key": "camera_streaming", "config_value": json.dumps(sections["camera_streaming"])},
@@ -170,7 +170,7 @@ def test_system_config_changed_fixture_updates_active_pipelines(monkeypatch):
     monkeypatch.setattr(CameraWorkerPipeline, "start", lambda self: None)
     monkeypatch.setattr(CameraWorkerPipeline, "stop", lambda self: None)
 
-    manager = VisionWorkerManager(model_path="yolov8n.pt")
+    manager = VisionWorkerManager(model_path="yolo26n.pt")
     manager.add_camera(1, "rtsp://mediamtx:8554/cam1")
 
     # 1) partial_update raises inferenceFps -> 12, confidenceThreshold -> 0.4, person weight -> 4
@@ -204,7 +204,7 @@ def test_camera_changed_fixtures_drive_pipeline_lifecycle(monkeypatch):
     monkeypatch.setattr(CameraWorkerPipeline, "start", lambda self: None)
     monkeypatch.setattr(CameraWorkerPipeline, "stop", lambda self: None)
 
-    manager = VisionWorkerManager(model_path="yolov8n.pt")
+    manager = VisionWorkerManager(model_path="yolo26n.pt")
     fake_db = _FakeDbConn([], slice_rows={1: (2, [{"id": 2, "slice_index": 1}])})
 
     # added -> registers cam 1
@@ -374,7 +374,7 @@ def test_ai_detections_producer_matches_wire_fixtures():
     slice_fixture = fixtures["channels"]["ai:detections"]["split_slice"]
 
     mock_redis = MagicMock()
-    detector = YOLODetector(model_path="yolov8n.pt")
+    detector = YOLODetector(model_path="yolo26n.pt")
     pipeline = CameraWorkerPipeline(
         camera_id=1,
         rtsp_url="rtsp://mediamtx:8554/cam1",
@@ -430,7 +430,7 @@ def test_recording_status_fixtures_update_pipeline_state(monkeypatch):
     monkeypatch.setattr(CameraWorkerPipeline, "start", lambda self: None)
     monkeypatch.setattr(CameraWorkerPipeline, "stop", lambda self: None)
 
-    manager = VisionWorkerManager(model_path="yolov8n.pt")
+    manager = VisionWorkerManager(model_path="yolo26n.pt")
     manager.add_camera(1, "rtsp://mediamtx:8554/cam1")
     pipeline = manager.pipelines[1]
 

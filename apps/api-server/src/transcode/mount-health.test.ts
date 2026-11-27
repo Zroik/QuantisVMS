@@ -1,3 +1,4 @@
+import { withVideoTimeline } from "./video-timeline.test-helper.js";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -187,6 +188,12 @@ function createIntegrationFakePool(
       const c = chunks.find((row) => row.recording_id === recId && row.chunk_index === chunkIndex);
       if (c) c.status = "ENCODED";
       return [{ affectedRows: c ? 1 : 0 }, []];
+    }
+    if (norm.startsWith("UPDATE recording_chunks SET gate_met = ?")) {
+      const [gate, mean, p25, cq, recId, index] = params;
+      const chunk = chunks.find(c => Number(c.recording_id) === Number(recId) && Number(c.chunk_index) === Number(index));
+      if (chunk) Object.assign(chunk, { gate_met: gate, vmaf_mean: mean, vmaf_p25: p25, optimal_cq: cq });
+      return [{ affectedRows: chunk ? 1 : 0 }, []];
     }
     if (norm.startsWith("UPDATE recording_chunks SET status = 'VERIFIED'")) {
       const recId = Number(params[0]);
@@ -1080,7 +1087,7 @@ describe("Storage Mount Health 8 Core Scenarios & End-to-End Integrity", () => {
     ]);
 
     const queue = makeFakeQueue();
-    const executor = makeFastMediaExecutor(1024, 30);
+    const executor = withVideoTimeline(makeFastMediaExecutor(1024, 30));
 
     // Phase A: Concurrent worker retries during mount outage (no .quantis-storage-id)
     const outageResults = await Promise.allSettled([

@@ -8,7 +8,7 @@ import {
   expectedVmafFrames,
   runVmafWithFallback,
 } from "../vmaf/runner.js";
-import { TranscodeMediaRunner, alignSeekOffsetForStreamStart } from "./media-runner.js";
+import { TranscodeMediaRunner, alignSeekOffsetForStreamStart, videoWindow, sliceVideoWindow, assertVideoCadence } from "./media-runner.js";
 import { processRecordingTranscode } from "./pipeline.js";
 
 async function runFfmpegChecked(args: string[], timeoutMs = 60_000): Promise<void> {
@@ -188,6 +188,12 @@ function createMockedPoolForRealFfmpeg(rawPath: string, durationSec: number, raw
       const found = chunks.find((c) => c.recording_id === recId && c.chunk_index === chunkIndex);
       if (found) found.status = "ENCODED";
       return [{ affectedRows: found ? 1 : 0 }, []];
+    }
+    if (s.startsWith("UPDATE recording_chunks SET gate_met = ?")) {
+      const [gate, mean, p25, cq, recId, index] = params;
+      const chunk = chunks.find(c => Number(c.recording_id) === Number(recId) && Number(c.chunk_index) === Number(index));
+      if (chunk) Object.assign(chunk, { gate_met: gate, vmaf_mean: mean, vmaf_p25: p25, optimal_cq: cq });
+      return [{ affectedRows: chunk ? 1 : 0 }, []];
     }
     if (s.startsWith("UPDATE recording_chunks SET status = 'VERIFIED'")) {
       for (const c of chunks) {
@@ -505,7 +511,7 @@ describe("Real FFmpeg/FFprobe Transcode & VMAF Alignment Integration Tests", () 
       totalDurationSec: 25.4,
     });
 
-    await mediaRunner.verifyDecodeIntegrity(finalPath, 25.4);
+    await mediaRunner.verifyDecodeIntegrity(finalPath, 25.4, rawProbe.frames);
 
     const detailed = await probeDetailedStreams(finalPath);
     const videoStream = detailed.streams.find((s) => s.codec_type === "video");
@@ -556,6 +562,65 @@ describe("Real FFmpeg/FFprobe Transcode & VMAF Alignment Integration Tests", () 
       }
     }
   }, 90_000);
+
+  it("stages the exact half-open VFR window inside a GOP and scores the matched frames", async () => {
+    if (!hasFfmpeg || !hasLibvmaf) return;
+    const raw = path.join(tmpDir, "offset-vfr.mp4");
+    const reference = path.join(tmpDir, "offset-vfr.nut");
+    const distorted = path.join(tmpDir, "offset-vfr-dist.mp4");
+    await runFfmpegChecked([
+      "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=6",
+      "-vf", "select='not(eq(mod(n,7),2))',setpts=PTS+30", "-fps_mode", "passthrough",
+      "-c:v", "libx264", "-g", "50", "-bf", "2", raw,
+    ]);
+    const timeline = await mediaRunner.probeVideoTimeline(raw);
+    expect(timeline.origin).toBeCloseTo(1.2);
+    const window = videoWindow(timeline, 1.01, 1.50);
+    const independentlySelected = timeline.pts.filter(pts => pts * timeline.tick >= 2.21 && pts * timeline.tick < 3.71);
+    expect(window.last - window.first).toBe(independentlySelected.length);
+    const staged = await mediaRunner.stageVideoWindow(raw, reference, window, "VFR fixture");
+    expect(staged.start * staged.timeline.tick).toBeCloseTo(independentlySelected[0]! * timeline.tick - 2.21, 4);
+    await mediaRunner.encodeProbeSample8Bit({
+      encoder: "libx265", preset: "ultrafast", cqOrCrf: 18, inputPath: reference, outputPath: distorted, stagedInput: true,
+    });
+    const output = await mediaRunner.probeVideoTimeline(distorted);
+    const pair = sliceVideoWindow(output, 0, output.pts.length);
+    assertVideoCadence(staged, pair, "VFR encode");
+    const shifted = sliceVideoWindow(timeline, window.first + 1, window.last + 1);
+    expect(() => assertVideoCadence(window, shifted, "equal-count shift")).toThrow("PTS mismatch");
+    const score = await mediaRunner.scoreVmaf(distorted, reference, {
+      cudaEnabled: false, paired: true, sampleDurationSec: 1.5, referenceFrames: independentlySelected.length,
+    });
+    expect(score.framesScored).toBe(expectedVmafFrames(independentlySelected.length, "cpu"));
+  }, 60_000);
+
+  it("verifies a multi-chunk VFR concat when audio begins before video", async () => {
+    if (!hasFfmpeg || !hasLibvmaf) return;
+    const root = path.join(tmpDir, "av-offset");
+    const raw = path.join(root, "av-offset.mp4");
+    await fsp.mkdir(root, { recursive: true });
+    await runFfmpegChecked([
+      "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=10",
+      "-f", "lavfi", "-i", "sine=frequency=900:sample_rate=48000:duration=10",
+      "-vf", "select='not(eq(mod(n,9),3))',setpts=PTS+12",
+      "-fps_mode", "passthrough", "-c:v", "libx264", "-crf", "6", "-g", "75", "-bf", "2",
+      "-c:a", "aac", raw,
+    ]);
+    const source = await mediaRunner.probeMedia(raw);
+    expect(source.startTime - source.formatStartTime).toBeGreaterThan(0.4);
+    const { pool, chunks } = createMockedPoolForRealFfmpeg(raw, source.duration, (await fsp.stat(raw)).size);
+    const output = await processRecordingTranscode(9901, {
+      pool, compressedDir: path.join(root, "compressed"), tmpDir: path.join(root, "scratch"),
+      probeIntervalSec: 5, probeSampleSec: 2, cqMin: 18, cqMax: 30, deleteRawAfterVerify: false,
+    });
+    expect(output.status).toBe("COMPLETED");
+    expect(chunks.map(chunk => chunk.status)).toEqual(["VERIFIED", "VERIFIED"]);
+    const final = await mediaRunner.probeMedia(output.compressedPath!);
+    expect(final.frames).toBe(source.frames);
+    expect(final.hasAudio).toBe(true);
+    expect(final.startTime - final.formatStartTime).toBeCloseTo(source.startTime - source.formatStartTime, 1);
+    await expect(fsp.access(raw)).resolves.toBeUndefined();
+  }, 60_000);
 
   it("drops 0-frame empty trailing chunk (10.0s video in 12.5s container) cleanly in full processRecordingTranscode", async () => {
     if (!hasFfmpeg || !hasLibvmaf) return;
@@ -647,4 +712,151 @@ describe("Real FFmpeg/FFprobe Transcode & VMAF Alignment Integration Tests", () 
       statfsSpy.mockRestore();
     }
   }, 90_000);
+
+  it("catches real packet-boundary truncation occurring AFTER concat timeline guard passes and refuses publication", async () => {
+    if (!hasFfmpeg || !hasLibvmaf) return;
+
+    const pipeRoot = path.join(tmpDir, "pipeline_post_guard_boundary");
+    const rawDir = path.join(pipeRoot, "raw", "cam1");
+    const compressedDir = path.join(pipeRoot, "compressed");
+    const scratchDir = path.join(pipeRoot, "tmp");
+    await fsp.mkdir(rawDir, { recursive: true });
+    await fsp.mkdir(path.join(compressedDir, "cam1"), { recursive: true });
+    await fsp.mkdir(scratchDir, { recursive: true });
+    await fsp.writeFile(path.join(pipeRoot, ".quantis-storage-id"), "test-vol");
+
+    const rawPath = path.join(rawDir, "post_guard_boundary.mp4");
+    await runFfmpegChecked([
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-y",
+      "-f",
+      "lavfi",
+      "-i",
+      "testsrc2=size=640x360:rate=25:duration=4.0,scroll=horizontal=0.25:vertical=0.1",
+      "-c:v",
+      "libx264",
+      "-crf",
+      "8",
+      "-bf",
+      "2",
+      "-g",
+      "50",
+      rawPath,
+    ]);
+
+    const rawStat = await fsp.stat(rawPath);
+    const rawProbe = await mediaRunner.probeMedia(rawPath);
+    expect(rawProbe.frames).toBe(100);
+
+    const statfsSpy = vi.spyOn(fsp, "statfs").mockResolvedValue({
+      type: 0,
+      bsize: 4096,
+      blocks: 100_000,
+      bfree: 60_000,
+      bavail: 60_000,
+      files: 1000,
+      ffree: 500,
+    } as any);
+
+    let truncatedAtByte: number | null = null;
+    let sawVerifyDecode = false;
+
+    const postGuardTruncatingExecutor: typeof defaultProcessExecutor = async (cmd, args, timeoutMs) => {
+      if (
+        cmd === "ffmpeg" &&
+        args.includes("-f") &&
+        args.includes("null") &&
+        args.includes("-progress") &&
+        !args.includes("-filter_complex")
+      ) {
+        sawVerifyDecode = true;
+        const target = args[args.indexOf("-i") + 1]!;
+        if (truncatedAtByte === null) {
+          const pktRes = await defaultProcessExecutor(
+            "ffprobe",
+            ["-v", "error", "-select_streams", "v:0", "-show_packets", "-show_entries", "packet=pos", "-of", "json", target],
+            30_000
+          );
+          const packets: Array<{ pos: string }> = JSON.parse(pktRes.stdout).packets ?? [];
+          // Truncate cleanly at packet boundary ~10 packets before EOF (moov atom stays intact via +faststart).
+          const cutIdx = Math.max(10, packets.length - 10);
+          truncatedAtByte = Number(packets[cutIdx]!.pos);
+          await fsp.truncate(target, truncatedAtByte);
+        }
+      }
+      return defaultProcessExecutor(cmd, args, timeoutMs);
+    };
+
+    try {
+      const { pool, rec } = createMockedPoolForRealFfmpeg(
+        rawPath,
+        rawProbe.duration,
+        rawStat.size
+      );
+
+      await expect(
+        processRecordingTranscode(9901, {
+          pool,
+          tmpDir: scratchDir,
+          compressedDir,
+          probeIntervalSec: 10,
+          probeSampleSec: 4,
+          cqMin: 18,
+          cqMax: 30,
+          executor: postGuardTruncatingExecutor,
+        })
+      ).rejects.toThrow(/Decode verification|failed/i);
+
+      expect(sawVerifyDecode).toBe(true);
+      expect(truncatedAtByte).toBeGreaterThan(0);
+      expect(rec.status).toBe("FAILED");
+      await expect(fsp.access(rawPath)).resolves.toBeUndefined();
+      await expect(fsp.access(path.join(compressedDir, "cam1", "post_guard_boundary.mp4"))).rejects.toThrow();
+      await expect(fsp.access(path.join(compressedDir, "cam1", "post_guard_boundary.mp4.partial"))).rejects.toThrow();
+    } finally {
+      statfsSpy.mockRestore();
+    }
+  }, 90_000);
+
+  it("verifies irregular VFR stream without null-muxer DTS collision and rejects frame-count mismatch with real ffmpeg", async () => {
+    if (!hasFfmpeg) return;
+
+    const vfrPath = path.join(tmpDir, "synthetic_vfr.mp4");
+    await runFfmpegChecked([
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-y",
+      "-f",
+      "lavfi",
+      "-i",
+      "testsrc2=size=320x240:rate=30:duration=2",
+      "-vf",
+      "settb=1/90000,setpts=N*3000-2800*(N-2*floor(N/2))",
+      "-fps_mode",
+      "passthrough",
+      "-c:v",
+      "libx264",
+      "-preset",
+      "ultrafast",
+      "-crf",
+      "24",
+      "-video_track_timescale",
+      "90000",
+      vfrPath,
+    ]);
+
+    const probe = await mediaRunner.probeMedia(vfrPath);
+    expect(probe.frames).toBe(60);
+
+    await expect(
+      mediaRunner.verifyDecodeIntegrity(vfrPath, probe.duration, probe.frames)
+    ).resolves.toBeUndefined();
+
+    await expect(
+      mediaRunner.verifyDecodeIntegrity(vfrPath, probe.duration, probe.frames + 1)
+    ).rejects.toThrow(/decoded 60, expected 61/);
+  }, 60_000);
 });

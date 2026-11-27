@@ -52,11 +52,11 @@ describe("Playback zero-camera state", () => {
     rawFetchMock.mockClear();
   });
 
-  it("shows the empty-state banner pointing at Configuration", async () => {
+  it("shows the empty video stage with the Configuration hint", async () => {
     const wrapper = mountPlayback();
     await Promise.resolve();
 
-    const banner = wrapper.find(".empty-banner");
+    const banner = wrapper.find(".viewport [role='status']");
     expect(banner.exists()).toBe(true);
     expect(banner.text()).toContain("Belum ada kamera terhubung");
     expect(banner.text()).toContain("Konfigurasi");
@@ -68,10 +68,10 @@ describe("Playback zero-camera state", () => {
     const wrapper = mountPlayback();
     await Promise.resolve();
 
-    expect(wrapper.find("select.sel").attributes("disabled")).toBeDefined();
-    expect(wrapper.find(".video-empty-state").text()).toContain("Belum ada kamera terhubung");
+    expect(wrapper.get("#playback-camera").attributes("disabled")).toBeDefined();
+    expect(wrapper.find(".viewport [role='status']").text()).toContain("Belum ada kamera terhubung");
 
-    const playButton = wrapper.findAll(".bardeck-controls button").find((button) =>
+    const playButton = wrapper.findAll(".transport button").find((button) =>
       button.text().includes("Putar")
     );
     expect(playButton?.attributes("disabled")).toBeDefined();
@@ -144,9 +144,8 @@ describe("TimelineView pagination, truncation disclosure, and AbortController (T
     const wrapper = mountPlayback();
     await flushPromises();
 
-    // Displays total segment range (1-100 of 250)
-    expect(wrapper.text()).toContain("1-100");
-    expect(wrapper.text()).toContain("250");
+    expect(wrapper.get("#playback-segments .count-pill").text()).toBe("250");
+    expect(wrapper.get(".rail-foot").text()).toContain("Page 1 / 3");
 
     const prevBtn = wrapper.find("[data-testid='segments-prev-btn']");
     const nextBtn = wrapper.find("[data-testid='segments-next-btn']");
@@ -159,7 +158,7 @@ describe("TimelineView pagination, truncation disclosure, and AbortController (T
     await nextBtn.trigger("click");
     await flushPromises();
     expect(requestedUrls.some((u) => u.includes("/api/recordings?") && u.includes("page=2"))).toBe(true);
-    expect(wrapper.text()).toContain("101-200");
+    expect(wrapper.get(".rail-foot").text()).toContain("Page 2 / 3");
 
     // Apply date range filter resets to page 1 and includes from & to
     const fromInput = wrapper.find("[data-testid='recordings-from-input']");
@@ -295,7 +294,7 @@ describe("TimelineView pagination, truncation disclosure, and AbortController (T
     await wrapper.vm.$nextTick();
 
     // Rapidly switch from camera 1 to camera 2 before camera 1 responds
-    await wrapper.find("select.sel").setValue("2");
+    await wrapper.get("#playback-camera").setValue("2");
     await flushPromises();
 
     expect(cam1Signal?.aborted).toBe(true);
